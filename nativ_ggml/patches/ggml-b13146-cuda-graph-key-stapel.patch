@@ -1,0 +1,13 @@
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -3155,3 +3155,9 @@
+ static const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
+-    return cgraph->nodes[0];
++    // prefill and token generation share nodes[0]; a prefill would overwrite the generation graph's slot and force a warmup reset
++    // plus re-capture on the next decode steps. Separate the slots by batch size (ne[1] of the first node): 1..8 get their own
++    // slot each, larger batches share one. The key is only used as a map key (cuda_graphs), never dereferenced; x86-64/aarch64
++    // user-space pointers leave bits 56..63 free.
++    const ggml_tensor * n0 = cgraph->nodes[0];
++    const uintptr_t stapel = (uintptr_t) std::min<int64_t>(n0->ne[1], 9);
++    return (const void *) ((uintptr_t) n0 | (stapel << 56));
+ }

@@ -1,0 +1,55 @@
+# Installation und Prüfung
+
+Das Paket ist Python (`referenz/uds7modell`). Die UDS7-Bibliothek kommt fertig aus dem UDiSCo-Werkzeug
+([threadcore.de/udisco](https://threadcore.de/udisco/)). Nativ gebaut wird nur der Host des Rechenwegs ggml
+([../nativ_ggml/README.md](../nativ_ggml/README.md)).
+
+## Windows
+
+```text
+py -3.13 -m venv .venv
+.venv\Scripts\python -m pip install .[pruefen,chat,messen]
+set UDISCO_LIB=%LOCALAPPDATA%\udisco\uds7\udisco_uds7.dll
+set CUDA_VISIBLE_DEVICES=-1
+.venv\Scripts\python -m pytest tests -q
+```
+
+## Linux (UNVERIFIED)
+
+```text
+python3 -m venv .venv
+.venv/bin/python -m pip install .[pruefen,chat,messen]
+export UDISCO_LIB=$HOME/udisco-uds7/libudisco_uds7.so
+CUDA_VISIBLE_DEVICES=-1 .venv/bin/python -m pytest tests -q
+```
+
+`UDISCO_LIB` braucht es nur, wenn die Bibliothek nicht an einem der Orte des Werkzeug-Setups liegt (siehe [../README.md](../README.md)).
+Ohne Bibliothek werden die Tests, die sie brauchen, mit Grund übersprungen.
+
+## Was die Tests prüfen
+
+Alle Tests laufen auf der CPU mit kleinen Probemodellen aus `tests/uds7modell_klein.py` (zufällige BF16-Werte in der Form von
+Qwen3.5-MoE, Byte-BPE-Tokenizer, Chat-Vorlage, README mit Lizenzkopf); es wird nichts heruntergeladen.
+
+| Datei | Inhalt |
+|---|---|
+| `test_uds7modell_modul.py` | Konvertieren mit Rundreise, SHA-256 je Tensor, Prüfakte; Profil Lesezeit; Logits aus UDS7 bitgleich zur Direktladung; Antworten, Pager, Kartenweg-Nachbildung; Benchmark mit Ollama-Attrappe; Fehlerwege (beschädigtes Archiv, falsche Prüfsumme, Lizenz, fehlende/zu alte Bibliothek u. a.) |
+| `test_uds7modell_gguf.py`, `test_uds7modell_gguf_begleit.py` | quantisierte GGUF-Quellen: Entpackung bitgleich zu ggml, Konvertierung mit unveränderten Blöcken, Begleitdateien |
+| `test_uds7modell_quant_kern.py`, `test_uds7modell_dicht_kern.py`, `test_uds7modell_moe_buendel.py`, `test_uds7modell_expertentabelle.py` | Kernwege des eigenen Rechenwegs: Nachbildung auf der CPU; Kartenteile nur mit der Kartenbibliothek `udisco_karte` und einer CUDA-Karte |
+| `test_uds7modell_speicher.py` | Speicherzählung aus der GGUF-Tensortabelle |
+| `test_uds7modell_ggml.py`, `test_uds7modell_moe_cache.py`, `test_uds7modell_ablage_roh.py`, `test_uds7modell_experten_ablage.py`, `test_uds7modell_ggml_mtp_eigen.py`, `test_uds7modell_benchmark_basen.py` | Rechenweg ggml: Kopf, Plan, Tabellenprüfung, Platzierung, Fehlerwege und Konverterregeln auf der CPU; Host-Teile nur mit `UDS7_GGML_HOST` und `UDS7_GGML_LLAMA` |
+
+Kartentests werden übersprungen, wenn keine CUDA-Karte sichtbar ist oder `ZENITH_TEST_OHNE_KARTE` gesetzt ist (die Variable sperrt
+die Karte für den ganzen Lauf, `tests/conftest.py`).
+
+## Echte Konvertierung und Messung
+
+Die Konvertierung eines großen Modells und der Benchmark auf der Karte sind eigene Läufe, keine Tests:
+
+```text
+uds7modell konvertieren <bf16-quelle> <ziel>/<name>-uds7 --faeden 8
+uds7modell pruefen <ziel>/<name>-uds7 --quelle <bf16-quelle>
+uds7modell benchmark <ziel>/<name>-uds7 --aus <messordner> --quelle <bf16-quelle> --geraet cuda:0 --karte 0 --think aus --wiederholungen 2 --ollama <vergleichsmodell>
+```
+
+Liegt neben der Quelle eine Prüfsummenliste `<quelle>.pruefsummen.json`, benutzt der Konverter sie automatisch.

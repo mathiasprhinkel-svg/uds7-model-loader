@@ -1,0 +1,113 @@
+# Funktionen
+
+## Befehlszeile `uds7modell` (bzw. `python -m uds7modell`)
+
+| Befehl | Wirkung |
+|---|---|
+| `bibliothek` | native Bibliothek: Pfad, Stand, Kartenweg, Prüfakte, Lese- und Schreibstufen; ohne Bibliothek die Meldung mit dem Download |
+| `konvertieren QUELLE ZIEL` | BF16-Quelle oder GGUF → UDS7-Modell. Optionen: `--name`, `--lizenz`, `--repo`, `--revision`, `--pruefsummen`, `--schichten 0,1` (Ausschnitt, nicht ladbar), `--ohne-pruefakte`, `--merker DATEI.uds7`, `--faeden N`, `--quantisiert` (GGUF-Blöcke Q8_0/Q6_K/IQ3_XXS/IQ3_S/IQ4_XS unverändert übernehmen), `--begleit-aus ORDNER` (GGUF: Tokenizer und Vorlage aus dem Herstellerordner, gegen die GGUF geprüft). Exitcode 1, wenn das Urteil nicht `PASS` ist |
+| `info ORDNER` | Manifest und Beleg in Kurzform |
+| `pruefen ORDNER [--quelle Q]` | Rundreise; mit Quelle zusätzlich bytegleich gegen sie |
+| `antworten ORDNER --prompt TEXT` | eine Antwort (Streaming auf stdout, Zahlen auf stderr; `--json` mit allen Zählern). Optionen: `--system`, `--raw`, `--stop`, `--temperature` (Vorgabe 0), `--top-k`, `--top-p`, `--num-predict`, `--num-ctx`, `--seed`, `--think an/aus`, `--geraet cpu/cuda:N`, `--tempo SCHLÜSSEL=WERT` |
+| `benchmark ORDNER --aus DIR` | mehrachsige Messung. Optionen: `--quelle`, `--prompt` (mehrfach), `--wiederholungen`, `--ollama MODELL` (mehrfach), `--ollama-host`, `--karte N`, `--ohne-lesezeit` und die Optionen von `antworten` |
+| `speicher GGUF [--aus DATEI]` | Speicherbedarf aus der GGUF-Tensortabelle (nur der Kopf wird gelesen): je Gruppe und Typ Tensoren, Werte, GGUF-Bytes (Graphweg, alles als Blöcke) und Bytes, wie der heutige Lader sie auf die Karte legt; je Token gelesene Gewichte; `--aus` schreibt das vollständige JSON mit allen Tensoren |
+
+| `ggml-kopf ORDNER --quelle GGUF [--ziel DATEI] [--ohne-sha]` | Rechenweg ggml: GGUF-Kopf eines Modells ohne `quelle/gguf_kopf.bin` aus der Quelle als `ggml-kopf.uds7` ablegen (Quelle per SHA-256 gegen das Manifest, Tabelle gegen das Manifest geprüft, Rücklesen) |
+
+Globale Optionen: `--bibliothek PFAD`, `--json`, `--version`. Exitcode 2 bei einem Fehler mit Grund (Quelle, Format, Bibliothek).
+
+## Python-API (Auszug)
+
+| Aufruf | Rückgabe |
+|---|---|
+| `konverter.konvertieren(quelle, ziel, *, name, lizenz, repo, revision, pruefsummen, schichten, pruefakte, merker, faeden, fortschritt, quantisiert, begleit_aus)` | Beleg (dict) |
+| `konverter.begleit_pruefen(quelle, ordner)` | Begleitdateien aus dem Herstellerordner und ihre Prüfung gegen die GGUF-Metadaten |
+| `konverter.rundreise_pruefen(ordner, quelle=None)` | Tensoren, Expertentensoren, `bitgleich`, Dauer |
+| `ablage.Uds7Modell(ordner)` | Leser: `manifest`, `numpy(name)`, `torch(name)`, `datei(name)`, `ablage(schicht)` |
+| `lader.laden(ordner, *, geraet='cpu', tempo=None)` | `GeladenesModell` mit `antworten(nachrichten, *, optionen, teilstueck)`, `pager`, `netz`, `tok`, `close()` |
+| `lader.ExpertenPager(modell, *, ram_experten, karte_experten, lese_faeden, kartenweg)` | Pager mit `holen(schicht, experten, geraet)` und `info()` |
+| `benchmark.messen(ordner, *, aus, …)` | Messprotokoll (dict) mit den Pfaden der JSON- und Markdown-Datei |
+| `nativ.packen`, `nativ.Archiv`, `nativ.pruefakte`, `nativ.info` | Zugang zur nativen Bibliothek |
+| `quanten.entpacken_np(dtype, roh)`, `quanten.entpacken_torch(dtype, roh, form, *, ziel_dtype, bloecke_je_teil)` | GGUF-Blöcke entpackt (float32 bzw. `ziel_dtype`), bitgleich zu ggml |
+| `lader.GgufGewichte(quelle, pager=None, *, geraet, entpackt=torch.float16)`, `lader.quell_gewichte(quelle, geraet)` | Gewichte aus GGUF-Blöcken (konvertiert oder direkt aus der GGUF) |
+| `ggml.laden(ordner, *, geraet, tempo)`, `ggml.kopf_ergaenzen(ordner, gguf, *, ziel)`, `ggml.kopf_laden(m, pfad=None)`, `ggml.plan(m)`, `ggml.tabelle_pruefen(m, kopf)`, `ggml.cpu_moe_waehlen(m, bytes, frei, reserve_gb)`, `ggml.host(pfad, llama_ordner)` | Rechenweg ggml: `GgmlModell` (Vertrag von `GeladenesModell`), Kopf, Plan, Prüfung, Platzierung, Host |
+| `speicher.zaehlen(gguf)`, `speicher.gruppe_von(name, linear)` | Zählung (dict, Schema `zenith.uds7modell.speicher/1`) bzw. Gruppe eines GGUF-Tensornamens |
+
+## Antwort (`GeladenesModell.antworten`)
+
+Felder:
+- `text`, `tokens_prompt`, `tokens_antwort`, `dauer_s`, `fertig_grund` (`stop` oder `length`) – Vertrag der Modellschnittstelle;
+- `prompt_s`, `erzeugen_s`, `prefill_token_je_s`, `token_je_s`;
+- `prompt` (Vorlage und Grund eines Rückfalls), `optionen_ignoriert`, `laden_s`;
+- `pager`.
+
+Optionen mit den Ollama-Namen: `temperature` (≤ 0 gierig), `top_p`, `top_k`, `num_predict` (Vorgabe 512, ≤ 0 bis `num_ctx`),
+`num_ctx` (Vorgabe 4096; ein längerer Prompt wird abgelehnt, nicht gekürzt), `stop`, `seed`, `think` (`enable_thinking` der
+Vorlage), `raw` (Prompt ohne Vorlage).
+
+## Pager-Zähler (`pager`)
+
+Unter `pager` stehen `antwort` (die ganze Antwort mit Trefferquoten), `prefill`, `erzeugen`, `je_token` (Erzeugen geteilt durch
+die erzeugten Token: `experten_gelesen`, `karte_geladen`, `bytes_gepackt`, `bytes_entpackt`, `bytes_karte`) und `gesamt` (seit
+dem Laden, mit Belegung und Grenzen).
+
+| Zähler | Bedeutung (Kurzname in Klammern) |
+|---|---|
+| `anfragen` | angefragte Experten (je Schicht und Schritt die Vereinigung der Routen) |
+| `karte_treffer` | im Kartenspeicher gefunden (`kc_treffer`) |
+| `ram_treffer` | im RAM gefunden (`ram_treffer`) |
+| `experten_gelesen` | aus der Ablage gelesen (`experten_gelesen`) |
+| `karte_geladen` | zur Karte gebracht (`kc_geladen`) |
+| `karte_verdraengt`, `ram_verdraengt` | aus der Stufe verdrängt (`kc_verdraengt`, `verdraengt`) |
+| `bytes_gepackt` | gelesene gespeicherte Bytes (beim Kartenweg der Kartenpuffer) |
+| `bytes_entpackt` | dekodierte BF16-Bytes |
+| `bytes_karte` | zur Karte übertragene Bytes (`kc_bytes`) |
+| `lade_sekunden` | Zeit im Pager (`lade_sekunden`) |
+| `dekodier_s_cpu`, `dekodier_s_karte` | Dekodierzeit auf der CPU (Bibliothek) bzw. im Kartenkern |
+| `trefferquote_karte`, `trefferquote_ram` | Karte: Treffer je Anfrage; RAM: Treffer je Anfrage, die nicht auf der Karte war |
+| `dekodier_mb_je_s`, `lade_mb_je_s` | entpackte Bytes je Sekunde Dekodierzeit bzw. Pagerzeit derselben Messung (MB = 10^6 Bytes) |
+
+## Tempo (`tempo`)
+
+| Schlüssel | Vorgabe | Wirkung |
+|---|---|---|
+| `ram_anteil`, `ram_hoechstens_gb`, `ram_reserve_gb` | 0,4 · 24 · 16 | RAM-Grenze |
+| `ram_experten` | gerechnet | feste Zahl Experten im RAM (0 = keine); beim Kartenweg cuda als Betrag für die gepackte RAM-Stufe (Zahl × Expertengröße in Bytes) |
+| `karte_experten` | gerechnet | feste Zahl Experten auf der Karte (nur mit Karte) |
+| `karte_abstand_gb` | 2,5 | freier Kartenspeicher, der bleibt (wie `kartencache_abstand_gb`) |
+| `lese_faeden` | 8 | parallele Lesefäden des Pagers |
+| `kartenweg` | `aus` | `cuda`: BXF2-Chunks gespeichert sammeln, komprimiert auf die Karte, dort dekodieren (nur mit CUDA-Gerät); `nachbildung`: derselbe Kern auf dem Rechner |
+| `rechnen` | `float32` | `bfloat16` wählbar |
+| `experten_rechnen` | `torch` | `kern`: Experten mit dem Quant-Kern der Kartenbibliothek direkt auf den GGUF-Blöcken (Q8_0, IQ3_XXS, IQ3_S, IQ4_XS, ab UDiSCo 1.42.7 auch Q6_K; nur GGUF-Quelle und CUDA-Gerät); andere Blocktypen über torch. `buendel`: wie `kern`, beim Erzeugen aber geroutete und geteilter Experte einer Schicht in zwei Kartenstarts (UDiSCo ab 1.42.6); Prefill wie `kern` |
+| `dicht_rechnen` | `torch` | `kern`: dichte Schichten mit dem Quant-Kern direkt auf den float16-/bfloat16-Gewichten ohne Umwandlungskopie (nur CUDA-Gerät, UDiSCo ab 1.42.4); bis 8 Eingabezeilen, Prefill und andere Fälle über torch |
+| `dicht_als` | `entpackt` | `bloecke` (nur GGUF-Quelle und `dicht_rechnen=kern`): blockquantisierte dichte Gewichte (Q8_0, Q6_K) bleiben in ihren GGUF-Blöcken auf der Karte statt als float16; der Quant-Kern rechnet bis 64 Eingabezeilen direkt darauf (bis 8 Kernstarts zu 8 Zeilen), im Prefill wird die Schicht für den Schritt entpackt. Die Einbettung entpackt nur die Zeilen der Token (float32 wie ggml get_rows). Typen, die die Bibliothek nicht rechnet (Q6_K vor UDiSCo 1.42.7), bleiben entpackt -- außer der Einbettung |
+| `experten_tabelle` | `aus` | `karte` (nur mit `experten_rechnen=buendel` und `kartenweg=aus`, Kartenbibliothek ab UDiSCo 1.42.8): ganze MoE-Schichten liegen fest auf der Karte (je Rolle gate/up/down ein Puffer [Experten, Schritt]); beim Erzeugen liest das Bündel die Nummern und Gewichte des Routers und die Adressen der Experten aus einer Tabelle auf der Karte, ohne Abgleich mit dem Rechner je Schicht. Fest werden Schichten, deren Typen der Kern rechnet, solange die Kartengrenze (`karte_experten`) reicht; die übrigen laufen wie bisher über die LRU. Ein Fehlerwort auf der Karte (Bit 1 Nummer außerhalb, Bit 2 Experte fehlt) wird einmal je Antwort geprüft; ist es gesetzt, ist die Antwort verworfen (`fehler.TabellenFehler`). Gewinn nur mit allen Schichten fest (gemessen M4 c: `karte_experten` = Schichten × Experten, beim Qwen3.6 Q3_K_S 10240) |
+| `fest_schichten` | – | Obergrenze der festen Schichten für `experten_tabelle=karte` (ganze Zahl ab 0; ohne Angabe so viele, wie die Kartengrenze fasst) |
+| `rechenweg` | `eigen` | `ggml`: nativer Host `uds7_ggml` über ggml/llama.cpp (nur Modelle mit GGUF-Blöcken, CUDA-Gerät); die übrigen Schlüssel der eigenen Bauart gelten dann nicht |
+| `ggml_host`, `ggml_ordner` | Umgebung `UDS7_GGML_HOST`, `UDS7_GGML_LLAMA` | Pfad des Hosts bzw. Ordner mit `llama`, `ggml`, `ggml-base` und den Backends |
+| `ggml_kopf` | Begleitdatei | Pfad einer `ggml-kopf.uds7` außerhalb des Modellordners |
+| `ggml_cpu_moe` | gerechnet | Zahl der Schichten (von vorn), deren Experten im RAM bleiben |
+| `ggml_reserve_gb` | `ggml.reserve_gb(batch)` | Kartenreserve neben den Tensoren für die Auswahl |
+| `ggml_batch` | 128 | Teilung (n_batch; n_ubatch = min(n_batch, 512)) |
+| `ggml_ctx`, `ggml_faeden`, `ggml_flash`, `ggml_kv` | 4096 · llama.cpp · auto · F16 | Kontext, Rechenfäden, Flash-Attention (-1 auto, 0, 1), Typ des K/V-Caches (`f16`, `q8_0`, `q4_0`) |
+
+Der Rechenweg ggml rechnet mit den Werten der GGUF-Blöcke wie llama.cpp; aus UDS7 geladen sind die Logits bitgleich zur Rechnung aus der GGUF-Datei mit derselben Platzierung. Eine andere Platzierung (Experten im RAM statt auf der Karte) ändert die Summenfolge und damit die Logits.
+
+Tempo ändert nie Werte, nur Zeit und Speicher -- außer `experten_rechnen=kern`: der Kern rechnet mit den exakten float32-Werten der Blöcke, der torch-Weg mit ihrer float16-Entpackung. `dicht_rechnen=kern` rechnet mit denselben Werten wie der torch-Weg, nur in anderer Summenfolge (gegen torch float32 innerhalb 1e-5 relativ). `dicht_als=bloecke` rechnet mit den exakten float32-Werten der Blöcke wie `experten_rechnen=kern`; gegenüber `entpackt` (float16) ändern sich die Werte daher in der Größe der float16-Rundung, gegen die float32-Entpackung sind sie auf dem Rechner bitgleich. `experten_tabelle=karte` rechnet in derselben Summenfolge wie das Bündel und ist bitgleich dazu.
+
+`nativ.QuantKarte(nr)` öffnet den Kern auf Karte `nr` (`.matvec(strom, typ, zeilen, spalten, w, x, y, q)` mit Gerätezeigern, bis zu 8 Eingabezeilen je Eintrag, `.matvec_eins(...)` für einen Eintrag ohne Tabelle, `.dicht` ob die Bibliothek F16/BF16 kann, `.glu(strom, t0, w0, t1, w1, zeilen, spalten, x, h)` und `.runter(strom, t0, w0, gewicht, art, zeilen, spalten, h, y)` für das MoE-Bündel mit bis zu 16 Einträgen, `.buendel` ob die Bibliothek es kann, `.glu_tab(strom, zeiger, typen, experten, k, zeilen, spalten, x, h)` und `.runter_tab(...)` für die Expertentabelle mit bis zu 256 gerouteten Einträgen, `.tabelle` ob die Bibliothek sie kann, `.close()`); `nativ.quant_glu_tab_nachbildung` und `nativ.quant_runter_tab_nachbildung` rechnen die Tabelle auf dem Rechner (bitgleich zur Karte, mit Fehlerbits); `nativ.quant_glu_nachbildung` und `nativ.quant_runter_nachbildung` rechnen das Bündel auf dem Rechner (bitgleich zur Karte); `GgufGewichte.moe_buendel(s, x, j, w, geteilt, tor)` rechnet das MoE einer Schicht oder liefert None für den bisherigen Weg; `GgufGewichte.tabelle_anlegen(schichten)` legt die festen Schichten und das Fehlerwort an, `GgufGewichte.tabelle_pruefen()` liest das Fehlerwort (ein Abgleich) und setzt es zurück; `ExpertenPager.fest_laden(s, geraet)` lädt alle Experten einer Schicht in die Puffer und liefert die Tabelle, `ExpertenPager.fest_info()` Schichten, Experten und Bytes; `lader.DichtRechner(karte)(x, w)` rechnet eine dichte Schicht oder liefert None für den torch-Weg; `nativ.quant_nachbildung(typ, w, zeilen, spalten, x)` rechnet dasselbe auf dem Rechner bitgleich zur Karte, `nativ.quant_entpacken(typ, roh, werte)` entpackt Blöcke in float32.
+
+## Benchmark-Achsen
+
+| Achse | Gemessen |
+|---|---|
+| Datei | UDS7-Bytes, Rohbytes, Quote, Bytes der Quelle |
+| Laden | Zeit, RAM vorher/nachher/Spitze, VRAM (torch-Spitze, Kartenprobe über NVML/nvidia-smi mit `--karte`) |
+| Lesezeit | alle Archive nativ (dekodiert), Experten einer Schicht über den Kartenweg (Nachbildung), dieselben Bytes aus der Quelle über numpy, je MB/s und Faktor |
+| Antworten | Prefill- und Erzeugungs-Token/s je Prompt, Wiederholbarkeit; mit `experten_tabelle=karte` die verworfenen Antworten (`tabelle`: Anzahl, je Antwort Prompt, Wiederholung und Bits; gültig nur mit 0) |
+| Nachladeverkehr | Pager-Zähler je Antwort und je Token |
+| Abweichung | Logits UDS7 gegen die BF16-Quelle direkt (bitgleich, größte Abweichung, argmax; mit `experten_tabelle` auch Fehlerwort und Zahl der festen Schichten), Antworten der Vergleichsmodelle gegen die BF16-uds7-Antwort (Token-Übereinstimmung, erste Abweichung, Textähnlichkeit) |
+| Vergleich (Ollama) | `eval_count`/`eval_duration`, `prompt_eval_*`, `load_duration`, Größe und VRAM aus `/api/ps`, Format und Quantisierung aus `/api/show`, RSS der Ollama-Prozesse |
+
+Ausgabe: `benchmark-<name>-<zeit>.json` (Schema `uds7modell.benchmark/1`) und `.md` im Ordner `--aus`. Der Dateicache wird nicht
+geleert; der Wert gilt für den jeweiligen Cachezustand.

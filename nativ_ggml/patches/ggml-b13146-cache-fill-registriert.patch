@@ -1,0 +1,31 @@
+--- a/ggml/src/ggml-cuda/internal-ops.cu
++++ b/ggml/src/ggml-cuda/internal-ops.cu
+@@ -483,7 +483,18 @@
+         (void) cudaGetLastError();
+         return false;
+     }
+-    return attr.type == cudaMemoryTypeHost && attr.devicePointer == host;
++    // u7g (patch point 7): host memory registered in place (cudaHostRegister of a file view) may have a device address of its own
++    return attr.type == cudaMemoryTypeHost && attr.devicePointer != nullptr;
++}
++
++// u7g (patch point 7): the address at which the device reads the host memory (the host address for cudaMallocHost)
++static const char * ggml_cuda_internal_cache_fill_device(const char * host) {
++    cudaPointerAttributes attr;
++    if (cudaPointerGetAttributes(&attr, host) != cudaSuccess || attr.devicePointer == nullptr) {
++        (void) cudaGetLastError();
++        return host;
++    }
++    return (const char *) attr.devicePointer;
+ }
+ 
+ static bool cache_overlap(const ggml_tensor * a, const ggml_tensor * b) {
+@@ -540,7 +551,7 @@
+     // the result is the list, in place
+     const ggml_cuda_kernel_launch_params launch_params(dim3(CUDA_CACHE_FILL_BLOCKS), dim3(CUDA_CACHE_BLOCK_SIZE), 0, side);
+     ggml_cuda_kernel_launch(cache_fill, launch_params,
+-        (const int32_t *) dst->data, host, (char *) rows->data, (int) dst->ne[0], (int64_t) rows->nb[dim]);
++        (const int32_t *) dst->data, ggml_cuda_internal_cache_fill_device(host), (char *) rows->data, (int) dst->ne[0], (int64_t) rows->nb[dim]);
+ }
+ 
+ // ggml_internal_cache_book: the part of ggml_internal_cache_assign that its result does not need, in place on lru:

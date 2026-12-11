@@ -1,0 +1,490 @@
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -534,6 +534,30 @@
+                                    void * set_tensor_data_ud, // userdata for function
+               struct llama_model_params   params);
+ 
++    // user mode (llama_model_init_from_user) only: let the caller provide host memory for single tensors (e.g. a read-only file
++    // mapping of an input-layer table read via get_rows). Before the model buffers are allocated, the loader asks the callback for
++    // every tensor placed in a host buffer type (CPU, CUDA_Host). If it returns an address and a buffer containing it, the tensor
++    // is placed there (ggml_backend_tensor_alloc); otherwise it goes into the model buffer as before. The buffer is owned by the
++    // caller and must outlive the model; set_tensor_data is still called for the tensor. Pass nullptr to unset.
++    typedef void * (*llama_model_user_ptr_t)(const char * name, size_t nbytes, ggml_backend_buffer_t * buffer, void * userdata);
++    LLAMA_API void llama_model_set_user_ptr_cb(llama_model_user_ptr_t cb, void * userdata);
++
++    // user mode: register a read-only mapping of a whole file [addr, addr + size) that holds host weights of the model (placed there
++    // with llama_model_set_user_ptr_cb), so that the MoE cache reads its misses from the file into its ring of pinned slots
++    // (direct I/O, or buffered reads with LLAMA_MOE_CACHE_READER_BUFFERED=1) instead of uploading from the mapping. Such mappings are
++    // never page-locked by the MoE cache. The mapping is owned by the caller and must outlive the model; call before creating contexts
++    LLAMA_API void llama_model_add_user_mapping(struct llama_model * model, const char * path, const void * addr, size_t size);
++
++    // counters of the MoE cache of a context since its creation, out[8]:
++    // hits, misses, uploaded bytes for ubatches of up to 8 tokens, the same for larger ubatches, then the slots and the host expert bytes
++    // synchronizes the context; returns false (out untouched) if the context has no MoE cache
++    LLAMA_API bool llama_moe_cache_get_stats(struct llama_context * ctx, uint64_t * out);
++
++    // u7g (patch point 9): counters of the reader of the MoE cache since the context was created, out[11]: upload calls, pieces, bytes
++    // read, ns waiting for reads, ns waiting for slots, ns in the uploads, lookups of the host (copy), ns in them, then the threads, slots
++    // and piece size of the reader (0 without reader); synchronizes the context; false (out untouched) without MoE cache
++    LLAMA_API bool llama_moe_cache_get_reader_stats(struct llama_context * ctx, uint64_t * out);
++
+     // Load a model from a file
+     // If the file is split into multiple parts, the file name must follow this pattern: <name>-%05d-of-%05d.gguf
+     // If the split file name does not follow this pattern, use llama_model_load_from_splits
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -5155,6 +5155,33 @@
+ // perf
+ //
+ 
++bool llama_context::moe_cache_get_stats(uint64_t * out) {
++    if (!moe_cache) {
++        return false;
++    }
++    synchronize();
++    moe_cache->get_stats(out);
++    return true;
++}
++
++bool llama_moe_cache_get_stats(llama_context * ctx, uint64_t * out) {
++    return ctx != nullptr && out != nullptr && ctx->moe_cache_get_stats(out);
++}
++
++// u7g (patch point 9)
++bool llama_context::moe_cache_get_reader_stats(uint64_t * out) {
++    if (!moe_cache) {
++        return false;
++    }
++    synchronize();
++    moe_cache->get_reader_stats(out);
++    return true;
++}
++
++bool llama_moe_cache_get_reader_stats(llama_context * ctx, uint64_t * out) {
++    return ctx != nullptr && out != nullptr && ctx->moe_cache_get_reader_stats(out);
++}
++
+ llama_perf_context_data llama_perf_context(const llama_context * ctx) {
+     llama_perf_context_data data = {};
+ 
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -289,6 +289,10 @@
+ 
+     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
+ 
++    // see llama_moe_cache_get_stats
++    bool moe_cache_get_stats(uint64_t * out);
++    bool moe_cache_get_reader_stats(uint64_t * out); // u7g (patch point 9)
++
+ private:
+     llm_graph_result * get_gf_res_prev();
+ 
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -1276,8 +1276,11 @@
+             const size_t nbytes = ggml_nbytes(t_meta);
+             LLAMA_LOG_WARN("model has unused tensor %s (size = %zu bytes) -- ignoring\n", tn.str().c_str(), nbytes);
+ 
+-            size_data -= nbytes;
+-            n_created++;
++            // without a file nothing is counted in n_tensors/size_data (llama_model_init_from_user), so nothing is taken off
++            if (!files.empty()) {
++                size_data -= nbytes;
++                n_created++;
++            }
+ 
+             return nullptr;
+         }
+@@ -1448,13 +1451,19 @@
+     };
+ 
+     if (files.empty()) {
+-        if (flags & TENSOR_SKIP_IF_VIRTUAL) {
++        // a merged weight is virtual only if the user metadata does not list it (llama_model_init_from_user with a GGUF table)
++        if ((flags & TENSOR_SKIP_IF_VIRTUAL) &&
++                (gguf_get_n_tensors(metadata) == 0 || gguf_find_tensor(metadata, tn.str().c_str()) == -1)) {
+             return nullptr;
+         }
+         ggml_type type = GGML_TYPE_F32;
+         const int64_t tid = gguf_find_tensor(metadata, tn.str().c_str());
+         if (tid != -1) {
+             type = gguf_get_tensor_type(metadata, tid);
++        } else if ((flags & TENSOR_NOT_REQUIRED) && gguf_get_n_tensors(metadata) > 0) {
++            // the user metadata lists its tensors and this optional one is not among them: do not create it
++            // (otherwise e.g. ffn_gate_up_exps or attention biases are created as F32 and replace the tensors that exist)
++            return nullptr;
+         }
+ 
+         // for tensors that are not required some of the dimensions can be invalid:
+@@ -1484,7 +1493,10 @@
+         ggml_set_name(&t_meta, tn.str().c_str());
+ 
+         ggml_backend_buffer_type_t buft = buft_for_tensor(&t_meta);
+-        GGML_ASSERT(buft != nullptr);
++        if (buft == nullptr) {
++            // skipped tensor (TENSOR_SKIP or an op of GGML_OP_NONE): same as the branch with a file below
++            return nullptr;
++        }
+         ggml_context * ctx = ctx_for_buft(buft);
+         ggml_tensor * ret = ggml_dup_tensor(ctx, &t_meta);
+         ggml_set_name(ret, tn.str().c_str());
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -1857,6 +1857,24 @@
+     prec_policy.load(ml, *this);
+ }
+ 
++// user-provided host memory for single tensors (llama_model_set_user_ptr_cb, user mode only)
++static llama_model_user_ptr_t g_u7g_user_ptr_cb = nullptr;
++static void * g_u7g_user_ptr_ud = nullptr;
++
++void llama_model_set_user_ptr_cb(llama_model_user_ptr_t cb, void * userdata) {
++    g_u7g_user_ptr_cb = cb;
++    g_u7g_user_ptr_ud = userdata;
++}
++
++void llama_model_add_user_mapping(struct llama_model * model, const char * path, const void * addr, size_t size) {
++    if (model == nullptr || path == nullptr || addr == nullptr || size == 0) {
++        return;
++    }
++    llama_model::mapping m = { path, addr, size };
++    m.pin = false;
++    model->user_mappings.push_back(m);
++}
++
+ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+     const auto & split_mode   = params.split_mode;
+     const bool use_mlock      = params.load_mode == LLAMA_LOAD_MODE_MLOCK || params.load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK;
+@@ -2045,6 +2063,37 @@
+             continue;
+         }
+ 
++        // user mode: tensors in caller-provided host memory (llama_model_set_user_ptr_cb)
++        size_t n_user_ptr = 0;
++        bool all_user_ptr = true;
++        if (ml.files.empty() && !ml.no_alloc && g_u7g_user_ptr_cb && ggml_backend_buft_is_host(buft)) {
++            for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
++                if (t->data != nullptr || t->view_src != nullptr) {
++                    continue;
++                }
++                ggml_backend_buffer_t ub = nullptr;
++                void * p = g_u7g_user_ptr_cb(ggml_get_name(t), ggml_nbytes(t), &ub, g_u7g_user_ptr_ud);
++                if (p != nullptr && ub != nullptr) {
++                    if (ggml_backend_tensor_alloc(ub, t, p) != GGML_STATUS_SUCCESS) {
++                        throw std::runtime_error(format("tensor %s: placing in user buffer failed", ggml_get_name(t)));
++                    }
++                    ggml_backend_buffer_set_usage(ub, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++                    LLAMA_LOG_INFO("%s: tensor '%s' (%.2f MiB) in user memory (%s)\n", __func__, ggml_get_name(t),
++                        ggml_nbytes(t) / 1024.0 / 1024.0, ggml_backend_buffer_name(ub));
++                    n_user_ptr++;
++                    if (t == per_layer_tok_embd) {
++                        // read on demand from the caller's (file-backed) memory: prefetch the rows like a lazy tensor
++                        LLAMA_LOG_INFO("%s: enabling prefetch for '%s'\n", __func__, ggml_get_name(t));
++                        can_prefetch.insert(t);
++                    }
++                } else {
++                    all_user_ptr = false;
++                }
++            }
++        } else {
++            all_user_ptr = false;
++        }
++
+         // check if it is possible to use buffer_from_host_ptr with this buffer type
+         ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+         if (!dev) {
+@@ -2095,6 +2144,12 @@
+             } else {
+                 buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft); // real buffer
+             }
++            if (buf == nullptr && n_user_ptr > 0 && all_user_ptr) {
++                // all tensors of this context live in caller-provided memory: no model buffer needed
++                pimpl->ctxs_bufs.emplace_back(std::move(ctx_ptr), std::vector<ggml_backend_buffer_ptr>{});
++                ctx_bufs.emplace_back(ctx, std::vector<ggml_backend_buffer_t>{});
++                continue;
++            }
+             if (buf == nullptr) {
+                 throw std::runtime_error(format("unable to allocate %s buffer", ggml_backend_buft_name(buft)));
+             }
+@@ -2638,6 +2693,7 @@
+     for (size_t i = 0; i < pimpl->mappings.size(); i++) {
+         res.push_back({ pimpl->mapping_paths[i], pimpl->mappings[i]->addr(), pimpl->mappings[i]->size() });
+     }
++    res.insert(res.end(), user_mappings.begin(), user_mappings.end());
+     return res;
+ }
+ 
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -999,8 +999,10 @@
+         std::string  path;
+         const void * addr;
+         size_t       size;
++        bool         pin = true; // false for mappings of the caller (llama_model_add_user_mapping): never page-locked
+     };
+     std::vector<mapping> get_mappings() const;
++    std::vector<mapping> user_mappings; // llama_model_add_user_mapping
+ 
+     // for quantize-stats only
+     std::vector<std::pair<std::string, struct ggml_tensor *>> tensors_by_name;
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -21,6 +21,7 @@
+ #include <sstream>
+ #include <stdexcept>
+ #include <thread>
++#include <chrono>
+ #include <unordered_map>
+ #include <unordered_set>
+ #include <vector>
+@@ -464,9 +465,19 @@
+         size_t          size;
+     };
+ 
+-    static constexpr int32_t n_threads = 8;
+-    static constexpr size_t  slot_size = 2ull*1024*1024; // per read
+-    static constexpr int32_t n_slots   = 4*n_threads;    // per device, so that the reads run ahead of the uploads
++    // u7g (patch point 9): threads, slots and piece size from the environment, the defaults are the upstream values
++    // (LLAMA_MOE_CACHE_READER_THREADS, LLAMA_MOE_CACHE_READER_SLOTS, LLAMA_MOE_CACHE_READER_PIECE_KIB, a piece is at most a slot)
++    static int32_t env_int(const char * name, int32_t def, int32_t lo, int32_t hi) {
++        const char * v = getenv(name);
++        return v != nullptr && *v != '\0' ? std::clamp(atoi(v), lo, hi) : def;
++    }
++    const int32_t n_threads  = env_int("LLAMA_MOE_CACHE_READER_THREADS", 8, 1, 64);
++    static constexpr size_t slot_size = 2ull*1024*1024; // per read
++    const int32_t n_slots    = env_int("LLAMA_MOE_CACHE_READER_SLOTS", 4*n_threads, 2, 1024); // per device, so that the reads run ahead of the uploads
++    const size_t  piece_size = (size_t) env_int("LLAMA_MOE_CACHE_READER_PIECE_KIB", (int32_t) (slot_size/1024), 4, (int32_t) (slot_size/1024))*1024;
++
++    // u7g (patch point 9): counters, see llama_moe_cache_get_reader_stats
++    uint64_t n_calls = 0, n_pieces = 0, wait_read_ns = 0, wait_slot_ns = 0, upload_ns = 0;
+ 
+ #ifdef _WIN32
+     using native_file = HANDLE; // opened for overlapped I/O, so that the reads of the threads run concurrently
+@@ -528,6 +539,10 @@
+     moe_cache_reader(const llama_model & model, const std::vector<ggml_backend_t> & backends) {
+ #if defined(__linux__) || defined(_WIN32) || (defined(__APPLE__) && TARGET_OS_IOS)
+         size_t align_max = 1;
++        // u7g (patch point 8): LLAMA_MOE_CACHE_READER_BUFFERED=1 reads through the page cache of the system (overlapped, buffered):
++        // repeated misses come from the file cache, not from the working set of the process
++        const char * env_buffered = getenv("LLAMA_MOE_CACHE_READER_BUFFERED");
++        const bool buffered = env_buffered != nullptr && atoi(env_buffered) != 0;
+         for (const auto & m : model.get_mappings()) {
+ #if defined(__APPLE__) && TARGET_OS_IOS
+             // no O_DIRECT: F_NOCACHE skips the page cache, the reads stay page aligned
+@@ -535,16 +550,16 @@
+             const size_t align  = (size_t) sysconf(_SC_PAGESIZE);
+             const bool   direct = fcntl(f->file_id(), F_NOCACHE, 1) != -1;
+ #else
+-            auto f = std::make_unique<llama_file>(m.path.c_str(), "rb", true);
+-            const size_t align  = f->read_alignment();
+-            const bool   direct = f->has_direct_io();
++            auto f = std::make_unique<llama_file>(m.path.c_str(), "rb", !buffered);
++            const size_t align  = buffered ? 1 : f->read_alignment();
++            const bool   direct = buffered || f->has_direct_io();
+ #endif
+             if (!direct || f->size() != m.size || align == 0 || (align & (align - 1)) != 0 || align > slot_size) {
+                 LLAMA_LOG_WARN("%s: no direct I/O for %s, its experts are read through mmap\n", __func__, m.path.c_str());
+                 continue;
+             }
+ #ifdef _WIN32
+-            const HANDLE fd = ReOpenFile((HANDLE) _get_osfhandle(f->file_id()), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED);
++            const HANDLE fd = ReOpenFile((HANDLE) _get_osfhandle(f->file_id()), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, (buffered ? 0 : FILE_FLAG_NO_BUFFERING) | FILE_FLAG_OVERLAPPED);
+             if (fd == INVALID_HANDLE_VALUE) {
+                 LLAMA_LOG_WARN("%s: no direct I/O for %s, its experts are read through mmap\n", __func__, m.path.c_str());
+                 continue;
+@@ -588,7 +603,7 @@
+         for (int32_t i = 0; i < n_threads; ++i) {
+             workers.emplace_back([this] { worker(); });
+         }
+-        LLAMA_LOG_INFO("%s: reading the uploaded experts with direct I/O, %d threads, %d pinned slots of %zu MiB per device\n", __func__, n_threads, n_slots, slot_size/1024/1024);
++        LLAMA_LOG_INFO("%s: reading the uploaded experts with %s, %d threads, %d pinned slots of %zu MiB, pieces of %zu KiB per device\n", __func__, buffered ? "buffered reads" : "direct I/O", n_threads, n_slots, slot_size/1024/1024, piece_size/1024);
+ #else
+         GGML_UNUSED(model);
+         GGML_UNUSED(backends);
+@@ -698,6 +713,10 @@
+ 
+     // the ranges outside of the mappings with direct I/O are uploaded from their source
+     void upload(ggml_backend_t backend, const std::vector<range> & ranges) {
++        using clk = std::chrono::steady_clock;
++        const auto t_upload = clk::now();
++        struct zeit { uint64_t & ns; clk::time_point t0; ~zeit() { ns += (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(clk::now() - t0).count(); } } z_upload{ upload_ns, t_upload };
++        n_calls++;
+         const auto it = stages.find(backend);
+         if (!ok || it == stages.end()) {
+             for (const range & r : ranges) {
+@@ -718,7 +737,7 @@
+             for (size_t done = 0; done < r.size; ) {
+                 const size_t offs   = (r.src - f->addr) + done;
+                 const size_t skew   = offs & (f->align - 1);
+-                const size_t n      = std::min(r.size - done, slot_size - skew);
++                const size_t n      = std::min(r.size - done, std::max(piece_size, f->align) - skew);
+                 const size_t n_read = GGML_PAD(skew + n, f->align);
+                 const size_t start  = offs - skew;
+                 pieces.push_back({ f->fd, start, n_read, std::min(n_read, f->size - start), f->align, nullptr, r.dst, r.offs + done, r.src + done, skew, n });
+@@ -738,12 +757,14 @@
+             while (ok && n_disp < pieces.size() && n_disp < i + st.slots.size()) {
+                 slot & s = st.slots[(st.next + n_disp) % st.slots.size()];
+                 if (s.busy) {
++                    const auto t0 = clk::now();
+                     if (s.event) {
+                         ggml_backend_event_synchronize(s.event);
+                     } else {
+                         ggml_backend_synchronize(backend);
+                     }
+                     s.busy = false;
++                    wait_slot_ns += (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(clk::now() - t0).count();
+                 }
+                 pieces[n_disp].buf = s.data;
+                 {
+@@ -755,8 +776,10 @@
+ 
+             const piece & p = pieces[i];
+             if (p.buf != nullptr) {
++                const auto t0 = clk::now();
+                 std::unique_lock<std::mutex> lock(mutex);
+                 cv_done.wait(lock, [&] { return state[i] != 0; });
++                wait_read_ns += (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(clk::now() - t0).count();
+                 if (state[i] == 2 && ok) {
+                     LLAMA_LOG_WARN("%s: direct I/O read failed, reading the experts through mmap from now on\n", __func__);
+                     ok = false;
+@@ -764,6 +787,7 @@
+             }
+             if (p.buf != nullptr && state[i] == 1) {
+                 ggml_backend_tensor_set_async(backend, p.dst, p.buf + p.skew, p.dst_offs, p.n);
++                n_pieces++;
+                 slot & s = st.slots[(st.next + i) % st.slots.size()];
+                 if (s.event) {
+                     ggml_backend_event_record(s.event, backend);
+@@ -868,6 +892,9 @@
+             }
+             const uintptr_t ptr = (uintptr_t) t->data;
+             for (const auto & m : mappings) {
++                if (!m.pin) {
++                    continue; // u7g (patch point 8): a mapping of the caller stays pageable
++                }
+                 const uintptr_t base = (uintptr_t) m.addr;
+                 if (ptr >= base && ptr + size <= base + m.size) {
+                     if (ranges.emplace(t->data, size).second) {
+@@ -1593,7 +1620,9 @@
+         }
+         for (int32_t il : g.layers) {
+             for (ggml_tensor * w : layers[il].experts) {
+-                if (ggml_backend_buffer_get_type(w->buffer) != buft_host ||
++                // u7g (patch point 7): also host weights in caller memory that the device can read at their host address
++                // (a file view page-locked in place); supports_op of the fill checks that address
++                if ((ggml_backend_buffer_get_type(w->buffer) != buft_host && !ggml_backend_buffer_is_host(w->buffer)) ||
+                         !ggml_backend_supports_op(backend, build_fill(ctx.get(), w, bindings.at(w).cached, assign))) {
+                     return false;
+                 }
+@@ -1811,11 +1840,17 @@
+         return n;
+     }
+ 
++    // u7g (patch point 9): time in the lookup of the host (copy), number of such lookups
++    uint64_t host_copy_ns = 0, host_copy_n = 0;
++
+     bool copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph) {
+         const auto it = layer_of.find(src);
+         if (it == layer_of.end()) {
+             return false;
+         }
++        const auto t_copy = std::chrono::steady_clock::now();
++        struct zeit { uint64_t & ns; std::chrono::steady_clock::time_point t0; ~zeit() { ns += (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count(); } } z_copy{ host_copy_ns, t_copy };
++        host_copy_n++;
+         const int32_t il      = it->second.first;
+         const bool    has_cpu = it->second.second;
+         layer & l = layers[il];
+@@ -2041,7 +2076,13 @@
+         // two passes: the cached experts are computed while the missing ones are copied, then the copied ones
+         // the rows of the experts that a pass skips must be zero: a bias would make them count for the input scale of the down projection,
+         // and a LoRA adds its delta for all the selected experts
+-        const bool two_pass = !layer.biases && g.loras->empty();
++        // u7g (patch point 10): LLAMA_MOE_CACHE_ONE_PASS=1 computes the experts in one pass after the copies (as with biases or LoRAs),
++        // no second pass and no merge; default off (two passes, upstream)
++        static const bool one_pass = [] {
++            const char * v = getenv("LLAMA_MOE_CACHE_ONE_PASS");
++            return v != nullptr && atoi(v) != 0;
++        }();
++        const bool two_pass = !layer.biases && g.loras->empty() && !one_pass;
+ 
+         llama_moe_cache_lookup res;
+         res.il    = il;
+@@ -2128,6 +2169,43 @@
+     }
+ }
+ 
++void llama_moe_cache::get_reader_stats(uint64_t * out) {
++    const auto * r = pimpl->reader.get();
++    out[0] = r ? r->n_calls : 0;
++    out[1] = r ? r->n_pieces : 0;
++    out[2] = r ? r->bytes : 0;
++    out[3] = r ? r->wait_read_ns : 0;
++    out[4] = r ? r->wait_slot_ns : 0;
++    out[5] = r ? r->upload_ns : 0;
++    out[6] = pimpl->host_copy_n;
++    out[7] = pimpl->host_copy_ns;
++    out[8] = r ? (uint64_t) r->n_threads : 0;
++    out[9] = r ? (uint64_t) r->n_slots : 0;
++    out[10] = r ? (uint64_t) r->piece_size : 0;
++}
++
++void llama_moe_cache::get_stats(uint64_t * out) {
++    uint64_t n_slots = 0;
++    for (auto & g : pimpl->groups) {
++        if (g.n_slots > 0 && g.dev.ok) {
++            pimpl->download(g);
++        }
++        n_slots += (uint64_t) g.n_slots;
++    }
++    uint64_t host_bytes = 0;
++    for (const auto & d : pimpl->devices) {
++        host_bytes += (uint64_t) d.host_bytes;
++    }
++    out[0] = pimpl->stats_small.hits;
++    out[1] = pimpl->stats_small.misses;
++    out[2] = pimpl->stats_small.bytes;
++    out[3] = pimpl->stats_large.hits;
++    out[4] = pimpl->stats_large.misses;
++    out[5] = pimpl->stats_large.bytes;
++    out[6] = n_slots;
++    out[7] = host_bytes;
++}
++
+ std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown() const {
+     std::map<ggml_backend_buffer_type_t, size_t> res;
+     for (const auto & d : pimpl->devices) {
+--- a/src/llama-moe-cache.h
++++ b/src/llama-moe-cache.h
+@@ -85,6 +85,11 @@
+ 
+     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
+ 
++    // counters since creation, see llama_moe_cache_get_stats; reads the state of the lookups within the graph from the devices
++    void get_stats(uint64_t * out);
++    // u7g (patch point 9): see llama_moe_cache_get_reader_stats
++    void get_reader_stats(uint64_t * out);
++
+ private:
+     struct impl;
+     std::unique_ptr<impl> pimpl;
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -212,6 +212,17 @@
+                                                 ple_name.c_str(), ple_w->tensor->ne[1], ple_rows));
+             }
+             ple_rows = ple_w->tensor->ne[1];
++        } else if (ml.metadata != nullptr) {
++            // llama_model_init_from_user: no file weights, but the user metadata lists the padded table
++            const int64_t tid = gguf_find_tensor(ml.metadata, ple_name.c_str());
++            if (tid >= 0) {
++                const int64_t rows = gguf_get_tensor_ne(ml.metadata, tid)[1];
++                if (rows < ple_rows) {
++                    throw std::runtime_error(format("%s has %" PRId64 " rows, too few for the PLE head ranges (%" PRId64 ")",
++                                                    ple_name.c_str(), rows, ple_rows));
++                }
++                ple_rows = rows;
++            }
+         }
+ 
+         per_layer_tok_embd = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight"),

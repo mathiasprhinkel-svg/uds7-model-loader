@@ -1,0 +1,45 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "uds7modell"
+version = "0.1.0"
+description = "Konverter und Lader für Sprachmodelle im UDS7-Format: BF16 verlustfrei (gchunk Lesezeit/BXF2), Experten über einen Pager, Rechenweg über llama.cpp"
+readme = "README.md"
+requires-python = ">=3.11"
+license = {text = "Apache-2.0"}
+dependencies = ["numpy>=1.26", "torch>=2.4"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3",
+]
+
+[project.urls]
+Repository = "https://github.com/mathiasprhinkel-svg/uds7-model-loader"
+"UDiSCo (Systemanforderung)" = "https://threadcore.de/udisco/"
+
+[project.optional-dependencies]
+chat = ["tokenizers>=0.20", "jinja2>=3.1"]
+messen = ["psutil>=5.9"]
+pruefen = ["pytest>=8", "tokenizers>=0.20", "jinja2>=3.1"]
+
+[project.scripts]
+uds7modell = "uds7modell.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "referenz"}
+
+[tool.setuptools.packages.find]
+where = ["referenz"]
+include = ["uds7modell*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["referenz", "tests"]
+addopts = "-ra"
+
+[tool.ruff]
+line-length = 140
+target-version = "py311"

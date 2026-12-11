@@ -1,0 +1,196 @@
+# Architektur
+
+`uds7modell` ist ein eigenständiges Python-Paket unter `referenz/uds7modell`. Es braucht außer numpy und torch keine Python-Abhängigkeit und enthält keine UDiSCo-Quellen. UDS7 wird nur über die native Bibliothek des UDiSCo-Werkzeugs
+geschrieben und gelesen (ctypes auf die exportierten Funktionen).
+
+## Bausteine
+
+| Modul | Aufgabe |
+|---|---|
+| `nativ` | Bibliothek suchen und Mindestfassung prüfen. Schreiber `udisco_uds7_pack_write` (gchunk, Codec `auto-lesezeit`), chunkweiser Leser auf dem Speicherabbild (SHA-256 je Chunk und Datei in der Bibliothek), Kartenweg (`udisco_bxf2_karte_bedarf/_sammeln/_nachbildung/_pruefsumme`), Prüfakte (`udisco_pruefakte_erstellen`) |
+| `quellen` | eigener safetensors-Leser (JSON-Kopf geprüft, Werte als Speicherabbild) und eigener GGUF-Kopfleser (Fassung 2 und 3); quantisierte GGUF-Typen werden abgelehnt; kein Code aus dem Download wird ausgeführt |
+| `konverter` | Herkunft prüfen (SHA-256 je Datei, optional gegen `<quelle>.pruefsummen.json`), Experten je Schicht und übrige Tensoren packen, Manifest zuletzt, Rundreise gegen die Quelle, Prüfakte je Archiv, Beleg |
+| `ablage` | Format `uds7modell/1` lesen: Manifest, Begleitdateien, Tensoren mit SHA-256-Prüfung, Expertenablage je Schicht |
+| `bauarten` | Register Familie → Rechenmodul. Erste Bauart `qwen3_5_moe` (Qwen3.5/3.6-MoE, Sprachteil): Gated DeltaNet, Gated Attention, MoE mit geteiltem Experten, eigene Fassung des Moduls |
+| `lader` | Laden (Bauart, Tempo, Grenzen), Pager mit zwei LRU-Stufen (Karte, RAM) und Zählern, Tokenizer und Chat-Vorlage der Quelle, Erzeugen mit Zustand, Ollama-Optionen |
+| `benchmark` | mehrachsige Messung mit Vergleich über eine Ollama-Schnittstelle, JSON-Protokoll und Markdown |
+| `cli` | Befehlszeile `uds7modell` |
+
+## Datenfluss
+
+1. **Konvertieren:** Die Quelle wird nur gelesen. Expertentensoren (`gate_up_proj` [E, 2I, D], `down_proj` [E, D, I]) zerlegt
+   die Bauartregel in gate, up und down je Experte. Diese Sichten gehen ohne Kopie aus dem Speicherabbild an den nativen
+   Schreiber. Die übrigen Tensoren gehen unverändert in Tensorarchive zu höchstens 1 GiB Rohbytes. Bild- und MTP-Tensoren der
+   Quelle werden mitkonvertiert (bitgleich), aber nicht gerechnet.
+2. **Prüfen:** Jeder Tensor wird gegen seine SHA-256 und gegen die neu gelesene Quelle geprüft. Die Experten werden wieder zu den
+   Quelltensoren zusammengesetzt und gegen deren SHA-256 geprüft. Dazu kommt die native Prüfakte je Archiv und SHA-256 jeder
+   Archivdatei.
+3. **Laden:** Manifest, Bauart und Tokenizer werden gelesen; die Tensoren außerhalb der Experten liegen auf dem Rechengerät.
+   Experten holt der Pager je Route.
+4. **Antworten:** Die Chat-Vorlage der Quelle läuft in einer unveränderlichen Jinja-Sandbox (ChatML als Rückfall mit Grund).
+   Danach folgen der Prefill und je Token ein Schritt mit Zustand: Faltungsrest und Deltaregel-Zustand je DeltaNet-Schicht, K/V
+   je Aufmerksamkeitsschicht.
+
+## Pager
+
+Zwei LRU-Stufen: `karte_experten` (Kartenspeicher, nur wenn das Rechengerät eine Karte ist) und `ram_experten`. Ohne feste
+Zahlen rechnet der Lader die Grenzen so:
+- RAM: Anteil 0,4 des verfügbaren Speichers, höchstens 24 GB, 16 GB Reserve bleiben frei;
+- Karte: der nach dem Aufbau freie Kartenspeicher minus 2,5 GB Abstand.
+
+Fehlt ein Experte in beiden Stufen, wird er gelesen. Auf der CPU dekodiert die Bibliothek beim Lesen. Mit
+`kartenweg='cuda'` sammelt die Bibliothek die Chunks gespeichert (Exponentenfenster unverändert) in einen Kartenpuffer; er geht
+komprimiert auf die Karte, und der Kartenkern dekodiert ihn dort (Starter `udisco_karte` aus dem Werkzeug, Kern gleich dem der
+`udisco_uds7`, PTX mit NVRTC, Start auf dem torch-Strom, je Start höchstens 16 Experten). Dekodierte Experten liegen dann nur
+in der Kartenstufe; die RAM-Stufe hält stattdessen die gesammelten, noch komprimierten Stücke je Experte (Bytes und Stücktabelle,
+auf Anfang 0 umgerechnet) im selben RAM-Betrag. Eine Gruppe aus RAM-Treffern und frisch gesammelten Experten wird auf der Karte
+zusammengesetzt (Anfang, Zielplatz und erste Einheit je Stück fortlaufend); ein RAM-Treffer spart das Sammeln aus dem Archiv. `kartenweg='nachbildung'` rechnet denselben Kern auf dem Rechner. Fehlerbits und die beiden Summen je Stück
+werden vor der Nutzung geprüft. Die Zähler stehen in [FUNKTIONEN.md](FUNKTIONEN.md).
+
+## Quant-Kern (`experten_rechnen='kern'`)
+
+Bei einer GGUF-Quelle bleiben die Expertenblöcke in Pager und Kartenstufe roh. `GgufGewichte.experten_rechnen` sortiert die Zeilen
+einer Schicht stabil nach Experte, teilt sie in Gruppen zu höchstens 8 und startet den Kern der Kartenbibliothek (`udisco_quant_*`)
+einmal für Gate und Up aller Gruppen (gleicher Blocktyp) und einmal für Down; dazwischen SiLU × Up in float32, danach Gewichtung,
+Rückordnung mit `index_copy_` und Summe über die k Experten -- deterministisch, ohne atomare Additionen. Der Kern: ein Warp je
+Matrixzeile, Spur s nimmt die Achtergruppen s, s+32, …, Akkumulation mit fmaf in fester Folge, danach Schmetterlingssumme über
+16, 8, 4, 2, 1; die Nachbildung der Bibliothek rechnet genau diese Folge, Karte und Nachbildung sind bitgleich. NVRTC übersetzt mit
+`--fmad=false`, der Rechnerbau mit `/fp:precise` bzw. `-ffp-contract=off`. Blocktypen ohne Kern (etwa Q4_K) rechnen über torch; Q6_K
+rechnet der Kern ab UDiSCo 1.42.7 (`zq_acht` Typ 14, Wert = (d · Skala) · (q − 32) wie ggml `dequantize_row_q6_K`).
+
+## Dichter Kern (`dicht_rechnen='kern'`)
+
+Die dichten Gewichte (lineare Aufmerksamkeit, Aufmerksamkeit, Router, geteilter Experte, Kopf) liegen auf der Karte in float16 bzw.
+bfloat16. Der torch-Weg wandelt sie bei jedem Aufruf mit `W.to(float32)` um und rechnet dann `F.linear`; diese Kopien waren nach
+M1 45 % der Kartenzeit. `DichtRechner` gibt das Produkt stattdessen dem Quant-Kern mit den Typen F16 (1) und BF16 (30): dieselbe
+Spurfolge wie bei den Blöcken (Achtergruppen, fmaf, Schmetterlingssumme), Gewichte und Eingabe mit 16-Byte-Ladebefehlen, ein
+Kernstart je Produkt ohne Eintragstabelle (`udisco_quant_karte_matvec_eins`). Er gilt nur bis 8 Eingabezeilen (Erzeugen); im
+Prefill lohnt die Kopie, dort und bei unpassenden Fällen (dtype, Gerät, Ausrichtung, Spalten kein Vielfaches von 8) liefert er None
+und die Bauart rechnet über torch (Funktion `linear` der Bauart).
+
+## Dichte Blöcke (`dicht_als='bloecke'`)
+
+Die GGUF Q3_K_S speichert die dichten Schichten blockquantisiert: geteilter Experte, Aufmerksamkeit und lineare Aufmerksamkeit in
+Q8_0, Einbettung und Kopf in Q6_K; nur Router, Normen und kleine Zustandstensoren sind F32. Der Lader legte sie bisher als float16
+auf die Karte (dicht 4.949.002.752 statt 2.431.846.912 B, M4 a). Mit `dicht_als=bloecke` liefert `GgufGewichte.tensor` für diese
+Tensoren ein `Blockgewicht`: die rohen Blöcke als uint8 [Zeilen, Bytes je Zeile] mit Typ und Form. `DichtRechner` rechnet darauf
+mit `udisco_quant_karte_matvec_eins` (bis 8 Zeilen je Start, bis 8 Starts); mehr Zeilen (Prefill) entpackt er für den Schritt
+(`to(float32)`, gezählt in `bloecke_rueckfall`). Die Einbettung ist immer ein Blockgewicht (`zeilen_entpacken`: nur die Zeilen der
+Token, float32 wie ggml get_rows). Das MoE-Bündel nimmt den geteilten Experten als Q8_0-Blöcke, ohne Ausrichtungsprüfung (die gilt
+nur für F16/BF16). Die Umordnungen der V-Köpfe des DeltaNet (`gguf_umrechnen_bloecke` der Bauart) gelten auf Blockebene: Zeilen-
+umordnungen direkt, Spaltengruppen nur, wenn die Kopfbreite ein Vielfaches der Werte je Block ist (echtes Modell 128, Probemodell 8:
+dort bleibt `out_proj` entpackt). Typen, die die Bibliothek nicht rechnet (`QuantKarte.typ_da`), bleiben entpackt.
+
+## MoE-Bündel (`experten_rechnen='buendel'`)
+
+Nach M3 wartete die Karte auf den Rechner: rund 3550 Kartenaufrufe je Token, und je Schicht rechnete der Weg `kern` auf dem Rechner
+Sortierung, Gruppen und Zeigerlisten, schickte je Start eine Eintragstabelle aus dem Auslagerungsspeicher auf die Karte und
+verband die Starts mit einzelnen torch-Schritten (silu, Gewichtung, Rückordnung, Summe); der geteilte Experte kostete drei
+weitere Starts und das Tor zwei. `GgufGewichte.moe_buendel` rechnet beim Erzeugen (eine Stelle) das ganze MoE einer Schicht in
+zwei Starts: `zq_glu` rechnet h = silu(gate x) · (up x) für die k gerouteten Experten und den geteilten Experten zugleich (ein
+Block-y je Eintrag, Typen je Eintrag, also GGUF-Blöcke und float16 gemischt), `zq_runter` y = Σ g_e · (down_e h_e) in der Folge
+der Router-Plätze und zuletzt der geteilte Experte mit g = sigmoid(Tor-Logit). Der Auftrag (Zeiger und Typen von höchstens 16
+Einträgen) geht als Wertparameter des Starts mit, ohne Tabelle auf der Karte; die Router-Gewichte und das Tor-Logit liest der Kern
+selbst von der Karte. silu und sigmoid rechnen über `zq_exp` (Cephes-Polynom, ausgeschriebene fmaf), damit Karte und Nachbildung
+bitgleich bleiben. Den Abgleich mit dem Rechner gibt es weiter einmal je Schicht: der Pager braucht die Nummern der Experten (für feste Schichten entfällt er mit der Expertentabelle, siehe unten).
+Prefill, eine andere Rechenart als float32 oder unpassende Formen und Typen liefern None, dann rechnet `experten_rechnen` wie bei
+`kern` und der geteilte Experte über die dichten Schichten.
+
+## Expertentabelle (`experten_tabelle='karte'`)
+
+Das Bündel brauchte je Schicht einen Abgleich: `j.tolist()` holte die Nummern der Experten auf den Rechner, damit der Pager sie
+nachladen und der Auftrag ihre Adressen tragen konnte. Mit `experten_tabelle=karte` liegen ganze Schichten fest auf der Karte:
+`ExpertenPager.fest_laden` legt je Rolle (gate, up, down) einen zusammenhängenden Puffer [Experten, Schritt] an (Schritt = Bytes je
+Experte, auf 16 aufgerundet), liest alle Experten der Schicht parallel und mit SHA-256-Prüfung hinein und liefert die Tabelle
+int64 [Experten, 3] mit den Adressen (Basis + j · Schritt). Diese Schichten stehen außerhalb der LRU; `holen` liefert für sie Sichten
+in die Puffer. `zq_glu_tab` und `zq_runter_tab` (UDiSCo intern 1.42.8) lesen die Nummern des Routers (int64, aus topk), seine Gewichte
+und das Tor-Logit selbst von der Karte und holen die Adressen aus der Tabelle; der geteilte Experte kommt als letzter Eintrag aus dem
+Auftrag. Die Summenfolge ist dieselbe wie bei `zq_glu`/`zq_runter`, das Ergebnis also bitgleich zum Bündel. Eine Nummer außerhalb
+[0, Experten) setzt Bit 1, ein leerer Tabelleneintrag Bit 2 im Fehlerwort auf der Karte (atomicOr); der Eintrag zählt dann 0. Das
+Fehlerwort liest `antworten` einmal je Antwort (`tabelle_pruefen`); ist es gesetzt, wird die Antwort verworfen (`TabellenFehler`).
+Fest werden beim Laden Schichten, deren drei Typen der Kern rechnet (nur Blocktypen, kein F16/BF16 bei den gerouteten Experten),
+solange die Kartengrenze `karte_experten` reicht (höchstens `fest_schichten`); der Rest der Grenze bleibt der LRU, deren Schichten
+rechnen weiter mit Abgleich. Grenzen: höchstens 256 geroutete Einträge, Tabelle und Nummern auf 8 Byte, Gewichte, Tor und
+Fehlerwort auf 4 Byte ausgerichtet. Stand in `tempo['experten_tabelle']` (Schichten, Experten, Bytes), Zähler `tabelle` in
+`kern_zaehler`. Gemessen (M4 c, Qwen3.6 Q3_K_S): fasst die Kartengrenze nicht alle Schichten, verdrängen die festen Schichten die
+LRU der übrigen (34 fest, 11 Experten für 6 Schichten, 48 Experten je Token nachgeladen) und es bleibt ohne Gewinn; erst mit allen
+Schichten fest (`karte_experten` = Schichten × Experten) entfällt der Abgleich ganz.
+
+## Speicher auf der Karte (gezählt)
+
+`speicher.zaehlen` zählt aus der Tensortabelle der GGUF, ohne Gewichte zu lesen, was der Graphweg braucht, wenn alle Gewichte als
+Blöcke auf der Karte liegen (GGUF-Bytes), und was der heutige Lader auf die Karte legt: dichte Tensoren blockquantisiert entpackt als
+float16, F32 als float32 (`GgufGewichte.tensor`), geroutete Experten als Blöcke (`ExpertenPager`, Kartenstufe). Qwen3.6-35B-A3B
+UD-Q3_K_S (15.359.196.128 B, 733 Tensoren, 40 Schichten, davon 30
+mit linearer Aufmerksamkeit, 256 Experten, 8 je Token), gezählt am 10.12.2026:
+
+| Gruppe | Tensoren | Typen (heute als) | als Blöcke (B) | heute auf der Karte (B) |
+|---|---|---|---|---|
+| geroutete Experten | 120 | IQ3_S 37 (Blöcke), IQ3_XXS 80 (Blöcke), IQ4_XS 3 (Blöcke) | 12.916.359.168 | 12.916.359.168 |
+| geteilter Experte | 120 | Q8_0 120 (float16) | 133.693.440 | 251.658.240 |
+| Tor/Router | 80 | F32 80 (float32) | 84.213.760 | 84.213.760 |
+| Aufmerksamkeit | 40 | Q8_0 40 (float16) | 289.669.120 | 545.259.520 |
+| lineare Aufmerksamkeit (DeltaNet) | 240 | F32 150 (float32), Q8_0 90 (float16) | 1.089.216.000 | 2.032.934.400 |
+| Normen | 131 | F32 131 (float32) | 699.392 | 699.392 |
+| Einbettung | 1 | Q6_K 1 (float16) | 417.177.600 | 1.017.118.720 |
+| Kopf | 1 | Q6_K 1 (float16) | 417.177.600 | 1.017.118.720 |
+| **Summe** | 733 | | **15.348.206.080** | **17.865.361.920** |
+
+Ein Experte (gate + up + down) hat je Schicht 1.253.376 bis 1.359.872 B. Je Token gelesen (alle dichten
+Tensoren außer der Einbettung, eine Zeile der Einbettung, je Schicht die Top-8-Experten): als Blöcke
+2.418.307.216 B, heute 4.335.524.352 B. Die dichten Gewichte belegen heute
+4.949.002.752 statt 2.431.846.912 B. K/V-Cache, DeltaNet-Zustand, Aktivierungen und der Arbeitsspeicher
+der Kerne stehen nicht in der Tensortabelle und sind nicht gezählt.
+
+## Rechenweg ggml (`rechenweg='ggml'`)
+
+Für Modelle aus einer GGUF-Quelle (Blöcke unverändert in UDS7) kann statt der eigenen Bauart ggml/llama.cpp rechnen. Das UDS7-Modell
+bleibt die Ablage; eine GGUF-Datei entsteht nicht, auch nicht als Zwischenschritt.
+
+1. **Kopf:** Die GGUF-Metadaten stehen im Manifest nur als JSON ohne GGUF-Typen. Deshalb legt der Konverter die Rohbytes des
+   GGUF-Kopfs (Schlüssel mit Typen und Tensortabelle) als Begleitdatei `quelle/gguf_kopf.bin` ab. Für ältere Modelle legt
+   `uds7modell ggml-kopf <modell> --quelle <gguf>` sie als `ggml-kopf.uds7` an (Quelle per SHA-256 gegen das Manifest geprüft,
+   Ablage auch außerhalb des Modellordners, Tempo `ggml_kopf`). `ggml.tabelle_pruefen` prüft die Tabelle Tensor für Tensor gegen
+   das Manifest (Typ, Form, Bytes, Quelltensor der Expertenablage).
+2. **Plan:** `ggml.plan` nennt je GGUF-Tensor sein Archiv und Mitglied (`T`: Tensorarchiv, `E`: Pager-Archiv der Schicht mit
+   Rolle gate/up/down und Expertenzahl; Experte j ist der j-te zusammenhängende Block des Quelltensors).
+3. **Host `uds7_ggml`** (C++, `nativ_ggml/uds7_ggml.cpp`, Windows-DLL und Linux-SO aus derselben Quelle): bindet llama.cpp, ggml und
+   die UDiSCo-Bibliothek zur Laufzeit. `gguf_init_from_buffer` liest den Kopf, `llama_model_init_from_user` legt das Modell an und
+   ruft je Tensor den Rückruf; der Host liest das Mitglied über `udisco_uds7` in einen Puffer und setzt es mit
+   `ggml_backend_tensor_set` in den ggml-Puffer (Karte bzw. RAM). Expertentensoren liest er mit mehreren Fäden, je Faden ein Leser,
+   der über alle Tensoren offen bleibt und höchstens ein Archiv geöffnet hält; ein verdrängtes Archiv schließt ein Hintergrundfaden
+   (sonst blieben alle Abbildungen im Arbeitssatz: 16,7 GB statt 2,8 GB Spitze beim Laden). Nie liegt das ganze Modell im RAM, nur der größte Tensor als Puffer.
+4. **Platzierung:** alles auf die Karte, solange Tensoren plus Reserve (`ggml.reserve_gb`: 0,25 GB + 1 MB je Token der Teilung)
+   in den freien Kartenspeicher passen; sonst bleiben die Experten der ersten Schichten im RAM (`tensor_buft_overrides`, wie
+   `--n-cpu-moe`). Teilung `ggml.BATCH` = 128 (bitgleich zu 256, etwas schneller, weniger Rechenpuffer): so passt Qwen3.6-35B-A3B UD-Q3_K_S ganz auf
+   eine 16-GB-Karte.
+5. **Erzeugen:** `GgmlModell` hat den Vertrag von `GeladenesModell` (antworten, tok, tempo, pager, close); Tokenizer und Vorlage
+   bleiben die des Moduls, Prefill und Schritte rechnet llama.cpp (gierig: argmax im Host; sonst Ziehung wie `lader.naechstes`).
+
+Fremder Quelltext liegt nicht im Modul: llama.cpp (MIT) wird extern gebaut bzw. als Release bezogen; die Patches liegen unter
+`nativ_ggml/patches/` (siehe THIRD-PARTY-NOTICES).
+
+## Bauart Qwen3.5-MoE
+
+| Teil | Rechnung |
+|---|---|
+| Normen | RMSNorm in der Form (1 + w) |
+| Gated DeltaNet | Tiefenfaltung mit SiLU; gegatete Deltaregel in Abschnitten zu 64 Stellen (Prefill) bzw. als Schritt (Erzeugen); gegatete RMSNorm mit w direkt |
+| Gated Attention | Q mit Tor, Q-/K-Norm, partielles RoPE, GQA, K/V-Cache |
+| MoE | Router Softmax → top-k → neu normiert; SwiGLU-Experten; geteilter Experte mit Sigmoid-Tor |
+
+Die Rechnung läuft in float32 auf den BF16-Werten (`rechnen='bfloat16'` wählbar). Geprüft wird sie zweifach: gegen die
+transformers-Referenz `Qwen3_5MoeForCausalLM` (Toleranz) und als UDS7- gegen Direktladung aus der Quelle (bitgleich).
+
+## GGUF-Blöcke
+
+Aus einer quantisierten GGUF bleiben die Blöcke im Archiv unverändert. Der Pager liest die Experten roh (uint8) und hält sie roh
+in RAM- und Kartenstufe; `GgufGewichte` entpackt eine Schicht je Rolle gemeinsam auf dem Zielgerät (`quanten.entpacken_torch`,
+Vorgabe float16, F32 bleibt float32) und rechnet die Gewichte außerhalb der Experten einmal beim Laden nach der GGUF-Abbildung der
+Bauart um. Gerechnet wird wie bei BF16 in `rechnen` (float32). Die Gegenprobe `quell_gewichte` rechnet dieselbe Bauart direkt aus
+der GGUF; UDS7 und GGUF direkt ergeben bitgleiche Logits.
+
+## Herkunft
+
+Eigene Fassung. Die Rechnung folgt der veröffentlichten Bauart (transformers `modeling_qwen3_5_moe`, Apache-2.0, nur als
+Referenz im Test, kein übernommener Code). Der Zugriff auf UDS7 erfolgt über die Bibliothek des UDiSCo-Werkzeugs.
