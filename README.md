@@ -2,6 +2,17 @@
 
 **Fassung 0.1.0 – Vorschau.** Schnittstellen, Ablageformat und Befehle können sich bis 1.0 noch ändern.
 
+## Geschwindigkeit
+
+**Schneller als Ollama auf derselben Karte.** Über den Rechenweg ggml läuft Qwen3.6-35B-A3B UD-Q3_K_S aus UDS7 mit Fassung 0.1.0
+bei 97,34 gegen 87,82 Token/s (110,8 %) und 98,20 gegen 88,35 Token/s (111,1 %), gerundet **+11 %** (gemessen am 10.12.2026). Mit
+der Entwicklungsfassung (kommt mit 0.2) läuft Qwen4-35B-A3B Q4_K_M aus UDS7 gegen Ollama `qwen4:35b-a3b` Q4_K_M bei 69,12 gegen
+49,38 Token/s (140,0 %) und 69,81 gegen 49,63 Token/s (140,7 %), gerundet **+40 %** (gemessen am 11.12.2026).
+
+Bedingungen: gleiche Karte (NVIDIA GeForce RTX 5060 Ti), gleiche Fragen und Einstellungen (Temperatur 0, höchstens 128 Token je
+Antwort, Kontext 4096), beide Reihenfolgen, Mittel aus je 6 Antworten. Einzelmessungen, keine Zusagen für andere Systeme; alle
+Werte unter [Belegte Messwerte](#belegte-messwerte).
+
 `uds7modell` (Python-Paket und Befehl) legt Sprachmodelle verlustfrei im Format **UDS7** ab und lädt sie direkt aus diesen
 Archiven:
 
@@ -79,8 +90,8 @@ mit `uds7modell pruefen <ordner>` prüfen und wie oben unter „Schnellstart“ 
 ## Belegte Messwerte
 
 Alle Zahlen stammen aus Messläufen im Dezember 2026 auf einem Windows-Rechner mit einer NVIDIA GeForce RTX 5060 Ti (16 GB);
-Vergleichsmodell jeweils Qwen3.6-35B-A3B in Q3_K_S über Ollama. Es sind Einzelmessungen auf dieser Hardware, keine Zusagen für
-andere Systeme.
+Vergleichsmodell über Ollama Qwen3.6-35B-A3B in Q3_K_S, bei Qwen4 `qwen4:35b-a3b` in Q4_K_M. Es sind Einzelmessungen auf dieser
+Hardware, keine Zusagen für andere Systeme.
 
 | Messung | Ergebnis |
 |---|---|
@@ -89,6 +100,7 @@ andere Systeme.
 | dieselbe Messung: Speicher und Laden | VRAM-Spitze 15.489/15.491 MiB gegen Ollama 15.374/15.375 MiB; Arbeitssatz-Spitze 2.827–2.831 MiB gegen llama-server 3.038 MiB; Laden 10,5–13,3 s gegen 7,0–7,9 s |
 | Rechenweg ggml: Genauigkeit | alle 733 Tensoren (15.348.206.080 B) aus UDS7; Logits über 21 Stellen bitgleich zur Rechnung aus der GGUF-Datei (gleiche Platzierung) |
 | eigener Python-Rechenweg auf denselben Q3-Blöcken (alle Experten fest auf der Karte) | 16,91 Token/s gegen Ollama 86,77 Token/s (19,5 %) |
+| Entwicklungsfassung (kommt mit 0.2): Rechenweg ggml, Qwen4-35B-A3B Q4_K_M aus UDS7 (Experten von 13 Schichten im Arbeitsspeicher, Teilung 128), A/B gegen Ollama `qwen4:35b-a3b` Q4_K_M in beiden Reihenfolgen, Mittel aller 6 Antworten | 69,12 gegen 49,38 Token/s (140,0 %) und 69,81 gegen 49,63 Token/s (140,7 %) |
 
 ## Grenzen dieser Fassung
 
