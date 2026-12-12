@@ -8,11 +8,12 @@ from __future__ import annotations
 
 from types import ModuleType
 
-from uds7modell.bauarten import qwen35moe
+from uds7modell.bauarten import qwen35, qwen35moe
 from uds7modell.fehler import BauartFehler
 
 #: Familie aus config.json bzw. GGUF `general.architecture` -> Modul
-BAUARTEN: dict[str, ModuleType] = {qwen35moe.FAMILIE: qwen35moe, qwen35moe.GGUF_FAMILIE: qwen35moe}
+BAUARTEN: dict[str, ModuleType] = {qwen35moe.FAMILIE: qwen35moe, qwen35moe.GGUF_FAMILIE: qwen35moe,
+                                   qwen35.FAMILIE: qwen35, qwen35.GGUF_FAMILIE: qwen35}
 
 
 

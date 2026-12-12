@@ -11,7 +11,7 @@ geschrieben und gelesen (ctypes auf die exportierten Funktionen).
 | `quellen` | eigener safetensors-Leser (JSON-Kopf geprüft, Werte als Speicherabbild) und eigener GGUF-Kopfleser (Fassung 2 und 3); quantisierte GGUF-Typen werden abgelehnt; kein Code aus dem Download wird ausgeführt |
 | `konverter` | Herkunft prüfen (SHA-256 je Datei, optional gegen `<quelle>.pruefsummen.json`), Experten je Schicht und übrige Tensoren packen, Manifest zuletzt, Rundreise gegen die Quelle, Prüfakte je Archiv, Beleg |
 | `ablage` | Format `uds7modell/2` (und `/1`) lesen: Manifest, Begleitdateien, Tensoren mit SHA-256-Prüfung, Expertenablage je Schicht |
-| `bauarten` | Register Familie → Rechenmodul. Erste Bauart `qwen3_5_moe` (Qwen3.5/3.6-MoE, Sprachteil): Gated DeltaNet, Gated Attention, MoE mit geteiltem Experten, eigene Fassung des Moduls |
+| `bauarten` | Register Familie → Rechenmodul. `qwen3_5_moe`/`qwen35moe` (Qwen3.5/3.6-MoE, Sprachteil): Gated DeltaNet, Gated Attention, MoE mit geteiltem Experten; `qwen3_5`/`qwen35` (Qwen3.5/3.8 dicht): derselbe Mischer mit dichtem SwiGLU-MLP; eigene Fassung des Moduls |
 | `lader` | Laden (Bauart, Tempo, Grenzen), Pager mit zwei LRU-Stufen (Karte, RAM) und Zählern, Tokenizer und Chat-Vorlage der Quelle, Erzeugen mit Zustand, Ollama-Optionen |
 | `benchmark` | mehrachsige Messung mit Vergleich über eine Ollama-Schnittstelle, JSON-Protokoll und Markdown |
 | `cli` | Befehlszeile `uds7modell` |
@@ -189,6 +189,17 @@ Fremder Quelltext liegt nicht im Modul: llama.cpp (MIT) wird extern gebaut bzw. 
 
 Die Rechnung läuft in float32 auf den BF16-Werten (`rechnen='bfloat16'` wählbar). Geprüft wird sie zweifach: gegen die
 transformers-Referenz `Qwen3_5MoeForCausalLM` (Toleranz) und als UDS7- gegen Direktladung aus der Quelle (bitgleich).
+
+## Bauart Qwen3.5 dicht (`qwen3_5`, GGUF `qwen35`)
+
+Gleicher Mischer und dieselben GGUF-Umrechnungen wie Qwen3.5-MoE (aus `qwen35moe` übernommen), je Schicht aber ein dichtes
+SwiGLU-MLP (`mlp.gate_proj`/`up_proj`/`down_proj`, GGUF `ffn_gate`/`ffn_up`/`ffn_down`); keine Expertenablage, kein Pager.
+Gerechnet werden `block_count - nextn_predict_layers` Schichten: die nextn-Schicht am Ende (`blk.<s>.nextn.*`, bei qwen3.8:27b
+`blk.64`) und der MTP-Teil `mtp.*` werden nur abgelegt und zählen nicht zu `parameter_aktiv`. Ohne `output.weight` (gebundene
+Einbettung, etwa qwen3.5:2b) rechnet der Kopf mit der Einbettung (Abbildungsschritt `optional`). Die Ollama-Fassungen von qwen3.5
+(Bild- und MTP-Teil im selben Blob, `ssm_dt` ohne `.bias`) gehen zuerst durch `gguf-auszug`. Geprüft gegen transformers
+`Qwen3_5ForCausalLM` (Toleranz 2e-3), GGUF Q8_0 gegen BF16 mit umgeordneten V-Köpfen (Gegenprobe mit falscher Reihenfolge) und UDS7
+gegen Direktladung (bitgleich).
 
 ## GGUF-Blöcke
 

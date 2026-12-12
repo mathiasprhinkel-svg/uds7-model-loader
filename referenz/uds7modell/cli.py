@@ -154,7 +154,8 @@ def parser() -> argparse.ArgumentParser:
     lg.add_argument("--prompt", action="append", help="mehrfach; Vorgabe: zwei feste Prompts")
     lg.add_argument("--num-ctx", type=int, default=2048)
     lg.add_argument("--tempo", action="append", metavar="SCHLÜSSEL=WERT")
-    lv = u.add_parser("logits-vergleich", help="Probe gegen Bezug aus logits-lauf: PASS, OFFEN oder HALT (Exitcode 0 nur bei PASS)")
+    lv = u.add_parser("logits-vergleich", help="Probe gegen Bezug aus logits-lauf: PASS, OFFEN oder HALT, je Prompt auch GLEICHSTAND "
+                                                       "(Exitcode 0 nur bei PASS)")
     lv.add_argument("bezug")
     lv.add_argument("probe")
     lv.add_argument("--toleranz", type=float, help="höchstes rel_max (max_abs / größtes |Logit| des Bezugs); ohne: nur bitgleich ist PASS")

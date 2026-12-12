@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "uds7modell"
-version = "0.2.0"
+version = "0.2.1"
 description = "Konverter und Lader für Sprachmodelle im UDS7-Format: BF16 verlustfrei (gchunk Lesezeit/BXF2), Experten über einen Pager, Rechenweg über llama.cpp"
 readme = "README.md"
 requires-python = ">=3.11"

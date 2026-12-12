@@ -1,6 +1,6 @@
 # Stand und Fassungen
 
-Fassung **0.2.0 (Vorschau)**; vorher veröffentlicht **0.1.0 (Vorschau)**, Lizenz Apache-2.0.
+Fassung **0.2.1 (Vorschau)**; vorher veröffentlicht **0.2.0 (Vorschau)** und **0.1.0 (Vorschau)**, Lizenz Apache-2.0.
 
 ## Prüfung dieses Repository-Stands
 
@@ -10,11 +10,12 @@ gesperrt (`CUDA_VISIBLE_DEVICES=-1`):
 
 | Prüfung | Ergebnis |
 |---|---|
-| `pytest tests` | 161 bestanden, 58 übersprungen, 0 rot |
+| `pytest tests` | 176 bestanden, 58 übersprungen, 0 rot |
 | übersprungen, Grund | Kartenbibliothek `udisco_karte` fehlt im Werkzeug 1.43.5 (Quant-Kern, dichter Kern, MoE-Bündel, Expertentabelle, Kartenweg cuda); Karte gesperrt; Host-Tests ohne `UDS7_GGML_HOST`/`UDS7_GGML_LLAMA` bzw. ohne echtes Modell |
 | Wheel und sdist | gebaut aus diesem Stand; Wheel in eine frische Umgebung installiert, `uds7modell --help` und `uds7modell bibliothek` (findet 1.43.5) laufen |
 | Rechenweg ggml auf der CPU mit dem installierten Wheel | Host `uds7_ggml` Fassung 16 (aus dieser Quelle gebaut), llama.cpp b13146 mit Patchsatz ohne Karten-Backend; Qwen3.5-2B aus UDS7: `logits-lauf --geraet cpu --gguf` – Logits der ersten 32 Schritte zweier Prompts bitgleich zur Rechnung aus der GGUF-Datei (max_abs 0), Token gleich |
-| `gguf-export` mit dem installierten Wheel | Qwen3.5-2B (320 Tensoren, 2.013.005.248 B) aus UDS7 zurückgeschrieben, SHA-256 gleich der Quelle |
+| `gguf-export` mit dem installierten Wheel | Qwen3.8-27B (866 Tensoren, 16.810.714.464 B) aus UDS7 zurückgeschrieben, SHA-256 gleich der Quelle |
+| Qwen3.8-27B (dicht, Q4_K_M) mit dem installierten Wheel auf der CPU | Release-Anhang `model-qwen3.8-27b-q4km-uds7`: `pruefen --quelle` bitgleich; `logits-lauf --geraet cpu --gguf` – Token und argmax der ersten 4 Schritte zweier Prompts gleich der Rechnung aus der GGUF-Datei, Logits nicht bitgleich (größte Abweichung 0,43 bzw. 0,95; llama.cpp packt Q4_K aus der Datei für die CPU um, `CPU_REPACK`); eigener Python-Rechenweg (aus der Quelle `referenz`, 8 Schritte) gegen den Rechenweg ggml: argmax 16 von 16 gleich |
 | Patchsatz | unverändert gegenüber 0.1.0: alle drei Patches greifen mit `git apply --check` auf das unveränderte Quellarchiv b13146 (SHA-256 siehe [../nativ_ggml/README.md](../nativ_ggml/README.md)) |
 
 ## Belegt (Messläufe Dezember 2026, Windows, NVIDIA GeForce RTX 5060 Ti 16 GB)
@@ -52,11 +53,15 @@ gesperrt (`CUDA_VISIBLE_DEVICES=-1`):
   damit für Außenstehende heute nicht nutzbar.
 - **Installation der Abhängigkeiten aus dem Netz:** die Prüfung oben hat numpy, torch, tokenizers, jinja2, psutil und pytest aus
   einer vorhandenen lokalen Umgebung bereitgestellt (ohne Download); `pip install` mit Download der Abhängigkeiten ist nicht geprüft.
+- **Qwen3.8-27B auf der CPU:** Logits aus UDS7 und aus der GGUF-Datei nicht bitgleich (Token und argmax gleich): llama.cpp packt die
+  Q4_K-Gewichte beim Laden aus der Datei für die CPU um (`CPU_REPACK`), beim Laden aus UDS7 nicht. Qwen3.8-27B auf einer Karte
+  ist nicht gemessen.
 - **Nativer Tokenizer:** Tokenizer und Vorlage laufen über `tokenizers` und `jinja2` (Python).
 
 ## Fassungen
 
 | Fassung | Inhalt |
 |---|---|
+| 0.2.1 | Vorschau: Bauart dichtes Qwen3.5/3.8 (etwa Qwen3.8-27B) im eigenen Python-Rechenweg, Q4_K entpackbar, Zählung aktiver Parameter bei dichten Modellen |
 | 0.2.0 | Vorschau: Teilarchive und Dateigrenze `--max-datei`, Format `uds7modell/2`, Host Fassung 16, BF16-Quellen über den Rechenweg ggml, Geräte `vulkan` und `cpu`, automatische Wahl `cpu_moe`, Befehle `gguf-export`, `gguf-auszug`, `logits-lauf`, `logits-vergleich` |
 | 0.1.0 | erste Veröffentlichung (Vorschau): Konverter, Format `uds7modell/1`, Lader mit Pager, Bauart Qwen3.5/3.6-MoE, Rechenweg ggml mit Host und Patchsatz für llama.cpp b13146, Befehlszeile, Benchmark |

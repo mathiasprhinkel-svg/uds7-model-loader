@@ -84,7 +84,8 @@ Aus einer quantisierten GGUF: `zerlegung` = gate = ffn_gate_exps[j], up = ffn_up
 ## GGUF-Blöcke
 
 Typen (ggml-Nummer, Werte und Bytes je Block): Q8_0 (8; 32, 34), Q6_K (14; 256, 210), IQ3_XXS (18; 256, 98), IQ3_S (21; 256, 110),
-IQ4_XS (23; 256, 136); F32 und F16 wie in safetensors. Tensoren und Experten tragen den Blocktyp als `dtype` und liegen als die
+IQ4_XS (23; 256, 136), Q4_K (12; 256, 144); F32 und F16 wie in safetensors. Q2_K, Q3_K, Q5_K, Q4_0, Q4_1, Q5_0 und Q5_1
+werden ebenfalls unverändert abgelegt, aber nicht entpackt (nur Rechenweg ggml). Tensoren und Experten tragen den Blocktyp als `dtype` und liegen als die
 unveränderten Blöcke der GGUF vor; `bytes` und `sha256` gelten für die Blöcke. Entpackt wird erst im Lader (`uds7modell.quanten`,
 bitgleich zu ggml), umgerechnet nach der GGUF-Abbildung der Bauart. Kennzeichen `KENNZEICHEN_GGUF`.
 

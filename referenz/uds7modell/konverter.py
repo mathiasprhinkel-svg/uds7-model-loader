@@ -171,6 +171,10 @@ def _zaehlung(quelle: Any, namen: Sequence[str], experten: dict[int, dict[str, A
     k = text_konfiguration(quelle.konfiguration).get("num_experts_per_tok")
     if k is None and quelle.art == "gguf":
         k = quelle.konfiguration.get(f"{quelle.familie}.expert_used_count")
+    if not experten and modul is not None and getattr(modul, "DICHT", False):
+        # dichte Bauart (qwen35): aktiv je Token = alles Gerechnete; MTP-Schicht und Bildteil nicht
+        aus["parameter_aktiv"] = int(rechnet)
+        aus["aktiv_regel"] = "dicht: alle gerechneten Tensoren" + ("; Bild- und MTP-Teil nicht" if rechnet != rest else "")
     if experten and isinstance(k, int):
         aus["parameter_aktiv"] = int(rechnet + sum(je[s] * k for s in experten))
         aus["aktiv_regel"] = (f"gerechnete Tensoren außer Experten + {k} Experten je Schicht (num_experts_per_tok); "

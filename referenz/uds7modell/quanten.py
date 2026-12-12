@@ -1,7 +1,7 @@
 """GGUF-Blockformate (ggml) der quantisierten Quellen: Größen und Entquantisierung, numpy als Referenz, torch für Rechner und Karte.
 
 Unterstützt sind die Typen, die die Q3_K_S-Fassung von Qwen3.6-35B-A3B (Ollama, Unsloth) enthält: Q8_0, Q6_K, IQ3_XXS, IQ3_S und
-IQ4_XS; F32, F16 und BF16 gehen unverändert. Ein anderer quantisierter Typ wird abgelehnt (nicht geraten). Je Typ derselbe Rechenweg
+IQ4_XS, dazu Q4_K (qwen3.8:27b Q4_K_M aus Ollama); F32, F16 und BF16 gehen unverändert. Ein anderer quantisierter Typ wird abgelehnt (nicht geraten). Je Typ derselbe Rechenweg
 wie `dequantize_row_*` in ggml (ggml-quants.c), mit derselben Reihenfolge der float32-Rechnung: das Ergebnis ist bitgleich zu ggml
 (Test gegen die lokal installierte ggml-Bibliothek, wenn vorhanden) und torch bitgleich zu numpy.
 
@@ -16,12 +16,11 @@ import numpy as np
 
 #: ggml-Typnummer -> (Name, Werte je Block, Bytes je Block); nur entpackbare Typen
 TYPEN: dict[int, tuple[str, int, int]] = {8: ("Q8_0", 32, 34), 14: ("Q6_K", 256, 210), 18: ("IQ3_XXS", 256, 98),
-                                         21: ("IQ3_S", 256, 110), 23: ("IQ4_XS", 256, 136)}
+                                         21: ("IQ3_S", 256, 110), 23: ("IQ4_XS", 256, 136), 12: ("Q4_K", 256, 144)}
 #: Blocktypen ohne Entpackung im Modul: werden bitgleich übernommen und nur über den Rechenweg ggml gerechnet (qwen4 Q4_K_M aus
 #: Ollama, 11.12.2026); Bytes je Block nach ggml-common.h
 NUR_BLOECKE: dict[int, tuple[str, int, int]] = {2: ("Q4_0", 32, 18), 3: ("Q4_1", 32, 20), 6: ("Q5_0", 32, 22), 7: ("Q5_1", 32, 24),
-                                               10: ("Q2_K", 256, 84), 11: ("Q3_K", 256, 110), 12: ("Q4_K", 256, 144),
-                                               13: ("Q5_K", 256, 176)}
+                                               10: ("Q2_K", 256, 84), 11: ("Q3_K", 256, 110), 13: ("Q5_K", 256, 176)}
 BLOECKE: dict[int, tuple[str, int, int]] = {**TYPEN, **NUR_BLOECKE}
 NACH_NAME: dict[str, tuple[int, int, int]] = {n: (t, w, b) for t, (n, w, b) in BLOECKE.items()}
 ENTPACKBAR: frozenset[str] = frozenset(n for n, _, _ in TYPEN.values())
@@ -169,6 +168,18 @@ _KV = KVALUES_IQ4NL.astype(np.float32)
 _ACHT = np.arange(8, dtype=np.uint32)
 
 
+def _q4k_skalen(s: Any, d: Any, dmin: Any, xp: Any) -> tuple[Any, Any]:
+    """Q4_K: 8 Paare (Skala, Minimum) zu 6 Bit aus den 12 Skalenbytes `s` [nb, 12] (ggml `get_scale_min_k4`), dann
+    d1 = d * sc und m1 = dmin * m (float32, [nb, 8]); `xp` numpy oder torch."""
+    lo = [(s[:, j] & 63, s[:, j + 4] & 63) for j in range(4)]
+    hi = [((s[:, j + 4] & 15) | ((s[:, j - 4] >> 6) << 4), (s[:, j + 4] >> 4) | ((s[:, j] >> 6) << 4)) for j in range(4, 8)]
+    sc = xp.stack([a for a, _ in lo + hi], 1)
+    mn = xp.stack([b for _, b in lo + hi], 1)
+    if xp is np:
+        return d * sc.astype(np.float32), dmin * mn.astype(np.float32)
+    return d * sc.float(), dmin * mn.float()
+
+
 def _vorzeichen_np(bits: np.ndarray) -> np.ndarray:
     """8-Bit-Muster -> Faktoren -1/+1 je Bit (Bit j gesetzt = negativ), float32, letzte Achse 8."""
     return (1.0 - 2.0 * ((bits[..., None].astype(np.uint32) >> _ACHT) & 1)).astype(np.float32)
@@ -200,6 +211,11 @@ def entpacken_np(dtype: str, roh: np.ndarray) -> np.ndarray:
         ist = np.arange(32) // 16
         s = np.stack([sc[:, :, ist + 2 * k] for k in range(4)], axis=2)                       # [nb, 2, 4, 32]
         return ((d[..., None] * s) * q).reshape(-1)
+    if dtype == "Q4_K":
+        d1, m1 = _q4k_skalen(b[:, 4:16].astype(np.int32), _fp16(b, 0), _fp16(b, 2), np)
+        qs = b[:, 16:144].reshape(nb, 4, 1, 32)
+        q = np.concatenate([qs & 15, qs >> 4], axis=2).reshape(nb, 8, 32).astype(np.float32)
+        return (d1[..., None] * q - m1[..., None]).reshape(-1)
     if dtype == "IQ4_XS":
         d = _fp16(b, 0)
         sh = np.ascontiguousarray(b[:, 2:4]).view("<u2").astype(np.int32)                    # [nb, 1]
@@ -285,6 +301,11 @@ def _entpacken_bloecke_t(dtype: str, b: Any) -> Any:
         ist = torch.arange(32, device=b.device) // 16
         s = torch.stack([sc[:, :, ist + 2 * k] for k in range(4)], dim=2)
         return ((d.unsqueeze(-1) * s) * q).reshape(-1)
+    if dtype == "Q4_K":
+        d1, m1 = _q4k_skalen(b[:, 4:16].long(), _fp16_t(b, 0), _fp16_t(b, 2), torch)
+        qs = b[:, 16:144].reshape(nb, 4, 1, 32).long()
+        q = torch.cat([qs & 15, qs >> 4], dim=2).reshape(nb, 8, 32).float()
+        return (d1.unsqueeze(-1) * q - m1.unsqueeze(-1)).reshape(-1)
     if dtype == "IQ4_XS":
         d = _fp16_t(b, 0)
         sh = b[:, 2:4].contiguous().view(torch.int16).long() & 0xFFFF

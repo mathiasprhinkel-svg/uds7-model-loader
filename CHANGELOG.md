@@ -1,5 +1,28 @@
 # Änderungen
 
+## 0.2.1 – Vorschau
+
+- **Bauart Qwen3.5 dicht** (`qwen3_5`, GGUF `qwen35`) im eigenen Python-Rechenweg: dichte Modelle der Reihe Qwen3.5/3.8 (etwa
+  Qwen3.8-27B) mit Gated DeltaNet und Gated Attention wie die MoE-Bauart, dazu dichtes SwiGLU-MLP. Gebundene Einbettung ohne
+  `output.weight` wird angenommen; die MTP-Schicht (`blk.N.nextn.*`) wird abgelegt, aber nicht gerechnet. Ein Kopf mit
+  Expertentensoren wird mit Grund abgelehnt (dafür bleibt `qwen3_5_moe`).
+- **Q4_K** ist jetzt entpackbar (Python-Rechenweg und `--quantisiert`), bitgleich zur Entpackung von ggml; vorher wurde Q4_K nur
+  als Block durchgereicht.
+- Zählung: bei dichten Bauarten ist `parameter_aktiv` die Zahl der gerechneten Parameter (ohne Bild- und MTP-Teil).
+- Geprüft am echten Qwen3.8-27B (GGUF Q4_K_M, Ollama): Konvertierung mit `--quantisiert` in 18 Dateien unter 2 GiB, Rundreise und
+  `pruefen --quelle` bitgleich, `gguf-export` schreibt die Quelle bytegleich zurück (SHA-256 gleich). Rechenweg ggml auf der CPU:
+  Token und argmax aus UDS7 gleich der Rechnung aus der GGUF-Datei, Logits nicht bitgleich (Urteil OFFEN): beim Laden aus der Datei
+  packt ggml die Q4_K-Gewichte für die CPU um (`CPU_REPACK`, `q4_K_8x8`), beim Laden aus UDS7 nicht – zwei verschiedene
+  Rechenkerne auf denselben Bytes.
+- **Gleichstandsregel in `logits-vergleich`** (Schema `uds7modell.logits-vergleich/2`): eine Token-Abweichung zählt als Gleichstand,
+  wenn im Bezug an dieser Stelle Top-1 und Top-2 sowie Top-1 und der Token der Probe enger beieinander liegen als die größte
+  Logit-Abweichung des Schritts; der Vergleich des Prompts endet dort (Prompt-Urteil GLEICHSTAND). Unter der Hälfte der Schritte
+  des Bezugs bleibt der Prompt OFFEN, jede andere Abweichung HALT; die Gesamturteile bleiben PASS, OFFEN und HALT. Beleg:
+  Qwen3.5-2B, CPU gegen CUDA am selben Rechner, 2 × 32 Schritte – ein Tausch von Top-1 und Top-2 in Schritt 30 war vorher HALT,
+  jetzt GLEICHSTAND nach 31 Schritten.
+- Tests: neue Testdatei `test_uds7modell_qwen35_dicht.py`; Q4_K in den Entpacktests gegen ggml; Gleichstandsregel in
+  `test_uds7modell_gegenprobe.py` mit einem Auszug eines echten Logit-Paars (`tests/gegenprobe_auszug.py`).
+
 ## 0.2.0 – Vorschau
 
 - **Teilarchive:** keine Datei eines konvertierten Modells über `--max-datei` (Vorgabe 2 GiB − 64 MiB = 2.080.374.784 B, unter der

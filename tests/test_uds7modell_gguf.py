@@ -40,8 +40,12 @@ ENTPACKT_SHA = {"Q8_0": "5a6e2b5d3ac9579caab18ae67b227f9812d197c90384e06288040a5
                 "Q6_K": "fd188e82e2630c63af1919d7b9e2555e8f893308733696073112b750a058c422",
                 "IQ3_XXS": "033cd3ca2daa8ae7cd1fe0f1d3c952f68e56a941a712f0f8164e9f9c180faa03",
                 "IQ3_S": "f848a793ff731934e845de4d15a021d6db84d67df062cfe01dffce04e82cebf4",
-                "IQ4_XS": "468cbf6b2dc3d9b0614c4b4a453cb79e50424f4e80929dd4d354c5f6542ce53e"}
-D_LAGE = {"Q8_0": 0, "Q6_K": 208, "IQ3_XXS": 0, "IQ3_S": 0, "IQ4_XS": 0}
+                "IQ4_XS": "468cbf6b2dc3d9b0614c4b4a453cb79e50424f4e80929dd4d354c5f6542ce53e",
+                # 12.12.2026 (qwen3.8:27b Q4_K_M), ebenfalls bitgleich zu dequantize_row_q4_K derselben Bibliothek
+                "Q4_K": "67426f0e31986e9c87e7ce48c1d6053d551ec0bc03ddf78c3e6e5392cf1d9fd8"}
+D_LAGE = {"Q8_0": 0, "Q6_K": 208, "IQ3_XXS": 0, "IQ3_S": 0, "IQ4_XS": 0, "Q4_K": 0}
+#: zweiter fp16-Wert je Block (Q4_K: dmin hinter d), sonst wären Zufallsbits NaN oder unendlich
+DMIN_LAGE = {"Q4_K": 2}
 
 
 def zufallsbloecke(typ: str, n: int = 64, saat: int = 7) -> np.ndarray:
@@ -50,6 +54,8 @@ def zufallsbloecke(typ: str, n: int = 64, saat: int = 7) -> np.ndarray:
     b = rng.integers(0, 256, size=(n, bb), dtype=np.uint8)
     d = (rng.random(n) * 0.05 + 0.001).astype(np.float16).view(np.uint8).reshape(n, 2)
     b[:, D_LAGE[typ]:D_LAGE[typ] + 2] = d
+    if typ in DMIN_LAGE:
+        b[:, DMIN_LAGE[typ]:DMIN_LAGE[typ] + 2] = (rng.random(n) * 0.05 + 0.001).astype(np.float16).view(np.uint8).reshape(n, 2)
     return b.reshape(-1)
 
 
@@ -83,7 +89,7 @@ def test_entpacken_numpy_torch_bitgleich_und_fest(typ: str) -> None:
     assert hashlib.sha256(y.astype("<f4").tobytes()).hexdigest() == ENTPACKT_SHA[typ]
     lib = _ggml()
     if lib is not None:
-        f = getattr(lib, f"dequantize_row_{typ.lower() if typ != 'Q6_K' else 'q6_K'}")
+        f = getattr(lib, f"dequantize_row_{typ.lower().replace('_k', '_K')}")
         f.argtypes, f.restype = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64], None
         g = np.empty(64 * w, dtype=np.float32)
         f(roh.ctypes.data, g.ctypes.data, 64 * w)

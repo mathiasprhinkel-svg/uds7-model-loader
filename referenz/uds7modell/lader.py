@@ -709,7 +709,9 @@ class GgufGewichte:
             raise BauartFehler(f"Bauart {familie!r} ohne GGUF-Abbildung")
         self.modul, self.metadaten = modul, dict(md or {})
         self.konfiguration = modul.gguf_konfiguration(self.metadaten, self._form("token_embd.weight")[0])
-        self.abbildung = modul.gguf_abbildung(self.konfiguration)
+        # Schritt 'optional' (Bauart qwen35): der GGUF-Tensor darf fehlen (gebundene Einbettung ohne output.weight)
+        self.abbildung = {n: (g, u) for n, (g, u) in modul.gguf_abbildung(self.konfiguration).items()
+                          if self._hat(g) or "optional" not in u.split()}
         fehlt = sorted(g for g, _ in self.abbildung.values() if not self._hat(g))
         if fehlt:
             raise BauartFehler(f"GGUF-Tensoren fehlen: {fehlt[:5]}")
