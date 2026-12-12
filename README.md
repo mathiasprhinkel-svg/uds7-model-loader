@@ -11,7 +11,6 @@
 | Qwen3.6-35B-A3B (UD-Q3_K_S)³ | 97,96 / 98,34 | 89,36 / 89,69 (Ollama 0.40.21) | +9,6 % / +9,6 % | RTX 5060 Ti 16 GB (Karte 0) | 12.12.2026 | 0.2.2 |
 | Qwen4-35B-A3B (Q4_K_M)² | 68,42 / 69,06 | 50,29 / 50,50 (Ollama 0.40.21) | +36,1 % / +36,8 % | RTX 5060 Ti 16 GB (Karte 0) | 12.12.2026 | 0.2.2 |
 | Qwen3.8-27B (Q4_K_M, dicht)¹ | 34,44 / 34,55 | 20,78 / 20,76 (Ollama 0.40.21) | +65,7 % / +66,4 % | RTX 5060 Ti 16 GB | 12.12.2026 | Entwicklungsstand 0.2.2 (Schichtteilung, Vorgaben) |
-| Qwen3.6-35B-A3B (BF16) | 19,64 | kein Vergleich über Ollama | – | RTX 5060 Ti 16 GB (Experten im Arbeitsspeicher) | 11.12.2026 | Entwicklungsstand vor 0.2.0 (Modul 0.9.0) |
 
 Je Zelle zwei Werte: A/B in beiden Reihenfolgen (erst UDS7, dann Ollama und umgekehrt), Mittel aller 6 Antworten (3 Fragen, je
 2 Wiederholungen). Bedingungen: gleiche Karte, gleiche Fragen und Einstellungen (Temperatur 0, höchstens 128 Token je Antwort,
