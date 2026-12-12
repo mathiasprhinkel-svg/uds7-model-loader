@@ -108,6 +108,7 @@ def test_teilung_dicht_gewaehlt_moe_unberuehrt(monkeypatch: pytest.MonkeyPatch) 
     assert _teilung(monkeypatch, moe, md, t, 301, cpu_moe=4)[0] == 4            # alle Experten im RAM: dann ganze Schichten
 
 
+@pytest.mark.rechenweg_auto
 def test_rechenweg_vorgabe_ggml_wenn_host_und_llama_da(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     llama = tmp_path / "llama"
     llama.mkdir()
@@ -158,7 +159,9 @@ def test_faeden_vorgabe(monkeypatch: pytest.MonkeyPatch) -> None:
     assert ggml.faeden_vorgabe(None, 10) == 1
 
 
-def test_mtp_vorgabe_nur_dicht_mit_nextn() -> None:
+def test_mtp_vorgabe_mit_nextn_auf_karte() -> None:
+    """Dicht und (seit 12.12.2026, Gleichstand belegt an Qwen3.6-35B-A3B BF16) MoE: eigen, wenn die nextn-Schicht da ist und eine Karte
+    rechnet; aus bleibt ausdrücklich für bitgenaue Läufe."""
     dicht = [f"blk.{s}.ffn_up.weight" for s in range(65)]
     wahl, grund = ggml.mtp_vorgabe(None, QWEN38_MD, dicht, "cuda")
     assert wahl == "eigen" and "dichtes Modell" in grund
@@ -167,8 +170,9 @@ def test_mtp_vorgabe_nur_dicht_mit_nextn() -> None:
     assert ggml.mtp_vorgabe(None, {}, dicht, "cuda")[0] is None
     moe = [*dicht, "blk.3.ffn_up_exps.weight"]
     wahl, grund = ggml.mtp_vorgabe(None, QWEN38_MD, moe, "cuda")
-    assert wahl is None and "MoE" in grund
-    assert ggml.mtp_vorgabe("eigen", QWEN38_MD, moe, "cuda") == ("eigen", "vorgegeben")       # ausdrücklich bleibt
+    assert wahl == "eigen" and "MoE" in grund and "Gleichst" in grund and "ggml_mtp=aus" in grund
+    assert ggml.mtp_vorgabe(None, QWEN38_MD, moe, "cpu")[0] is None
+    assert ggml.mtp_vorgabe("aus", QWEN38_MD, moe, "cuda") == (None, "vorgegeben")       # bitgenau: ausdrücklich aus
     assert ggml.mtp_vorgabe("aus", QWEN38_MD, dicht, "cuda") == (None, "vorgegeben")
     assert ggml.mtp_vorgabe(False, QWEN38_MD, dicht, "cuda") == (None, "vorgegeben")
     assert ggml.mtp_vorgabe("D:/mtp-ordner", QWEN38_MD, dicht, "cuda") == ("D:/mtp-ordner", "vorgegeben")
@@ -223,3 +227,15 @@ def test_abbild_vorwaermen_liest_jede_datei_ganz(tmp_path: Path) -> None:
     erg = ggml.abbild_vorwaermen([tmp_path / "a.uds7", tmp_path / "b.uds7", tmp_path / "fehlt.uds7"], faeden=2, block=2**20)
     assert erg["bytes"] == 3 * 2**20 + 5 + 17 and erg["dateien"] == 2 and erg["fehlend"] == [str(tmp_path / "fehlt.uds7")]
     assert erg["s"] >= 0
+
+
+def test_mtp_n_vorgabe_je_architektur() -> None:
+    """Entwurfslänge: vorgegeben bleibt vorgegeben, qwen4exp gemessen n 1 (schneller als n 3 in allen 6 Antworten), sonst n 3."""
+    assert ggml.mtp_n_vorgabe(None, {"general.architecture": "qwen4exp"})[0] == 1
+    assert ggml.mtp_n_vorgabe(None, {"general.architecture": "qwen35moe"})[0] == ggml.MTP_N == 3
+    assert ggml.mtp_n_vorgabe(None, {}) == (3, "Vorgabe n 3 (llama.cpp)")
+    assert ggml.mtp_n_vorgabe(2, {"general.architecture": "qwen4exp"}) == (2, "vorgegeben")
+    assert ggml.mtp_n_vorgabe("4", {}) == (4, "vorgegeben")
+    for falsch in (0, True, -1):
+        with pytest.raises(Uds7ModellFehler):
+            ggml.mtp_n_vorgabe(falsch, {})

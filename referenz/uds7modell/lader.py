@@ -75,7 +75,8 @@ TEMPO_VORGABE: dict[str, Any] = {"ram_anteil": 0.4, "ram_hoechstens_gb": 24.0, "
                                  "ggml_spec_typen": None, "ggml_spur": None, "ggml_zeit": None, "ggml_zeit_grenzen": None,
                                  "ggml_abbild": None, "ggml_abbild_reserve_gb": None,
                                  "ggml_moe_cache": None, "ggml_moe_cache_reserve_mib": None, "ggml_moe_quelle": None,
-                                 "ggml_gpu_schichten": None}
+                                 "ggml_gpu_schichten": None, "ggml_op_offload": None,
+                                 "ggml_vorlauf": None}
 #: ggml_mtp = Ordner eines UDS7-Modells nur mit der MTP-/NextN-Schicht (verlustfreie Spekulation, nur temperature 0), ggml_mtp_n =
 #: Entwurfslänge (Vorgabe ggml.MTP_N), ggml_mtp_ram = Experten der MTP-Schicht im RAM, ggml_spec = Pfad der Bibliothek uds7_spec
 #: ggml_mtp_breite = feste Stapelbreite jedes Prüfschritts (1 .. 1 + ggml_mtp_n; ggml rechnet je Breite mit anderen Kernen),
@@ -84,16 +85,22 @@ TEMPO_VORGABE: dict[str, Any] = {"ram_anteil": 0.4, "ram_hoechstens_gb": 24.0, "
 #: ggml_spur = Routing-Spur der MoE-Schichten aufzeichnen (Host ab Fassung 6, cb_eval; langsamer, nur für Spurläufe)
 #: ggml_abbild = False: roh abgelegte Eingangstensoren (per_layer_token_embd, token_embd) kopieren statt aus der Datei abbilden
 #:   (Host ab Fassung 9, Vorgabe: abbilden, wenn das Mitglied roh und zusammenhängend liegt und llama den u7g-Patch trägt)
-#: ggml_moe_cache = Expertencache der Karte (Host ab Fassung 10, upstream llama_moe_cache): None aus, "frei" Größe nach freiem
+#: ggml_moe_cache = Expertencache der Karte (Host ab Fassung 10, upstream llama_moe_cache): None nach dem Kartenbus ("frei" ab
+#:   ggml.MOE_CACHE_LINK_GBS und nur, wenn Experten im RAM liegen müssten, sonst aus; Grund im Ladestand moe_cache.wahl), "aus" aus, "frei" Größe nach freiem
 #:   Kartenspeicher minus ggml_moe_cache_reserve_mib (Vorgabe ggml.MOE_CACHE_RESERVE_MIB), sonst MiB; die Experten aller
 #:   Stammschichten liegen dann gepinnt im RAM, die Karte rechnet sie aus dem Cache und lädt Fehlgriffe nach (keine auf der CPU)
+#: ggml_op_offload = Operationen mit Gewichten im RAM ab 32 Token je Stapel auf der Karte rechnen (llama op_offload, Host Fassung 18): None
+#:   aus, wenn Experten ohne Cache im RAM liegen und der Kartenbus unter ggml.MOE_CACHE_LINK_GBS bleibt, sonst Vorgabe von llama.cpp
+#: ggml_vorlauf = Token des Vorlaufs nach dem Laden (Prefill, baut den Graphen und berührt die Expertenseiten; Vorgabe
+#:   ggml.VORLAUF_TOKEN, "aus" ohne); Zeit im Ladestand vorlauf
 #: ggml_moe_quelle = woher die Fehlgriffe kommen (Host ab Fassung 11, C2): "abbild" Datei-Abbild der roh abgelegten Expertentensoren,
 #:   an Ort und Stelle gepinnt; "gepinnt" Kopie in den gepinnten Host-Puffer (C1); "ring"/"ring_direkt" Abbild ohne Pinnen, Fehlgriffe über den Ring des upstream-Lesers
 #:   (C2b, Fassung 12); None = gepinnt (C2a verworfen: Arbeitssatz, ggml.moe_quelle)
 #: None (Vorgabe ab 12.12.2026) = ggml, wenn Host und llama.cpp gefunden werden, sonst eigen mit Grund (`rechenweg_waehlen`);
 #: eigen = Bauart des Moduls (Python/torch mit den Kernen der Kartenbibliothek); ggml = nativer Host uds7_ggml über ggml/llama.cpp
 #: (MIT, extern), die GGUF-Blöcke kommen aus UDS7 direkt in die ggml-Puffer (nur Modelle mit GGUF-Blöcken)
-RECHENWEGE = ("eigen", "ggml")
+#: auto = gleich None (Zweig bf16-nativ); der Kopf darf auch aus den Begleitdateien eines safetensors-Modells entstehen
+RECHENWEGE = ("auto", "eigen", "ggml")
 KARTENWEGE = ("aus", "nachbildung", "cuda")
 #: torch = Experten entpackt und mit torch gerechnet (bisheriger Weg); kern = Quant-Kern direkt auf den GGUF-Blöcken;
 #: buendel = wie kern, beim Erzeugen (eine Stelle) aber geroutete und geteilter Experte einer Schicht in zwei Starts (
@@ -1161,10 +1168,11 @@ def erzeugen(netz: Any, tok: Tokenizer, ids: Sequence[int], *, optionen: dict[st
         nach_prefill()
     aus: list[int] = []
     text, gemeldet, grund = "", 0, "length"
+    ende_erzeugt = 0
     while len(aus) < grenze:
         t = naechstes(logits[-1], optionen, gen)
         if t in ende:
-            grund = "stop"
+            grund, ende_erzeugt = "stop", 1
             break
         aus.append(t)
         text = tok.dekodieren(aus)
@@ -1184,8 +1192,17 @@ def erzeugen(netz: Any, tok: Tokenizer, ids: Sequence[int], *, optionen: dict[st
     erzeugt_s = dauer - t_prompt
     return {"text": text, "ids": aus, "tokens_prompt": len(ids), "tokens_antwort": len(aus), "fertig_grund": grund,
             "prompt_s": round(t_prompt, 4), "erzeugen_s": round(erzeugt_s, 4), "dauer_s": round(dauer, 4),
-            "prefill_token_je_s": round(len(ids) / t_prompt, 3) if t_prompt > 0 else None,
-            "token_je_s": round(len(aus) / erzeugt_s, 3) if aus and erzeugt_s > 0 else 0.0}
+            "prefill_token_je_s": round(len(ids) / t_prompt, 3) if t_prompt > 0 else None, **token_rate(len(aus), ende_erzeugt, erzeugt_s)}
+
+
+def token_rate(n_text: int, ende_erzeugt: int, erzeugt_s: float) -> dict[str, Any]:
+    """Erzeugungsrate wie Ollama und llama.cpp (eval_count, n_decoded): das erzeugte Ende-Token zählt mit (`tokens_erzeugt`); das
+    erste Token kommt aus dem Prefill, gerechnet sind also tokens_erzeugt - 1 Schritte. Belegt 12.12.2026 an Ollama 0.40.21: Antwort
+    '391' (3 Text-Token) eval_count 4, 107 Text-Token eval_count 108, Abbruch nach Länge 128 eval_count 128. `token_je_s_text`
+    zählt nur die Text-Token (bis 12.12.2026 `token_je_s`)."""
+    n = n_text + int(ende_erzeugt)
+    return {"tokens_erzeugt": n, "token_je_s": round(n / erzeugt_s, 3) if n_text and erzeugt_s > 0 else 0.0,
+            "token_je_s_text": round(n_text / erzeugt_s, 3) if n_text and erzeugt_s > 0 else 0.0}
 
 
 # --- Laden -------------------------------------------------------------------------------------------------------------------------
@@ -1269,12 +1286,14 @@ class GeladenesModell:
 
 
 def rechenweg_waehlen(ordner: Path | str, t: dict[str, Any], geraet: Any) -> tuple[str, str]:
-    """(Rechenweg, Grund) für Tempo rechenweg None (Vorgabe ab 12.12.2026): ggml, wenn der Host
-    `uds7_ggml` und der Ordner von llama.cpp gefunden werden, das Gerät für ggml taugt und das Modell einen GGUF-Kopf trägt; sonst
-    eigen (Python/torch) als Rückfall mit genanntem Grund. Ein vorgegebener Rechenweg bleibt (Grund „vorgegeben“)."""
-    if t.get("rechenweg") is not None:
+    """(Rechenweg, Grund) für Tempo rechenweg None oder "auto" (Vorgabe ab 12.12.2026): ggml, wenn der Host `uds7_ggml` und der Ordner von llama.cpp gefunden werden, das Gerät für ggml taugt und das
+    Modell einen GGUF-Kopf trägt oder bekommt (Begleitdatei, `ggml-kopf.uds7`, Tempo `ggml_kopf` oder safetensors einer bekannten
+    Familie, Kopf aus den Begleitdateien über `ggml_hf.kopf_erzeugen`); sonst eigen (Python/torch) als Rückfall mit genanntem Grund.
+    Ein vorgegebener Rechenweg bleibt (Grund „vorgegeben“). Scheitert danach das Laden über ggml, ist das ein Fehler, kein stiller
+    Rückfall."""
+    if t.get("rechenweg") not in (None, "auto"):
         return str(t["rechenweg"]), "vorgegeben"
-    from uds7modell import ggml
+    from uds7modell import ggml, ggml_hf
 
     llama = t.get("ggml_ordner") or os.environ.get("UDS7_GGML_LLAMA")
     if not llama or not Path(llama).is_dir():
@@ -1296,10 +1315,18 @@ def rechenweg_waehlen(ordner: Path | str, t: dict[str, Any], geraet: Any) -> tup
     try:
         kopf = bool((m.manifest.get("begleit") or {}).get(ggml.KOPF_BEGLEIT)) or (bool(t.get("ggml_kopf")) and Path(t["ggml_kopf"]).is_file()) or \
             (m.ordner / ggml.KOPF_ARCHIV).is_file()
+        hf = None
+        if not kopf and not t.get("ggml_kopf") and ggml_hf.ist_hf(m):
+            grund = ggml_hf.kopf_moeglich(m)
+            if grund is not None:
+                return "eigen", "Rückfall eigen: kein GGUF-Kopf ohne Vorlage: " + grund
+            hf = str(ggml_hf.familie(m))
     finally:
         m.close()
+    if hf is not None:
+        return "ggml", f"nativ: Host {host[0]} und llama.cpp {llama} gefunden; safetensors-Modell der Familie {hf}, Kopf aus den Begleitdateien"
     if not kopf:
-        return "eigen", f"Rückfall eigen: Modell ohne GGUF-Kopf ({ggml.KOPF_BEGLEIT}, {ggml.KOPF_ARCHIV})"
+        return "eigen", f"Rückfall eigen: Modell ohne GGUF-Kopf ({ggml.KOPF_BEGLEIT}, {ggml.KOPF_ARCHIV}; `uds7modell ggml-kopf` legt ihn an)"
     return "ggml", f"nativ: Host {host[0]} und llama.cpp {llama} gefunden"
 
 
@@ -1327,13 +1354,16 @@ def laden(ordner: Path | str, *, geraet: Any = "cpu", tempo: dict[str, Any] | No
         raise Uds7ModellFehler(f"fest_schichten {fest_max!r}: None oder eine Zahl ab 0")
     if t["rechenweg"] is not None and t["rechenweg"] not in RECHENWEGE:
         raise Uds7ModellFehler(f"rechenweg {t['rechenweg']!r}: {' oder '.join(RECHENWEGE)} (oder None = ggml, wenn vorhanden)")
+    vorgabe = "auto" if t["rechenweg"] in (None, "auto") else t["rechenweg"]
     weg, weg_grund = rechenweg_waehlen(ordner, t, geraet)
     t["rechenweg"] = weg
+    wahl = {"vorgabe": vorgabe, "weg": weg, "grund": weg_grund}
     if t["rechenweg"] == "ggml":
         from uds7modell import ggml
 
         g = ggml.laden(ordner, geraet=geraet, tempo=t)
         g.tempo["rechenweg_grund"] = weg_grund
+        g.tempo["rechenweg_wahl"] = wahl
         return g
     modell = A.Uds7Modell(ordner)
     try:
@@ -1427,6 +1457,7 @@ def laden(ordner: Path | str, *, geraet: Any = "cpu", tempo: dict[str, Any] | No
     if getattr(gewichte, "bloecke_typen", None) is not None:
         stand["dicht_bloecke"] = {"typen": sorted(gewichte.bloecke_typen), "tensoren": len(gewichte.als_bloecke),
                                   "bytes": int(sum(gewichte.als_bloecke.values()))}
+    stand["rechenweg_wahl"] = wahl
     return GeladenesModell(modell, netz, pager, tok, stand, time.perf_counter() - t0)
 
 
@@ -1458,4 +1489,5 @@ __all__ = [
     "ram_grenze",
     "rechenweg_waehlen",
     "stop_ids",
+    "token_rate",
 ]

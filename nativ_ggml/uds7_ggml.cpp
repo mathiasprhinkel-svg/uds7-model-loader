@@ -27,6 +27,10 @@
 //     PROT_NONE + MAP_FIXED je Teil -- Linux UNVERIFIED); sonst Kopie Teil für Teil. Bit 5/6: Fehler erst, wenn die Ansicht scheitert
 //   Fassung 17 (Schichtteilung dichter Modelle, 12.12.2026): u7g_gpu_schichten_setzen(n) vor dem Laden -- n_gpu_layers der folgenden
 //     Ladevorgänge (< 0 = alle, Vorgabe); die vorderen Schichten rechnet die CPU (Wahl in ggml.gpu_schichten_waehlen)
+//   Fassung 18 (BF16 nativ aus Teilarchiven): Planzeile V --
+//     eine BF16-Quelle aus k Teilarchiven (wie S), die Teile nacheinander gelesen und wie U nativ umgeformt (eigene Funktionen
+//     v_zeile_lesen, v_quelle_lesen); enthält Fassung 17. Dazu u7g_karte_kennung(n, puffer, groesse): PCI-Bus-ID der n-ten GPU;
+//     u7g_op_offload_setzen(an) vor dem Kontext: op_offload (-1 Vorgabe, 0 aus, 1 an)
 #include <memory>
 #include <algorithm>
 #include <atomic>
@@ -143,6 +147,7 @@ struct Llama {
     decltype(&ggml_backend_dev_get) dev_get = nullptr;
     decltype(&ggml_backend_dev_memory) dev_memory = nullptr;
     decltype(&ggml_backend_dev_type) dev_type = nullptr;
+    decltype(&ggml_backend_dev_get_props) dev_get_props = nullptr;
     void * sym(const char * n) const {
         for (bib_t b : bibs) {
             if (void * p = bib_sym(b, n)) return p;
@@ -304,8 +309,8 @@ struct Eintrag {
     std::string archiv, mitglied, rolle;
     uint64_t bytes = 0;
     int n = 0;
-    Umformung um;   // nur U
-    std::vector<TeilQuelle> teile;   // nur S (Fassung 16)
+    Umformung um;   // U und V
+    std::vector<TeilQuelle> teile;   // S (Fassung 16) und V (Fassung 18)
 };
 
 static bool umformung_lesen(const std::string & text, Umformung & u, std::string & grund) {
@@ -1086,6 +1091,21 @@ static bool geteilt_setzen(Modell * m, ggml_tensor * t, const Eintrag & e, bool 
     return true;
 }
 
+// Fassung 18, Planzeile V: die Teile einer BF16-Quelle nacheinander in `quelle` (e.bytes groß) lesen
+static bool v_quelle_lesen(Modell * m, const Eintrag & e, uint8_t * quelle, std::string & grund) {
+    uint64_t von = 0;
+    for (size_t k = 0; k < e.teile.size(); ++k) {
+        const auto & q = e.teile[k];
+        std::string g;
+        if (von + q.bytes > e.bytes || m->leser_haupt.lesen(q.archiv, q.mitglied, quelle + von, size_t(q.bytes), g) != 0) {
+            grund = "Teil " + std::to_string(k) + ": " + (g.empty() ? std::string("über die Quellgröße") : g);
+            return false;
+        }
+        von += q.bytes;
+    }
+    return true;
+}
+
 static void tensor_setzen(ggml_tensor * t, void * ud) {
     auto * m = static_cast<Modell *>(ud);
     const std::string name = t->name;
@@ -1096,7 +1116,7 @@ static void tensor_setzen(ggml_tensor * t, void * ud) {
         return;
     }
     const Eintrag & e = it->second;
-    const uint64_t erwartet = e.art == 'E' ? e.bytes * uint64_t(e.n) : e.art == 'U' ? e.bytes / 2 * (e.um.f32 ? 4 : 2) : e.bytes;   // S: Summe
+    const uint64_t erwartet = e.art == 'E' ? e.bytes * uint64_t(e.n) : (e.art == 'U' || e.art == 'V') ? e.bytes / 2 * (e.um.f32 ? 4 : 2) : e.bytes;   // S: Summe
     if (erwartet != n) {
         m->fehler += (m->fehler.empty() ? "" : "; ") +
                      ("Tensor " + name + ": ggml erwartet " + std::to_string(n) + " Bytes, der Plan nennt " + std::to_string(erwartet));
@@ -1143,12 +1163,20 @@ static void tensor_setzen(ggml_tensor * t, void * ud) {
         m->gesetzt.push_back(name);
         return;
     }
-    if (e.art == 'U') {   // Fassung 15: Quelle ganz lesen, nativ umformen, in den Tensor schreiben
+    if (e.art == 'U' || e.art == 'V') {   // Fassung 15/17: Quelle ganz lesen (V: Teile nacheinander), nativ umformen, schreiben
         std::vector<uint8_t> quelle(e.bytes), aus;
         std::string g;
-        if (m->leser_haupt.lesen(e.archiv, e.mitglied, quelle.data(), e.bytes, g) != 0) {
-            m->fehler = name + ": " + g;
-            return;
+        if (e.art == 'U') {
+            if (m->leser_haupt.lesen(e.archiv, e.mitglied, quelle.data(), e.bytes, g) != 0) {
+                m->fehler = name + ": " + g;
+                return;
+            }
+        } else {
+            if (!v_quelle_lesen(m, e, quelle.data(), g)) {
+                m->fehler = name + ": " + g;
+                return;
+            }
+            m->bytes_teile += n;
         }
         const double lese_u = jetzt_s() - t0;
         uint8_t * ziel = host ? static_cast<uint8_t *>(t->data) : nullptr;
@@ -1310,6 +1338,35 @@ static void tensor_setzen(ggml_tensor * t, void * ud) {
     m->gesetzt.push_back(name);
 }
 
+static bool umformung_lesen(const std::string & text, Umformung & u, std::string & grund);
+
+// Fassung 18, Planzeile V: `V name bytes_quelle umformung k (archiv mitglied bytes)*k` -- Teile summieren sich zur BF16-Quelle
+static bool v_zeile_lesen(const std::vector<std::string> & f, Eintrag & e, std::string & grund) {
+    if (f.size() < 5) {
+        grund = "Zeile V zu kurz";
+        return false;
+    }
+    const uint64_t k = std::stoull(f[4]);
+    if (k < 1 || f.size() != 5 + 3 * k) {
+        grund = "Zeile V: " + std::to_string(k) + " Teile, " + std::to_string(f.size()) + " Felder";
+        return false;
+    }
+    e.art = 'V';
+    e.bytes = std::stoull(f[2]);
+    if (!umformung_lesen(f[3], e.um, grund))
+        return false;
+    uint64_t summe = 0;
+    for (size_t i = 5; i + 2 < f.size(); i += 3) {
+        e.teile.push_back({f[i], f[i + 1], std::stoull(f[i + 2])});
+        summe += e.teile.back().bytes;
+    }
+    if (summe != e.bytes || e.bytes % 2) {
+        grund = "Teile ergeben " + std::to_string(summe) + " statt " + std::to_string(e.bytes) + " Bytes der BF16-Quelle";
+        return false;
+    }
+    return true;
+}
+
 static bool plan_lesen(const char * text, std::unordered_map<std::string, Eintrag> & plan, std::string & grund) {
     std::istringstream ein(text);
     std::string zeile;
@@ -1336,6 +1393,12 @@ static bool plan_lesen(const char * text, std::unordered_map<std::string, Eintra
             std::string g;
             if (!umformung_lesen(f[5], e.um, g)) {
                 grund = "Plan Zeile " + std::to_string(nr) + " (" + f[1] + "): " + g;
+                return false;
+            }
+        } else if (f[0] == "V") {
+            std::string g;
+            if (!v_zeile_lesen(f, e, g)) {
+                grund = "Plan Zeile " + std::to_string(nr) + " (" + (f.size() > 1 ? f[1] : std::string()) + "): " + g;
                 return false;
             }
         } else if (f[0] == "S" && f.size() >= 4 && f.size() == 4 + 3 * std::stoull(f[3]) && std::stoull(f[3]) >= 1) {
@@ -1507,7 +1570,7 @@ U7G_EXPORT const char * u7g_fehler() {
     return g_fehler.c_str();
 }
 
-U7G_EXPORT int u7g_fassung() { return 17; }
+U7G_EXPORT int u7g_fassung() { return 18; }
 
 // Gegenprobe der Umformung (Fassung 15): dieselbe Funktion wie beim Laden; 0 = gut, -1 Umformung ungültig, -2 Größen
 U7G_EXPORT int u7g_umformen(const char * umformung, int64_t zeile, const uint8_t * quelle, uint64_t quelle_bytes, uint8_t * ziel,
@@ -1613,6 +1676,7 @@ U7G_EXPORT int u7g_oeffnen(const char * llama_ordner, const char * udisco_biblio
     HOLE(dev_memory, "ggml_backend_dev_memory")
     HOLE(dev_type, "ggml_backend_dev_type")
 #undef HOLE
+    L.dev_get_props = reinterpret_cast<decltype(L.dev_get_props)>(L.sym("ggml_backend_dev_get_props"));   // fehlt sie: keine Kennung
     L.set_user_ptr_cb = reinterpret_cast<decltype(L.set_user_ptr_cb)>(L.sym("llama_model_set_user_ptr_cb"));   // ohne Patch: nullptr
     L.cpu_buffer_from_ptr = reinterpret_cast<decltype(L.cpu_buffer_from_ptr)>(L.sym("ggml_backend_cpu_buffer_from_ptr"));
     L.moe_cache_get_stats = reinterpret_cast<decltype(L.moe_cache_get_stats)>(L.sym("llama_moe_cache_get_stats"));   // ohne Patch 6: nullptr
@@ -1662,6 +1726,11 @@ static ggml_backend_dev_t karte_geraet(int i) {
 // Gecacht werden nur Schichten, deren Experten alle im Host-Speicher liegen (n_cpu_moe); Fehlgriffe lädt die Karte nach, nie
 // rechnet die CPU sie (moe_cache_cpu_share 0). Mit Routing-Spur (cb_eval) sucht der Cache auf dem Host statt im Graphen.
 static std::atomic<int64_t> g_moe_cache_mib{0};
+// Auslagerung von Operationen mit Gewichten im RAM auf die Karte (llama_context_params.op_offload; ggml-cuda ab Stapel 32, Umgebung
+// GGML_OP_OFFLOAD_MIN_BATCH) für die folgenden Kontexte: -1 Vorgabe von llama.cpp (an), 0 aus, 1 an (Fassung 18). Gemessen 12.12.2026,
+// Qwen3.6-35B-A3B BF16, Experten im RAM, Karte 1 (PCIe Gen4 x4): Prefill 31 Token 63,7 Token/s, 32 Token 14,0 (Experten über den Bus)
+static std::atomic<int> g_op_offload{-1};
+U7G_EXPORT void u7g_op_offload_setzen(int an) { g_op_offload = an < 0 ? -1 : (an ? 1 : 0); }
 static std::atomic<int64_t> g_moe_cache_reserve_mib{2048};
 U7G_EXPORT void u7g_moe_cache_setzen(int64_t mib, int64_t reserve_mib) {
     g_moe_cache_mib = mib;
@@ -1687,6 +1756,31 @@ U7G_EXPORT int u7g_karten(uint64_t * frei, uint64_t * gesamt, int n) {
         ++k;
     }
     return k;
+}
+
+// Kennung der n-ten GPU (Reihenfolge wie u7g_karten): PCI-Bus-ID aus ggml_backend_dev_props.device_id ("0000:82:00.0"), damit der
+// Lader Linkbreite und -generation dieser Karte nachsehen kann (Vorgabe des Expertencaches, Fassung 18). Rückgabe Länge der Kennung
+// (ohne Nullbyte; puffer kann nullptr sein), 0 = unbekannt, -1 = Bibliothek nicht offen oder Index außerhalb
+U7G_EXPORT int u7g_karte_kennung(int karte, char * puffer, int n) {
+    if (!g_offen) return -1;
+    int k = 0;
+    for (size_t i = 0; i < L.dev_count(); ++i) {
+        ggml_backend_dev_t d = L.dev_get(i);
+        if (L.dev_type(d) != GGML_BACKEND_DEVICE_TYPE_GPU) continue;
+        if (k++ != karte) continue;
+        if (!L.dev_get_props) return 0;
+        ggml_backend_dev_props props{};
+        L.dev_get_props(d, &props);
+        if (!props.device_id) return 0;
+        const std::string id(props.device_id);
+        if (puffer && n > 0) {
+            const size_t m = std::min(id.size(), size_t(n - 1));
+            std::memcpy(puffer, id.data(), m);
+            puffer[m] = 0;
+        }
+        return int(id.size());
+    }
+    return -1;
 }
 
 // n_cpu_moe: die Expertentensoren (ffn_*_exps) der ersten n Schichten bleiben im RAM (wie --n-cpu-moe); haupt_karte: GPU-Index
@@ -1944,6 +2038,7 @@ U7G_EXPORT int64_t u7g_kontext_ex(int64_t modell, int n_ctx, int n_batch, int fa
         cp.n_threads = faeden;
         cp.n_threads_batch = faeden;
     }
+    if (g_op_offload.load() >= 0) cp.op_offload = g_op_offload.load() != 0;
     cp.flash_attn_type = flash < 0 ? LLAMA_FLASH_ATTN_TYPE_AUTO : flash ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
     if (kv_typ >= 0) {   // etwa GGML_TYPE_Q8_0 (8): weniger Kartenspeicher für den K/V-Cache (V quantisiert braucht Flash-Attention)
         cp.type_k = ggml_type(kv_typ);

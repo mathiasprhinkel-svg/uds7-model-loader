@@ -133,9 +133,11 @@ def parser() -> argparse.ArgumentParser:
     s = u.add_parser("speicher", help="Speicherbedarf aus der GGUF-Tensortabelle zählen (nur der Kopf wird gelesen)")
     s.add_argument("gguf")
     s.add_argument("--aus", help="vollständiges Ergebnis als JSON in diese Datei (mit allen Tensoren)")
-    g = u.add_parser("ggml-kopf", help="Rechenweg ggml: GGUF-Kopf eines älteren Modells aus der Quelle als ggml-kopf.uds7 ablegen")
+    g = u.add_parser("ggml-kopf", help="Rechenweg ggml: GGUF-Kopf als ggml-kopf.uds7 ablegen -- aus der GGUF-Quelle (älteres Modell) "
+                                       "oder, für ein Modell aus safetensors ohne --quelle, aus seinen Begleitdateien")
     g.add_argument("modell")
-    g.add_argument("--quelle", required=True, help="die GGUF, aus der das Modell konvertiert wurde (SHA-256 gegen das Manifest)")
+    g.add_argument("--quelle", help="die GGUF, aus der das Modell konvertiert wurde (SHA-256 gegen das Manifest); fehlt sie bei einem "
+                                    "Modell aus safetensors, entsteht der Kopf aus config.json und tokenizer.json")
     g.add_argument("--ziel", help="Ablage außerhalb des Modellordners (Tempo ggml_kopf=<ziel> beim Laden)")
     g.add_argument("--ohne-sha", action="store_true", help="SHA-256 der Quelle nicht prüfen (nur Größe und Tensortabelle)")
     x = u.add_parser("gguf-auszug", help="nur-Text-GGUF aus einer GGUF mit Bild-/MTP-Teil (Ollama qwen35) in der Benennung von llama.cpp")
@@ -232,9 +234,15 @@ def main(argv: list[str] | None = None) -> int:
                                    ollama_host=a.ollama_host, karte=a.karte, mit_lesezeit=not a.ohne_lesezeit)
             _drucken(erg if a.json else {"json": erg["dateien"]["json"], "markdown": erg["dateien"]["markdown"]}, a.json)
         elif a.befehl == "ggml-kopf":
-            from uds7modell import ggml
+            from pathlib import Path
 
-            _drucken(ggml.kopf_ergaenzen(a.modell, a.quelle, sha_pruefen=not a.ohne_sha, ziel=a.ziel), a.json)
+            from uds7modell import ggml, ggml_hf
+
+            if a.quelle:
+                _drucken(ggml.kopf_ergaenzen(a.modell, a.quelle, sha_pruefen=not a.ohne_sha, ziel=a.ziel), a.json)
+            else:
+                ziel = Path(a.ziel) if a.ziel else Path(a.modell) / ggml.KOPF_ARCHIV
+                _drucken(ggml_hf.kopf_ablegen(a.modell, None, ziel), a.json)
         elif a.befehl == "gguf-auszug":
             from pathlib import Path
 

@@ -152,10 +152,15 @@ bleibt die Ablage; eine GGUF-Datei entsteht nicht, auch nicht als Zwischenschrit
    GGUF-Kopfs (Schlüssel mit Typen und Tensortabelle) als Begleitdatei `quelle/gguf_kopf.bin` ab. Für ältere Modelle legt
    `uds7modell ggml-kopf <modell> --quelle <gguf>` sie als `ggml-kopf.uds7` an (Quelle per SHA-256 gegen das Manifest geprüft,
    Ablage auch außerhalb des Modellordners, Tempo `ggml_kopf`). `ggml.tabelle_pruefen` prüft die Tabelle Tensor für Tensor gegen
-   das Manifest (Typ, Form, Bytes, Quelltensor der Expertenablage).
+   das Manifest (Typ, Form, Bytes, Quelltensor der Expertenablage). Ein Modell aus safetensors (BF16, `qwen3_5_moe` und dicht
+   `qwen3_5`) bekommt den Kopf ohne Vorlage aus seinen Begleitdateien (`ggml_hf.kopf_erzeugen`, wie `convert_hf_to_gguf`);
+   gespeichert wird er nur auf Wunsch (`ggml-kopf <modell>` ohne `--quelle`).
+   Die Vorgabe `rechenweg='auto'` wählt ggml, sobald Host, llama.cpp-Ordner und ein Kopf (Begleitdatei, Ablage oder erzeugbar)
+   da sind, sonst den eigenen Weg; die Wahl mit Grund steht in `tempo["rechenweg_wahl"]`.
 2. **Plan:** `ggml.plan` nennt je GGUF-Tensor sein Archiv und Mitglied (`T`: Tensorarchiv, `E`: Pager-Archiv der Schicht mit
    Rolle gate/up/down und Expertenzahl; Experte j ist der j-te zusammenhängende Block des Quelltensors; `U`: BF16-Quelle, beim
-   Laden nativ umgeformt, ab Host-Fassung 15; `S`: Tensor aus k Teilarchiven nacheinander, ab Host-Fassung 16). Liegen alle Teile
+   Laden nativ umgeformt, ab Host-Fassung 15; `S`: Tensor aus k Teilarchiven nacheinander, ab Host-Fassung 16; `V`: BF16-Quelle
+   aus k Teilarchiven, nacheinander gelesen und wie `U` nativ umgeformt, ab Host-Fassung 18). Liegen alle Teile
    eines `S`-Tensors roh und an 64 KiB ausgerichtet, legt der Host sie als Ansichten nacheinander in einen reservierten
    zusammenhängenden Adressbereich (Windows: Platzhalter mit VirtualAlloc2, je Teil MapViewOfFile3; Linux: mmap PROT_NONE, je Teil
    MAP_FIXED) -- der Tensor bleibt ein Datei-Abbild (P2); den Rest des letzten Teils hinter der letzten 64-KiB-Grenze kopiert er in

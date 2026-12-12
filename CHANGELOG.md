@@ -1,5 +1,24 @@
 # Änderungen
 
+## 0.2.3 – Vorschau
+
+- **BF16 nativ über ggml:** Modelle aus einer BF16-Quelle (safetensors) rechnen über den Rechenweg ggml ohne Vorlage-GGUF. Den
+  GGUF-Kopf bildet der Lader aus `config.json`, `tokenizer.json`, `tokenizer_config.json`, `generation_config.json` und
+  `chat_template.jinja` wie `convert_hf_to_gguf` von llama.cpp b13146 (`uds7modell ggml-kopf <modell>` ohne `--quelle` legt ihn ab).
+  Gilt für Qwen3.5/3.6-MoE und dichtes Qwen3.5/3.8.
+- **Host `uds7_ggml` Fassung 18:** Planzeile `V` (geteilte BF16-Quelle, Teile nacheinander gelesen und nativ umgeformt),
+  `u7g_karte_kennung` (PCI-Bus-ID der Karte) und `u7g_op_offload_setzen`.
+- **MTP-Schicht im erzeugten Kopf:** die MTP-Schicht einer BF16-Quelle (`mtp.*`) geht als nextn-Schicht mit; MoE-Modelle mit
+  nextn-Schicht rechnen auf einer Karte mit MTP-Spekulation (`ggml_mtp=aus` für bitgenaue Läufe). An Gleichständen (Top-1 und Top-2
+  fast gleich) kann die Spekulation andere Token wählen als der Lauf ohne Spekulation. Entwurfslänge n 3, für Qwen4 (`qwen4exp`) n 1
+  (gemessen schneller); `--tempo ggml_mtp_n` setzt sie fest. Der Ladestand nennt beides mit Grund (`mtp_grund`, `mtp_n_grund`).
+- **Weitere Vorgaben mit Grund im Ladestand:** Fäden logische Kerne − 4, sobald die CPU mitrechnet; Expertencache auf der Karte nur
+  bei einem Kartenbus ab 40 GB/s; `op_offload` aus, wenn Experten ohne Cache im Arbeitsspeicher liegen und der Bus schmaler ist;
+  Vorlauf von 40 Token beim Laden (`ggml_vorlauf`).
+- **Zählung der Erzeugungsrate wie Ollama und llama.cpp:** das erzeugte Ende-Token zählt mit (`tokens_erzeugt`, `token_je_s`);
+  `token_je_s_text` behält die bisherige Zählung. Werte älterer Fassungen sind ohne Ende-Token gezählt.
+- Behoben: ein Kopf mit unquantisierten Experten (BF16-GGUF) scheiterte mit „Schicht N ohne GGUF-Blöcke“.
+
 ## 0.2.2 – Vorschau
 
 - **Bauart Qwen4** (`qwen4_moe`, GGUF `qwen4exp`, etwa Qwen4-35B-A3B): konvertieren, `pruefen --quelle`, `gguf-export` bytegleich und Rechnen über den Rechenweg ggml. Die Zählung kennt Experten und die Per-Layer-Embedding-Tabelle (aktiv je Token nur die nachgeschlagenen Zeilen); die MTP-Schicht wird abgelegt. Der eigene Python-Rechenweg lehnt Qwen4 mit Grund ab, ebenso eine safetensors-Quelle.

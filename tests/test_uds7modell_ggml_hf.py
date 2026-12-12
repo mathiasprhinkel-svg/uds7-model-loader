@@ -194,7 +194,7 @@ class _GeteiltStub:
 
 def test_geteilte_bf16_tensoren_werden_zeile_s() -> None:
     """Merge kai/bf16-ggml + Teilarchive: ein geteilter BF16-Tensor ohne Umformung wird Zeile S mit seinen Teilen (Host Fassung 16);
-    geteilt und umgeformt zugleich kann der Host nicht -- Ablehnung mit Grund statt eines falschen Plans."""
+    geteilt und umgeformt zugleich wird seit Host Fassung 18 Zeile V (Teile nacheinander, dann nativ umgeformt; vorher abgelehnt)."""
     teile = [{"archiv": "tensoren-001.uds7", "mitglied": "t/lm_head.weight.teil-000", "versatz": 0, "bytes": 1 << 20, "sha256": "a"},
              {"archiv": "tensoren-002.uds7", "mitglied": "t/lm_head.weight.teil-001", "versatz": 1 << 20, "bytes": 1 << 19, "sha256": "b"}]
     kopf = {"name": "lm_head.weight", "dtype": "BF16", "form": [768, 1024], "bytes": 768 * 1024 * 2, "teile": teile}
@@ -205,5 +205,64 @@ def test_geteilte_bf16_tensoren_werden_zeile_s() -> None:
     assert s["art"] == "S" and s["bytes"] == kopf["bytes"] and s["teile"] == [
         {"archiv": t["archiv"], "mitglied": t["mitglied"], "bytes": t["bytes"]} for t in teile]
     assert e["output_norm.weight"]["art"] == "U" and e["output_norm.weight"]["op"] == "f32,plus1"
-    with pytest.raises(Uds7ModellFehler, match="umgeformt"):
-        ggml_hf.eintraege(_GeteiltStub([kopf, {**norm, "teile": teile}]))
+    v = ggml_hf.eintraege(_GeteiltStub([kopf, {**norm, "teile": teile}]))["output_norm.weight"]
+    assert v["art"] == "V" and v["op"] == "f32,plus1" and v["bytes"] == 1024 * 4 and v["bytes_quelle"] == 2048
+    assert v["teile"] == [{"archiv": t["archiv"], "mitglied": t["mitglied"], "bytes": t["bytes"]} for t in teile]
+
+
+class _MtpStub(_GeteiltStub):
+    """Wie `_GeteiltStub`, mit num_hidden_layers und ohne abgelegten Kopf (Ordner ohne ggml-kopf.uds7)."""
+
+    def __init__(self, tensoren: list[dict], ordner: Path) -> None:
+        super().__init__(tensoren)
+        self.ordner = ordner
+
+    def konfiguration(self) -> dict:
+        return {**super().konfiguration(), "num_hidden_layers": 40}
+
+
+def _t(name: str, form: list[int]) -> dict:
+    return {"name": name, "dtype": "BF16", "form": form, "bytes": int(np.prod(form)) * 2, "archiv": "tensoren-005.uds7",
+            "mitglied": "t/" + name}
+
+
+def test_mtp_schicht_als_nextn(tmp_path: Path) -> None:
+    """MTP-Schicht: die MTP-Tensoren der Quelle werden NextN-Schicht num_hidden_layers + i wie _QwenMtpMixin in
+    llama.cpp b13146 (fc -> eh_proj, Normen +1, Experten zusammengelegt als ffn_gate_up_exps); ohne MTP (mtp=False) außen vor.
+    Am echten Modell bytegleich gegen convert_hf_to_gguf --mtp belegt (19 von 19 Tensoren)."""
+    tensoren = [_t("mtp.fc.weight", [16, 32]), _t("mtp.pre_fc_norm_embedding.weight", [16]), _t("mtp.pre_fc_norm_hidden.weight", [16]),
+                _t("mtp.norm.weight", [16]), _t("mtp.layers.0.input_layernorm.weight", [16]),
+                _t("mtp.layers.0.self_attn.q_proj.weight", [32, 16]), _t("mtp.layers.0.mlp.gate.weight", [4, 16]),
+                _t("mtp.layers.0.mlp.experts.gate_up_proj", [4, 8, 16]), _t("mtp.layers.0.mlp.experts.down_proj", [4, 16, 4]),
+                _t("mtp.layers.0.mlp.shared_expert_gate.weight", [1, 16])]
+    m = _MtpStub(tensoren, tmp_path)
+    assert ggml_hf.mtp_schichten(m) == 1 and ggml_hf.mtp_vorgabe(m)
+    e = ggml_hf.eintraege(m)
+    assert e["blk.40.nextn.eh_proj.weight"] == {**e["blk.40.nextn.eh_proj.weight"], "art": "T", "dtype": "BF16", "form": [16, 32]}
+    for n in ("enorm", "hnorm", "shared_head_norm"):
+        assert e[f"blk.40.nextn.{n}.weight"]["op"] == "f32,plus1" and e[f"blk.40.nextn.{n}.weight"]["dtype"] == "F32"
+    assert e["blk.40.attn_norm.weight"]["op"] == "f32,plus1" and e["blk.40.attn_q.weight"]["art"] == "T"
+    assert e["blk.40.ffn_gate_inp.weight"]["dtype"] == "F32" and e["blk.40.ffn_gate_inp_shexp.weight"]["form"] == [16]
+    gu = e["blk.40.ffn_gate_up_exps.weight"]
+    assert gu["art"] == "T" and gu["form"] == [4, 8, 16] and e["blk.40.ffn_down_exps.weight"]["form"] == [4, 16, 4]
+    ohne = ggml_hf.eintraege(m, mtp=False)
+    assert not any(n.startswith("blk.40.") for n in ohne) and len(ohne) == 0
+    with pytest.raises(Uds7ModellFehler, match="MTP-Schicht"):
+        ggml_hf.eintraege(_MtpStub([_t("mtp.layers.0.unbekannt.weight", [4])], tmp_path), mtp=True)
+
+
+def test_mtp_abgelegter_kopf_ohne_nextn(tmp_path: Path) -> None:
+    """Ein abgelegter Kopf ohne nextn_predict_layers (etwa aus einer Vorlage ohne MTP) bestimmt: Abbildung ohne MTP-Schicht; mit dem
+    Schlüssel mit ihr."""
+    from uds7modell import nativ
+    from uds7modell.ggml import KOPF_ARCHIV, KOPF_BEGLEIT
+
+    tensoren = [_t("mtp.layers.0.input_layernorm.weight", [16])]
+    for kv, soll in (([ggml_hf._kv("qwen35moe.block_count", 4, 40)], False),
+                     ([ggml_hf._kv("qwen35moe.block_count", 4, 41), ggml_hf._kv("qwen35moe.nextn_predict_layers", 4, 1)], True)):
+        kopf = ggml_hf._tabelle_schreiben(3, kv, [], {}, 32)
+        nativ.packen({KOPF_BEGLEIT: np.frombuffer(kopf, dtype=np.uint8)}, tmp_path / KOPF_ARCHIV)
+        m = _MtpStub(tensoren, tmp_path)
+        assert ggml_hf.mtp_schichten(m) == 1 and ggml_hf.mtp_vorgabe(m) is soll
+        assert ("blk.40.attn_norm.weight" in ggml_hf.eintraege(m)) is soll
+        (tmp_path / KOPF_ARCHIV).unlink()

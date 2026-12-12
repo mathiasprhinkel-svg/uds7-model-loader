@@ -1,6 +1,6 @@
 # uds7-model-loader
 
-**Fassung 0.2.2 – Vorschau.** Schnittstellen, Ablageformat und Befehle können sich bis 1.0 noch ändern.
+**Fassung 0.2.3 – Vorschau.** Schnittstellen, Ablageformat und Befehle können sich bis 1.0 noch ändern.
 
 ## Geschwindigkeit
 
@@ -8,34 +8,44 @@
 
 | Modell (Quantisierung) | UDS7-Lader Token/s | Ollama Token/s (Fassung) | Vorteil | Karte | Datum | Fassung des Laders |
 |---|---|---|---|---|---|---|
-| Qwen3.6-35B-A3B (UD-Q3_K_S)³ | 97,96 / 98,34 | 89,36 / 89,69 (Ollama 0.40.21) | +9,6 % / +9,6 % | RTX 5060 Ti 16 GB (Karte 0) | 12.12.2026 | 0.2.2 |
-| Qwen4-35B-A3B (Q4_K_M)² | 68,42 / 69,06 | 50,29 / 50,50 (Ollama 0.40.21) | +36,1 % / +36,8 % | RTX 5060 Ti 16 GB (Karte 0) | 12.12.2026 | 0.2.2 |
-| Qwen3.8-27B (Q4_K_M, dicht)¹ | 34,44 / 34,55 | 20,78 / 20,76 (Ollama 0.40.21) | +65,7 % / +66,4 % | RTX 5060 Ti 16 GB | 12.12.2026 | Entwicklungsstand 0.2.2 (Schichtteilung, Vorgaben) |
+| Qwen3.6-35B-A3B (UD-Q3_K_S)³ | 101,14 / 100,79 | 84,75 / 85,78 (Ollama 0.40.21) | +19,3 % / +17,5 % | RTX 5060 Ti 16 GB (Karte 0) | 12.12.2026 | 0.2.3 |
+| Qwen4-35B-A3B (Q4_K_M)² | 92,63 / 92,13 | 52,25 / 53,27 (Ollama 0.40.21) | +77,3 % / +73,0 % | RTX 5060 Ti 16 GB (Karte 0) | 12.12.2026 | 0.2.3 |
+| Qwen3.8-27B (Q4_K_M, dicht)¹ | 38,59 / 38,54 | 21,15 / 21,15 (Ollama 0.40.21) | +82,5 % / +82,2 % | RTX 5060 Ti 16 GB (Karte 0) | 12.12.2026 | 0.2.3 |
+| Qwen3.6-35B-A3B (BF16)⁴ | 27,43 / 27,53 | 21,95 / 22,17 (Ollama 0.40.21) | +25,0 % / +24,1 % | RTX 5060 Ti 16 GB (Karte 0, PCIe 5.0 ×8) | 12.12.2026 | 0.2.3 |
+| Qwen3.6-35B-A3B (BF16)⁴ | 27,52 / 27,08 | 21,93 / 21,24 (Ollama 0.40.21) | +25,5 % / +27,5 % | RTX 5060 Ti 16 GB (Karte 1, PCIe 4.0 ×4) | 12.12.2026 | 0.2.3 |
 
-Je Zelle zwei Werte: A/B in beiden Reihenfolgen (erst UDS7, dann Ollama und umgekehrt), Mittel aller 6 Antworten (3 Fragen, je
-2 Wiederholungen). Bedingungen: gleiche Karte, gleiche Fragen und Einstellungen (Temperatur 0, höchstens 128 Token je Antwort,
-Kontext 4096), Teilung 128.
+Je Zelle zwei Werte: A/B in beiden Reihenfolgen (erst UDS7, dann Ollama; dann Ollama, danach UDS7), Mittel aller 6 Antworten (3
+Fragen, je 2 Wiederholungen) als Summe der erzeugten Token durch Summe der Erzeugungszeit. Zählweise in jeder Zeile wie Ollama: das
+erzeugte Ende-Token zählt mit (`eval_count`; seit 0.2.3 auch beim Lader, `tokens_erzeugt`). Bedingungen: gleiche Karte, gleiche
+Fragen und Einstellungen (Temperatur 0, höchstens 128 Token je Antwort, Kontext 4096), Vorgaben des Laders (nur Host und llama.cpp
+angegeben), Ollama über einen eigenen `ollama serve` nur auf dieser Karte.
 Einzelmessungen, keine Zusagen für andere Systeme; weitere Werte unter [Belegte Messwerte](#belegte-messwerte).
 
 ¹ Vorgabe gegen Vorgabe: UDS7 legt 62 Schichten auf die Karte und rechnet mit MTP-Spekulation (n 3), Ollama legt 53 von 66
-Schichten auf die Karte und rechnet ebenfalls mit MTP-Spekulation. Weg gegen Weg (beide ohne Spekulation, 63 Schichten) sind beide
-gleichauf: UDS7 19,17 / 19,14, Ollama 20,73 / 21,01 Token/s im Mittel aller 6 Antworten; Ollama zählt die kurze Antwort mit 4
-Token statt 3. Der Vorsprung kommt aus der MTP-Vorgabe. Spekulation kann an Gleichständen (Top-1 und Top-2 fast gleich) andere
-Token wählen als der Lauf ohne Spekulation; `--tempo ggml_mtp=aus` schaltet sie für bitgenaue Läufe ab. Mit 0.2.1 (ohne
-Schichtteilung) war das Modell auf 16 GB überladen und deutlich langsamer.
+Schichten auf die Karte und rechnet ebenfalls mit MTP-Spekulation. Weg gegen Weg (beide ohne Spekulation, 63 Schichten,
+gemessen mit 0.2.2, ohne Ende-Token gezählt) waren beide gleichauf: UDS7 19,17 / 19,14, Ollama 20,73 / 21,01 Token/s. Der Vorsprung
+kommt aus der MTP-Vorgabe. Spekulation kann an Gleichständen (Top-1 und Top-2 fast gleich) andere Token wählen als der Lauf ohne
+Spekulation; `--tempo ggml_mtp=aus` schaltet sie für bitgenaue Läufe ab.
 
-² Mit den Vorgaben von 0.2.2: Experten von 12 Schichten im Arbeitsspeicher (automatisch gewählt). Diese Experten und die Tabelle
-`per_layer_token_embd` (zusammen 20,0 GB) kopiert der Lader beim Laden in den Arbeitsspeicher, weil danach mehr als 16 GB frei
-bleiben (Laden 40 s); sonst bildet er sie aus der Datei ab und liest sie vorher einmal ganz (Vorwärmen). Erste Runde (3 Antworten)
-68,74 / 69,55, zweite 68,09 / 68,56 Token/s. Nur mit dem Datei-Abbild (Stand vor dieser Vorgabe) waren es bei leerem Dateicache
-51,49 / 50,61 Token/s, weil die erste Runde die Experten erst von der Platte las.
+² Seit 0.2.3 rechnet Qwen4 mit der eigenen MTP-Schicht (Spekulation, Entwurfslänge 1; mit 3 waren einzelne Antworten langsamer als
+ohne), Ollama `qwen4:35b-a3b` ebenfalls mit MTP. Experten von 13 Schichten im Arbeitsspeicher (automatisch gewählt); diese Experten
+und `per_layer_token_embd` (20,5 GB) kopiert der Lader beim Laden, weil danach mehr als 16 GB frei bleiben (Laden 58–63 s). Erste
+Runde (3 Antworten) 92,22 / 91,21, zweite 93,05 / 93,07 Token/s. Mit 0.2.2 (ohne MTP, ohne Ende-Token gezählt): 68,42 / 69,06.
 
-³ Das Modell liegt ganz auf der Karte (nichts im Arbeitsspeicher, nichts abgebildet); erste Runde 97,49 / 96,69, zweite 98,43 /
-99,98 Token/s. Der Release-Anhang `model-qwen3.6-35b-a3b-q3ks-uds7` trägt keinen GGUF-Kopf: gemessen mit `--tempo
-ggml_kopf=<ggml-kopf.uds7>` (angelegt mit `uds7modell ggml-kopf <modell> --quelle <gguf>`); ohne Kopf rechnet der Lader mit Grund im
-eigenen Rechenweg (dort 1,88 Token/s).
+³ Das Modell liegt ganz auf der Karte (nichts im Arbeitsspeicher); es trägt keine MTP-Schicht, beide rechnen ohne Spekulation.
+Erste Runde 100,58 / 100,08, zweite 101,71 / 101,50 Token/s. Gemessen mit dem GGUF-Kopf `ggml-kopf.uds7`, der seit 12.12.2026 im
+Release-Anhang liegt (SHA-256 `032726b8…0891d7`, bytegleich); ohne Kopf rechnet der Lader mit Grund im eigenen Rechenweg.
 
-Gemessen nur, wenn auf keiner der beiden Karten ein anderer Lauf reserviert war (CPU im Mittel 29–44 % je Abschnitt).
+⁴ Release-Anhang `model-qwen3.6-35b-a3b-bf16-uds7` (BF16 aus safetensors), seit 0.2.3 nativ über den Rechenweg ggml ohne
+Vorlage-GGUF: den GGUF-Kopf samt MTP-Schicht bildet der Lader aus den Begleitdateien des Modells; Experten von 33–34 Schichten im
+Arbeitsspeicher, 14 Fäden (logische Kerne − 4), MTP-Spekulation n 3. Ollama rechnet eine BF16-GGUF derselben Gewichte (aus dem
+UDS7-Modell geschrieben) ohne MTP-Schicht, also ohne Spekulation. Der Vorsprung kommt aus der MTP-Spekulation; Weg gegen Weg
+(UDS7 mit `ggml_mtp=aus`) liegt UDS7 nur knapp vorn: Karte 0 22,74 / 22,07 gegen 22,50 / 21,88 Token/s (+1,1 % / +0,9 %), Karte 1
+22,64 / 22,34 gegen 21,70 / 21,51 (+4,4 % / +3,9 %). Mit Spekulation weicht Antwort 1 von 3 vom Lauf ohne ab, die anderen
+beiden sind gleich.
+
+Gemessen nur, wenn auf keiner der beiden Karten ein anderer Lauf reserviert war; höchstens 57 °C, CPU im Mittel 34–59 % je
+Abschnitt (Messung und Ollama zusammen).
 
 `uds7modell` (Python-Paket und Befehl) legt Sprachmodelle verlustfrei im Format **UDS7** ab und lädt sie direkt aus diesen
 Archiven:
@@ -51,10 +61,11 @@ Archiven:
   (etwa Qwen3.8-27B). Seit 0.2.2 ist **Qwen4** (`qwen4exp`, etwa Qwen4-35B-A3B) als Bauart eingetragen: Konverter, Zählung,
   Prüfung und Rückweg wie bei den übrigen, gerechnet nur über den Rechenweg ggml.
 - **Rechenweg ggml (schneller Weg):** llama.cpp rechnet direkt auf den Gewichten aus den UDS7-Archiven – ohne GGUF-Datei auf der
-  Platte. Dafür gibt es einen kleinen nativen Host (`nativ_ggml/uds7_ggml.cpp`, Fassung 16) und einen Patchsatz für llama.cpp
+  Platte. Dafür gibt es einen kleinen nativen Host (`nativ_ggml/uds7_ggml.cpp`, Fassung 18) und einen Patchsatz für llama.cpp
   b13146 ([nativ_ggml/README.md](nativ_ggml/README.md)). Geräte `cuda[:N]`, `vulkan[:N]` und `cpu`; wie viele Expertenschichten
   im Arbeitsspeicher bleiben, wählt der Lader aus den Tensorgrößen und dem freien Kartenspeicher. Modelle aus einer BF16-Quelle
-  (safetensors) rechnen ebenfalls über diesen Weg.
+  (safetensors) rechnen seit 0.2.3 ebenfalls nativ über diesen Weg, ohne Vorlage-GGUF: den GGUF-Kopf bildet der Lader aus den
+  Begleitdateien des Modells (`config.json`, Tokenizer, Chat-Vorlage), samt MTP-Schicht.
 - **GGUF-Werkzeuge:** `gguf-export` schreibt die GGUF-Quelle eines konvertierten Modells bytegleich zurück (SHA-256 gegen das
   Manifest), `gguf-auszug` macht aus einer GGUF mit Bild- und MTP-Teil (etwa Qwen3.5 aus Ollama) eine reine Text-GGUF in der
   Benennung von llama.cpp, `logits-lauf` und `logits-vergleich` vergleichen die Logits der ersten Schritte zwischen Geräten oder
@@ -120,7 +131,7 @@ Zu jedem Modell gehören `SHA256SUMS`, `MANIFEST.json` (Herkunft, Zählung, Erge
 
 | Modell | Basis und Lizenz | Release |
 |---|---|---|
-| Qwen3.6-35B-A3B, GGUF UD-Q3_K_S (Unsloth), 44 Dateien, 15.162.712.013 B | [Qwen/Qwen3.6-35B-A3B](https://huggingface.co/Qwen/Qwen3.6-35B-A3B), Apache-2.0 | [model-qwen3.6-35b-a3b-q3ks-uds7](https://github.com/mathiasprhinkel-svg/uds7-model-loader/releases/tag/model-qwen3.6-35b-a3b-q3ks-uds7) |
+| Qwen3.6-35B-A3B, GGUF UD-Q3_K_S (Unsloth), 44 Dateien, 15.162.712.013 B, dazu seit 12.12.2026 der GGUF-Kopf `ggml-kopf.uds7` (4.422.822 B; 49 Assets) | [Qwen/Qwen3.6-35B-A3B](https://huggingface.co/Qwen/Qwen3.6-35B-A3B), Apache-2.0 | [model-qwen3.6-35b-a3b-q3ks-uds7](https://github.com/mathiasprhinkel-svg/uds7-model-loader/releases/tag/model-qwen3.6-35b-a3b-q3ks-uds7) |
 | Qwen3.6-35B-A3B, BF16, 49 Dateien, 47.727.463.453 B | [Qwen/Qwen3.6-35B-A3B](https://huggingface.co/Qwen/Qwen3.6-35B-A3B), Apache-2.0 | [model-qwen3.6-35b-a3b-bf16-uds7](https://github.com/mathiasprhinkel-svg/uds7-model-loader/releases/tag/model-qwen3.6-35b-a3b-bf16-uds7) |
 | Qwen4-35B-A3B, GGUF Q4_K_M (Ollama `qwen4:35b-a3b`), 134 Dateien, 35.978.851.101 B, nur Rechenweg ggml | [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B), Apache-2.0 | [model-qwen4-35b-a3b-q4km-uds7](https://github.com/mathiasprhinkel-svg/uds7-model-loader/releases/tag/model-qwen4-35b-a3b-q4km-uds7) |
 | Qwen3.8-27B (dicht), GGUF Q4_K_M (Ollama `qwen3.8:27b`), 18 Dateien, 16.539.542.866 B | [Qwen/Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B), Apache-2.0 | [model-qwen3.8-27b-q4km-uds7](https://github.com/mathiasprhinkel-svg/uds7-model-loader/releases/tag/model-qwen3.8-27b-q4km-uds7) |
@@ -131,11 +142,16 @@ mit `uds7modell pruefen <ordner>` prüfen und wie oben unter „Schnellstart“ 
 ## Belegte Messwerte
 
 Alle Zahlen stammen aus Messläufen im Dezember 2026 auf einem Windows-Rechner mit einer NVIDIA GeForce RTX 5060 Ti (16 GB);
-Vergleichsmodell über Ollama Qwen3.6-35B-A3B in Q3_K_S, bei Qwen4 `qwen4:35b-a3b` in Q4_K_M. Es sind Einzelmessungen auf dieser
-Hardware, keine Zusagen für andere Systeme.
+Vergleichsmodell über Ollama Qwen3.6-35B-A3B in Q3_K_S, bei Qwen4 `qwen4:35b-a3b` in Q4_K_M, bei Qwen3.8 `qwen3.8:27b` in Q4_K_M,
+bei BF16 eine aus dem UDS7-Modell geschriebene BF16-GGUF derselben Gewichte. Es sind Einzelmessungen auf dieser Hardware, keine
+Zusagen für andere Systeme. Werte bis 0.2.2 zählen beim Lader das Ende-Token nicht mit (Ollama schon), Werte ab 0.2.3 auf beiden
+Seiten.
 
 | Messung | Ergebnis |
 |---|---|
+| 0.2.3: Rechenweg ggml mit den Vorgaben, A/B gegen Ollama 0.40.21 in beiden Reihenfolgen auf Karte 0, Mittel aller 6 Antworten, Ende-Token beidseitig gezählt | Qwen3.6-35B-A3B UD-Q3_K_S 101,14 gegen 84,75 und 100,79 gegen 85,78 Token/s; Qwen4-35B-A3B Q4_K_M (MTP n 1) 92,63 gegen 52,25 und 92,13 gegen 53,27; Qwen3.8-27B Q4_K_M (MTP n 3) 38,59 gegen 21,15 und 38,54 gegen 21,15; Qwen3.6-35B-A3B BF16 (MTP n 3) 27,43 gegen 21,95 und 27,53 gegen 22,17 |
+| 0.2.3: Qwen3.6-35B-A3B BF16 Weg gegen Weg (`ggml_mtp=aus`), sonst wie oben | Karte 0 22,74 gegen 22,50 und 22,07 gegen 21,88 Token/s; Karte 1 22,64 gegen 21,70 und 22,34 gegen 21,51 |
+| 0.2.3: Qwen3.6-35B-A3B BF16 mit den Vorgaben auf Karte 1 (PCIe 4.0 ×4) | 27,52 gegen 21,93 und 27,08 gegen 21,24 Token/s |
 | Vollkonvertierung Qwen3.6-35B-A3B BF16 → UDS7 | 49 Archive, 47,73 GB; unabhängige Rundreise bitgleich; Logits über 21 Stellen bitgleich zur Rechnung aus der Quelle |
 | Rechenweg ggml, Qwen3.6-35B-A3B UD-Q3_K_S aus UDS7 (llama.cpp b13146 mit Patchsatz, Teilung 128), A/B gegen Ollama in beiden Reihenfolgen, Mittel aller 6 Antworten | 97,34 gegen 87,82 Token/s (110,8 %) und 98,20 gegen 88,35 Token/s (111,1 %) |
 | dieselbe Messung: Speicher und Laden | VRAM-Spitze 15.489/15.491 MiB gegen Ollama 15.374/15.375 MiB; Arbeitssatz-Spitze 2.827–2.831 MiB gegen llama-server 3.038 MiB; Laden 10,5–13,3 s gegen 7,0–7,9 s |
@@ -154,8 +170,9 @@ Hardware, keine Zusagen für andere Systeme.
 
 ## Grenzen dieser Fassung
 
-- **Schnell ist nur der Rechenweg ggml.** Der eigene Python-Rechenweg ist deutlich langsamer; mit BF16-Gewichten ist auch der
-  Rechenweg ggml durch die Experten im Arbeitsspeicher begrenzt (siehe oben).
+- **Schnell ist nur der Rechenweg ggml.** Der eigene Python-Rechenweg ist deutlich langsamer. BF16-Modelle rechnen seit 0.2.3
+  nativ über den Rechenweg ggml; ihre Experten liegen auf 16 GB großteils im Arbeitsspeicher, der Vorsprung vor Ollama kommt dort
+  aus der MTP-Spekulation (ohne Spekulation nur knapp vorn, siehe oben).
 - **Linux:** der Code ist plattformneutral geschrieben, Tests und Messungen sind aber nur unter Windows gelaufen; Linux ist
   **UNVERIFIED** (auch der Bau von llama.cpp und des Hosts unter Linux).
 - Der Rechenweg ggml ist mit **CUDA** unter Windows gemessen; die CPU nur mit einem kleinen Modell geprüft; **Vulkan** auf einer Karte
@@ -169,14 +186,16 @@ Hardware, keine Zusagen für andere Systeme.
 - Die Expertenablage einer Schicht wird nicht auf mehrere Dateien geteilt; ist sie größer als `--max-datei`, lehnt der Konverter
   vor dem Schreiben ab.
 - Die Kartenbibliothek `udisco_karte` fehlt im veröffentlichten UDiSCo-Werkzeug 1.43.5 (siehe oben).
-- Seit 0.2.2 ist der Rechenweg ggml die Vorgabe, wenn Host, llama.cpp und der GGUF-Kopf gefunden werden (sonst der eigene Python-Rechenweg mit Grund); dichte Modelle mit MTP-Schicht rechnen dann mit Spekulation (n 3) und teilen ihre Schichten auf Karte und Arbeitsspeicher, wenn die Karte nicht reicht.
+- Seit 0.2.2 ist der Rechenweg ggml die Vorgabe, wenn Host, llama.cpp und der GGUF-Kopf gefunden werden (sonst der eigene Python-Rechenweg mit Grund); dichte Modelle teilen ihre Schichten auf Karte und Arbeitsspeicher, wenn die Karte nicht reicht. Modelle mit MTP- bzw. nextn-Schicht rechnen auf einer Karte mit Spekulation, dichte seit 0.2.2, MoE seit 0.2.3 (Entwurfslänge 3, Qwen4 1).
 - Tensoren im Arbeitsspeicher (Experten, `per_layer_token_embd`) kopiert der Rechenweg ggml beim Laden, wenn danach 16 GB frei
   bleiben (`--tempo ggml_abbild_reserve_gb`); sonst bildet er sie aus der Datei ab und liest sie vorher einmal (`ggml_abbild`:
   `false` kopieren, `true` abbilden, `vorwaermen`). Der Grund steht im Ladestand (`abbild_grund`).
-- Der Release-Anhang Qwen3.6-35B-A3B UD-Q3_K_S trägt keinen GGUF-Kopf; für den Rechenweg ggml `uds7modell ggml-kopf <modell>
-  --quelle <gguf>` (oder `--tempo ggml_kopf=…`), sonst rechnet der Lader mit Grund im eigenen Rechenweg.
-- Die MTP-Spekulation im Rechenweg ggml (`uds7_spec`) ist experimentell: schneller, aber die Token sind nicht bitgleich zum Weg
-  ohne Spekulation.
+- Der Release-Anhang Qwen3.6-35B-A3B UD-Q3_K_S trägt seit 12.12.2026 den GGUF-Kopf `ggml-kopf.uds7` (49 Assets); wer ihn vorher
+  geladen hat, legt ihn mit `uds7modell ggml-kopf <modell> --quelle <gguf>` an (oder `--tempo ggml_kopf=…`), sonst rechnet der Lader
+  mit Grund im eigenen Rechenweg.
+- Die MTP-Spekulation im Rechenweg ggml (`uds7_spec`, Vorgabe für Modelle mit MTP- bzw. nextn-Schicht auf einer Karte) ist schneller,
+  aber an Gleichständen (Top-1 und Top-2 fast gleich) nicht tokengleich zum Weg ohne Spekulation; `--tempo ggml_mtp=aus` für
+  bitgenaue Läufe.
 
 Stand, offene Punkte und Testergebnisse: [docs/STATUS-UND-RELEASES.md](docs/STATUS-UND-RELEASES.md).
 

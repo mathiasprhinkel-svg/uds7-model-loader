@@ -16,3 +16,22 @@ for _p in (_MODUL / "referenz", _MODUL / "tests"):
 #: vor jedem Import von torch, die Kartentests überspringen dann (Marker mit_karte, KARTE_DA)
 if os.environ.get("ZENITH_TEST_OHNE_KARTE"):
     os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
+
+
+def pytest_configure(config: object) -> None:
+    config.addinivalue_line("markers", "rechenweg_auto: der Test prüft die Vorgabe rechenweg=auto selbst (keine Festlegung auf eigen)")
+
+
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _rechenweg_eigen_fuer_bestandstests(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Seit 0.10.3 ist die Vorgabe rechenweg=auto (ggml, sobald Host und llama.cpp gesetzt sind). Die Tests des eigenen Python-
+    Rechenwegs rechnen mit Probemodellen, die llama.cpp nicht laden soll (etwa Ganzzahlschlüssel als i32); sie bleiben im Testprozess
+    auf `eigen`, auch wenn `UDS7_GGML_HOST`/`UDS7_GGML_LLAMA` für die Host-Tests gesetzt sind. Kindprozesse sind davon nicht betroffen;
+    Tests mit dem Marker `rechenweg_auto` prüfen die Vorgabe selbst."""
+    if request.node.get_closest_marker("rechenweg_auto") is None:
+        from uds7modell import lader
+
+        monkeypatch.setitem(lader.TEMPO_VORGABE, "rechenweg", "eigen")

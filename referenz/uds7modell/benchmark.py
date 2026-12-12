@@ -435,7 +435,7 @@ def messen(ordner: Path | str, *, aus: Path | str, quelle: Path | str | None = N
                     antworten.append({"prompt": p, "wiederholung": w, "beginn_unix": round(beginn, 3), "ende_unix": round(time.time(), 3),
                                       **{k: erg[k] for k in (
                         "text", "tokens_prompt", "tokens_antwort", "fertig_grund", "prompt_s", "erzeugen_s", "dauer_s",
-                        "prefill_token_je_s", "token_je_s")}, "pager": {k: erg["pager"][k] for k in ("antwort", "je_token", "prefill",
+                        "prefill_token_je_s", "token_je_s")}, **{k: erg[k] for k in ("tokens_erzeugt", "token_je_s_text") if k in erg}, "pager": {k: erg["pager"][k] for k in ("antwort", "je_token", "prefill",
                                                                                                     "erzeugen")}})
             proto["antworten"] = antworten
             # Auflage b8 10.12.2026: verworfene Antworten mit Bits; gültig ist eine Messung mit der Tabelle nur bei 0 Verwerfungen
@@ -503,7 +503,7 @@ def logits_vergleich(ordner: Path | str, quelle: Path | str, ids: list[int], *, 
         z = netz.neuer_zustand()
         return torch.cat([netz.vorwaerts([i], z).cpu() for i in ids])
 
-    g = lader.laden(ordner, geraet=geraet, tempo={"lese_faeden": 2, "experten_rechnen": experten_rechnen, "dicht_rechnen": dicht_rechnen,
+    g = lader.laden(ordner, geraet=geraet, tempo={"rechenweg": "eigen", "lese_faeden": 2, "experten_rechnen": experten_rechnen, "dicht_rechnen": dicht_rechnen,
                                                   "dicht_als": dicht_als, "experten_tabelle": experten_tabelle})
     try:
         with torch.no_grad():
