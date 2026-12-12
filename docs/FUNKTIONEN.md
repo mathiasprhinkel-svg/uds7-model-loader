@@ -5,7 +5,7 @@
 | Befehl | Wirkung |
 |---|---|
 | `bibliothek` | native Bibliothek: Pfad, Stand, Kartenweg, Prüfakte, Lese- und Schreibstufen; ohne Bibliothek die Meldung mit dem Download |
-| `konvertieren QUELLE ZIEL` | BF16-Quelle oder GGUF → UDS7-Modell. Optionen: `--name`, `--lizenz`, `--repo`, `--revision`, `--pruefsummen`, `--schichten 0,1` (Ausschnitt, nicht ladbar), `--ohne-pruefakte`, `--merker DATEI.uds7`, `--faeden N`, `--quantisiert` (GGUF-Blöcke Q8_0/Q6_K/IQ3_XXS/IQ3_S/IQ4_XS unverändert übernehmen), `--begleit-aus ORDNER` (GGUF: Tokenizer und Vorlage aus dem Herstellerordner, gegen die GGUF geprüft). Exitcode 1, wenn das Urteil nicht `PASS` ist |
+| `konvertieren QUELLE ZIEL` | BF16-Quelle oder GGUF → UDS7-Modell. Optionen: `--name`, `--lizenz`, `--repo`, `--revision`, `--pruefsummen`, `--schichten 0,1` (Ausschnitt, nicht ladbar), `--ohne-pruefakte`, `--merker DATEI.uds7`, `--faeden N`, `--quantisiert` (GGUF-Blöcke Q8_0/Q6_K/IQ3_XXS/IQ3_S/IQ4_XS unverändert übernehmen), `--begleit-aus ORDNER` (GGUF: Tokenizer und Vorlage aus dem Herstellerordner, gegen die GGUF geprüft), `--max-datei BYTES` (keine Datei des Modells darüber, Vorgabe 2 GiB − 64 MiB = 2080374784, mindestens 1 MiB; größere Tensoren in Teilarchiven). Exitcode 1, wenn das Urteil nicht `PASS` ist |
 | `info ORDNER` | Manifest und Beleg in Kurzform |
 | `pruefen ORDNER [--quelle Q]` | Rundreise; mit Quelle zusätzlich bytegleich gegen sie |
 | `antworten ORDNER --prompt TEXT` | eine Antwort (Streaming auf stdout, Zahlen auf stderr; `--json` mit allen Zählern). Optionen: `--system`, `--raw`, `--stop`, `--temperature` (Vorgabe 0), `--top-k`, `--top-p`, `--num-predict`, `--num-ctx`, `--seed`, `--think an/aus`, `--geraet cpu/cuda:N`, `--tempo SCHLÜSSEL=WERT` |
@@ -13,6 +13,10 @@
 | `speicher GGUF [--aus DATEI]` | Speicherbedarf aus der GGUF-Tensortabelle (nur der Kopf wird gelesen): je Gruppe und Typ Tensoren, Werte, GGUF-Bytes (Graphweg, alles als Blöcke) und Bytes, wie der heutige Lader sie auf die Karte legt; je Token gelesene Gewichte; `--aus` schreibt das vollständige JSON mit allen Tensoren |
 
 | `ggml-kopf ORDNER --quelle GGUF [--ziel DATEI] [--ohne-sha]` | Rechenweg ggml: GGUF-Kopf eines Modells ohne `quelle/gguf_kopf.bin` aus der Quelle als `ggml-kopf.uds7` ablegen (Quelle per SHA-256 gegen das Manifest, Tabelle gegen das Manifest geprüft, Rücklesen) |
+| `gguf-auszug QUELLE ZIEL [--herkunft DATEI]` | nur-Text-GGUF aus einer GGUF mit Bild- und MTP-Teil (Ollama qwen35) in der Benennung von llama.cpp: `v.*`, `mm.*`, `mtp.*` weggelassen, `blk.N.ssm_dt` → `blk.N.ssm_dt.bias`, `rope.dimension_sections` auf 4 Einträge aufgefüllt, `attention.head_count_kv` (Liste je Schicht) als eine Zahl; Text-Tensoren bitgleich, Rücklesen mit SHA-256 je Tensor; Herkunft als JSON (Vorgabe `<ziel ohne .gguf>.herkunft.json`); vorhandenes Ziel oder vorhandene Herkunft: Exitcode 2 (`auszug.nur_text`) |
+| `gguf-export ORDNER ZIEL` | Rückweg: die GGUF-Quelle eines aus GGUF konvertierten Modells bytegleich schreiben (Kopf aus der Begleitdatei, Tensoren an ihren Versätzen, auch aus Teilarchiven, Nullbytes dazwischen); SHA-256 gegen die Quelle im Manifest, vorher nichts veröffentlicht; Expertenablage, Ausschnitt oder vorhandenes Ziel: Exitcode 2 (`rueckweg.gguf_aus_uds7`) |
+| `logits-lauf ORDNER AUS [--geraet G] [--schritte N] [--gguf DATEI] [--prompt TEXT]…` | Rechenweg ggml: Logits (float32) und Token der ersten Schritte (Vorgabe 32, gierig, zwei feste Prompts) je Gerät als `AUS.npz`/`AUS.json`; mit `--gguf` dieselbe Rechnung aus der GGUF-Datei über denselben Host, bitgenau verglichen; vorhandene Ausgabe: Exitcode 2 (`gegenprobe.logits_lauf`) |
+| `logits-vergleich BEZUG PROBE [--toleranz R]` | Probe gegen Bezug: PASS (bitgleich), OFFEN (Token und argmax gleich, ohne Toleranz) oder HALT (andere Token oder argmax, `rel_max` über der Toleranz); Exitcode 0 nur bei PASS; verschiedene Modelle oder Prompt-Token: Exitcode 2 (`gegenprobe.logits_vergleichen`) |
 
 Globale Optionen: `--bibliothek PFAD`, `--json`, `--version`. Exitcode 2 bei einem Fehler mit Grund (Quelle, Format, Bibliothek).
 
@@ -20,17 +24,21 @@ Globale Optionen: `--bibliothek PFAD`, `--json`, `--version`. Exitcode 2 bei ein
 
 | Aufruf | Rückgabe |
 |---|---|
-| `konverter.konvertieren(quelle, ziel, *, name, lizenz, repo, revision, pruefsummen, schichten, pruefakte, merker, faeden, fortschritt, quantisiert, begleit_aus)` | Beleg (dict) |
+| `konverter.konvertieren(quelle, ziel, *, name, lizenz, repo, revision, pruefsummen, schichten, pruefakte, merker, faeden, fortschritt, quantisiert, begleit_aus, max_datei)` | Beleg (dict), mit `max_datei` (Grenze, größte Datei, eingehalten, geteilte Tensoren) |
 | `konverter.begleit_pruefen(quelle, ordner)` | Begleitdateien aus dem Herstellerordner und ihre Prüfung gegen die GGUF-Metadaten |
-| `konverter.rundreise_pruefen(ordner, quelle=None)` | Tensoren, Expertentensoren, `bitgleich`, Dauer |
-| `ablage.Uds7Modell(ordner)` | Leser: `manifest`, `numpy(name)`, `torch(name)`, `datei(name)`, `ablage(schicht)` |
+| `konverter.rundreise_pruefen(ordner, quelle=None)` | Tensoren, Expertentensoren, geteilte Tensoren und Teile, `bitgleich`, Dauer |
+| `konverter.teil_bereiche(bytes, teil, einheit=1, ausrichtung=1)`, `konverter.dateien_zaehlen(ordner, max_datei)` | Byte-Bereiche der Teile (Vielfache von Einheit und, wo es passt, Ausrichtung); Dateien gegen die Grenze |
+| `konverter.roh_ausgerichtet_packen(pfad, mitglied, daten)`, `nativ.Archiv.lage(mitglied)` | roher Teil an 64 KiB ausgerichtet (Füllmitglied); Lage je Chunk (Rohbytes, gespeichert, Versatz, Art) wie der Host sie liest |
+| `ablage.max_datei_pruefen(n)`, `ablage.teil_rohbytes(max_datei)`, `ablage.teile(eintrag)`, `ablage.teile_pruefen(eintrag, archive)` | Grenze prüfen, Teilgröße, Teile eines Tensoreintrags, Aufbau der Teile prüfen |
+| `ablage.Uds7Modell(ordner)` | Leser: `manifest`, `numpy(name)`, `roh_in(name, ziel)`, `geteilt(name)`, `torch(name)`, `datei(name)`, `ablage(schicht)` (Schema 1 und 2) |
 | `lader.laden(ordner, *, geraet='cpu', tempo=None)` | `GeladenesModell` mit `antworten(nachrichten, *, optionen, teilstueck)`, `pager`, `netz`, `tok`, `close()` |
 | `lader.ExpertenPager(modell, *, ram_experten, karte_experten, lese_faeden, kartenweg)` | Pager mit `holen(schicht, experten, geraet)` und `info()` |
 | `benchmark.messen(ordner, *, aus, …)` | Messprotokoll (dict) mit den Pfaden der JSON- und Markdown-Datei |
 | `nativ.packen`, `nativ.Archiv`, `nativ.pruefakte`, `nativ.info` | Zugang zur nativen Bibliothek |
 | `quanten.entpacken_np(dtype, roh)`, `quanten.entpacken_torch(dtype, roh, form, *, ziel_dtype, bloecke_je_teil)` | GGUF-Blöcke entpackt (float32 bzw. `ziel_dtype`), bitgleich zu ggml |
 | `lader.GgufGewichte(quelle, pager=None, *, geraet, entpackt=torch.float16)`, `lader.quell_gewichte(quelle, geraet)` | Gewichte aus GGUF-Blöcken (konvertiert oder direkt aus der GGUF) |
-| `ggml.laden(ordner, *, geraet, tempo)`, `ggml.kopf_ergaenzen(ordner, gguf, *, ziel)`, `ggml.kopf_laden(m, pfad=None)`, `ggml.plan(m)`, `ggml.tabelle_pruefen(m, kopf)`, `ggml.cpu_moe_waehlen(m, bytes, frei, reserve_gb)`, `ggml.host(pfad, llama_ordner)` | Rechenweg ggml: `GgmlModell` (Vertrag von `GeladenesModell`), Kopf, Plan, Prüfung, Platzierung, Host |
+| `ggml.laden(ordner, *, geraet, tempo)`, `ggml.kopf_ergaenzen(ordner, gguf, *, ziel)`, `ggml.kopf_laden(m, pfad=None)`, `ggml.plan(m)`, `ggml.tabelle_pruefen(m, kopf)`, `ggml.cpu_moe_waehlen(m, bytes, frei, reserve_gb)`, `ggml.host(pfad, llama_ordner)`, `ggml.geraet_lesen(geraet)`, `ggml.backend_pruefen(art, ordner)`, `ggml.cpu_pruefen(karten)` | Rechenweg ggml: `GgmlModell` (Vertrag von `GeladenesModell`), Kopf, Plan, Prüfung, Platzierung, Host, Gerätewahl (cuda[:N], vulkan[:N], cpu) |
+| `auszug.nur_text(quelle, ziel)`, `rueckweg.gguf_aus_uds7(ordner, ziel)`, `gegenprobe.logits_lauf(ordner, aus, *, geraet, gguf)`, `gegenprobe.logits_vergleichen(bezug, probe, *, toleranz)` | nur-Text-GGUF in der Benennung von llama.cpp mit Herkunft je Tensor; Rückweg UDS7 -> GGUF bytegleich (SHA-256 gegen die Quelle); Logit-Gegenprobe je Gerät mit Urteil PASS/OFFEN/HALT |
 | `speicher.zaehlen(gguf)`, `speicher.gruppe_von(name, linear)` | Zählung (dict, Schema `zenith.uds7modell.speicher/1`) bzw. Gruppe eines GGUF-Tensornamens |
 
 ## Antwort (`GeladenesModell.antworten`)
@@ -83,7 +91,7 @@ dem Laden, mit Belegung und Grenzen).
 | `dicht_als` | `entpackt` | `bloecke` (nur GGUF-Quelle und `dicht_rechnen=kern`): blockquantisierte dichte Gewichte (Q8_0, Q6_K) bleiben in ihren GGUF-Blöcken auf der Karte statt als float16; der Quant-Kern rechnet bis 64 Eingabezeilen direkt darauf (bis 8 Kernstarts zu 8 Zeilen), im Prefill wird die Schicht für den Schritt entpackt. Die Einbettung entpackt nur die Zeilen der Token (float32 wie ggml get_rows). Typen, die die Bibliothek nicht rechnet (Q6_K vor UDiSCo 1.42.7), bleiben entpackt -- außer der Einbettung |
 | `experten_tabelle` | `aus` | `karte` (nur mit `experten_rechnen=buendel` und `kartenweg=aus`, Kartenbibliothek ab UDiSCo 1.42.8): ganze MoE-Schichten liegen fest auf der Karte (je Rolle gate/up/down ein Puffer [Experten, Schritt]); beim Erzeugen liest das Bündel die Nummern und Gewichte des Routers und die Adressen der Experten aus einer Tabelle auf der Karte, ohne Abgleich mit dem Rechner je Schicht. Fest werden Schichten, deren Typen der Kern rechnet, solange die Kartengrenze (`karte_experten`) reicht; die übrigen laufen wie bisher über die LRU. Ein Fehlerwort auf der Karte (Bit 1 Nummer außerhalb, Bit 2 Experte fehlt) wird einmal je Antwort geprüft; ist es gesetzt, ist die Antwort verworfen (`fehler.TabellenFehler`). Gewinn nur mit allen Schichten fest (gemessen M4 c: `karte_experten` = Schichten × Experten, beim Qwen3.6 Q3_K_S 10240) |
 | `fest_schichten` | – | Obergrenze der festen Schichten für `experten_tabelle=karte` (ganze Zahl ab 0; ohne Angabe so viele, wie die Kartengrenze fasst) |
-| `rechenweg` | `eigen` | `ggml`: nativer Host `uds7_ggml` über ggml/llama.cpp (nur Modelle mit GGUF-Blöcken, CUDA-Gerät); die übrigen Schlüssel der eigenen Bauart gelten dann nicht |
+| `rechenweg` | `eigen` | `ggml`: nativer Host `uds7_ggml` über ggml/llama.cpp (nur Modelle mit GGUF-Blöcken; Gerät `cuda[:N]`, `vulkan[:N]` -- der Ordner von llama.cpp bringt `ggml-vulkan` und kein `ggml-cuda` mit -- oder `cpu`, nur wenn ggml keine Karte sieht); die übrigen Schlüssel der eigenen Bauart gelten dann nicht |
 | `ggml_host`, `ggml_ordner` | Umgebung `UDS7_GGML_HOST`, `UDS7_GGML_LLAMA` | Pfad des Hosts bzw. Ordner mit `llama`, `ggml`, `ggml-base` und den Backends |
 | `ggml_kopf` | Begleitdatei | Pfad einer `ggml-kopf.uds7` außerhalb des Modellordners |
 | `ggml_cpu_moe` | gerechnet | Zahl der Schichten (von vorn), deren Experten im RAM bleiben |

@@ -6,6 +6,6 @@ UDS7 kommt ausschließlich aus der nativen UDiSCo-Bibliothek (Systemanforderung:
 https://threadcore.de/udisco/). Einstieg: `python -m uds7modell --help`."""
 from __future__ import annotations
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = ["__version__"]

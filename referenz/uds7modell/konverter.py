@@ -12,7 +12,13 @@ Ziel darf nicht in der Quelle liegen; vorhandene Archive werden nie überschrieb
 Quantisierte GGUF (`quantisiert=True`): die Blöcke jedes Tensors gehen unverändert ins UDS7 (verlustfrei gegenüber der GGUF, nicht gegenüber BF16), die Experten je
 Experte und Rolle (Zeilen von Experte j der Tensoren `ffn_*_exps`); entpackt wird erst im Lader (`uds7modell.quanten`). Tokenizer
 und Chat-Vorlage liegen in der GGUF nur als Metadaten: `begleit_aus` übernimmt sie aus dem Herstellerordner, nachdem Vokabel,
-Merges und Sondertoken gegen die GGUF-Metadaten geprüft sind (Ergebnis im Manifest unter `begleit_pruefung`)."""
+Merges und Sondertoken gegen die GGUF-Metadaten geprüft sind (Ergebnis im Manifest unter `begleit_pruefung`).
+
+Dateigrenze: keine Datei des Modells liegt über
+`max_datei` (Vorgabe 2 GiB - 64 MiB, Asset-Grenze von GitHub Releases). Ein Tensor über der Teilgröße (`ablage.teil_rohbytes`) wird
+in Byte-Bereiche geteilt, je Teil ein Archiv; Expertentensoren an Expertengrenzen. Das UDS7-Format ändert sich nicht. Nach dem
+Schreiben wird jede Datei gegen die Grenze gezählt; eine Expertenablage je Schicht über der Teilgröße wird vorher abgelehnt (ihre
+Teilung ist offen)."""
 from __future__ import annotations
 
 import json
@@ -243,12 +249,12 @@ def _experten_schreiben(quelle: Any, s: int, regel: dict[str, Any], ziel: Path) 
             "packen_s": round(t_pack, 3)}
 
 
-def _gruppen(quelle: Any, namen: Sequence[str]) -> list[list[str]]:
+def _gruppen(quelle: Any, namen: Sequence[str], budget: int = A.GRUPPE) -> list[list[str]]:
     gruppen: list[list[str]] = [[]]
     summe = 0
     for n in namen:
         b = quelle.tensoren[n].bytes
-        if gruppen[-1] and summe + b > A.GRUPPE:
+        if gruppen[-1] and summe + b > budget:
             gruppen.append([])
             summe = 0
         gruppen[-1].append(n)
@@ -317,12 +323,138 @@ def experten_ablage_urteil(bytes_roh: int, bytes_gepackt: int, zeiten: dict[str,
             "regel": "Expertentensor: gchunk-Urteil (rentabilitaet.abwaegen, Zeitgewicht 0, Lesegewicht 1), nicht rentabel = roh"}
 
 
+def teil_bereiche(bytes_gesamt: int, teil: int, *, einheit: int = 1, ausrichtung: int = 1) -> list[tuple[int, int]]:
+    """(Versatz, Bytes) der Teile eines Tensors mit `bytes_gesamt` Rohbytes zu höchstens `teil` Bytes; jeder Teil außer dem letzten
+    ist ein Vielfaches von `einheit` (Bytes eines Experten), damit kein Experte über zwei Archive liegt, und wenn das in die
+    Teilgröße passt auch von `ausrichtung` (Host-Abbild über Teile); sonst nur von `einheit`."""
+    schritt_einheit = int(einheit) * int(ausrichtung) // math.gcd(int(einheit), int(ausrichtung))
+    if schritt_einheit > int(teil):
+        schritt_einheit = int(einheit)
+    schritt = int(teil) // schritt_einheit * schritt_einheit
+    if schritt <= 0:
+        raise Uds7ModellFehler(f"Teilgröße {teil} B kleiner als eine Einheit von {einheit} B (ein Experte) -- Grenze größer wählen")
+    return [(v, min(schritt, int(bytes_gesamt) - v)) for v in range(0, int(bytes_gesamt), schritt)]
+
+
+#: Versuche der Ausrichtung je Teil (Füllgrößen in 64-KiB-Schritten)
+AUSRICHTUNG_VERSUCHE = 8
+
+
+def roh_ausgerichtet_packen(pfad: Path, mitglied: str, daten: np.ndarray, ausrichtung: int = A.AUSRICHTUNG,
+                            max_datei: int | None = None) -> tuple[int, dict[str, Any]]:
+    """Ein roher Teil (codec raw) so, dass seine Daten in der Datei an einem Vielfachen von `ausrichtung` beginnen: Füllmitglied
+    FUELL_VOR (Nullen). Die Reihenfolge der Mitglieder bestimmt der Schreiber (gemessen 11.12.2026: abhängig von Inhalt und
+    Füllgröße, nicht vom Namen); deshalb wird die Lage gemessen und die Füllgröße in Schritten von `ausrichtung` variiert (dieselbe
+    Restklasse), höchstens AUSRICHTUNG_VERSUCHE Mal und nur, solange die Datei unter `max_datei` bleibt. Gelingt es nicht, liegt der
+    Teil roh ohne Ausrichtung (`ausgerichtet` False: der Host kopiert ihn). Das UDS7-Format bleibt unverändert.
+    Rückgabe: Dateigröße und Lage (Versatz der Daten, Füllbytes, ausgerichtet, Versuche)."""
+    g = int(ausrichtung)
+    rest = 0          # nötige Füllgröße modulo g (aus der ersten Messung)
+    versuche = 0
+    for k in range(AUSRICHTUNG_VERSUCHE + 1):
+        vor = 0 if k == 0 else rest + (k - 1) * g
+        if k and max_datei is not None and int(daten.nbytes) + vor + 2 * g > int(max_datei):
+            break
+        mitglieder: dict[str, Any] = {}
+        if vor:
+            mitglieder[A.FUELL_VOR] = np.zeros(vor, dtype=np.uint8)
+        mitglieder[mitglied] = daten
+        pfad.unlink(missing_ok=True)
+        groesse = nativ.packen(mitglieder, pfad, codec="raw")
+        versuche += 1
+        with nativ.Archiv(pfad) as a:
+            lage = a.lage(mitglied)
+        start = lage[0][2] if lage else 0
+        zusammen = all(x[3] == 0 and x[0] == x[1] for x in lage) and all(
+            lage[i][2] == lage[i - 1][2] + lage[i - 1][1] for i in range(1, len(lage)))
+        if not zusammen:
+            raise Uds7ModellFehler(f"{pfad.name}: {mitglied} liegt nicht roh und zusammenhängend (codec raw)")
+        if start % g == 0:
+            return groesse, {"datei_versatz": int(start), "fuell_vor": vor, "ausgerichtet": True, "versuche": versuche}
+        if k == 0:
+            rest = (-start) % g
+    # ohne Ausrichtung: ohne Füllmitglied neu schreiben (wie der erste Versuch)
+    pfad.unlink(missing_ok=True)
+    groesse = nativ.packen({mitglied: daten}, pfad, codec="raw")
+    with nativ.Archiv(pfad) as a:
+        start = a.lage(mitglied)[0][2]
+    return groesse, {"datei_versatz": int(start), "fuell_vor": 0, "ausgerichtet": False, "versuche": versuche}
+
+
+def _geteilt_schreiben(quelle: Any, n: str, ziel: Path, herkunft: dict[str, Any], teil: int, nr0: int,
+                       fortschritt: Callable[[dict[str, Any]], None] | None, max_datei: int | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Ein Tensor über der Teilgröße: je Byte-Bereich ein Archiv `tensoren-<nnn>.uds7` (ab Nummer `nr0`) mit dem Mitglied
+    `t/<name>.teil-<kkk>`. Ablage-Urteil wie beim ungeteilten Tensor über die Summe aller Teile (Expertentensor: Fehlgriffe am ersten
+    Teil); roh = jeder Teil roh und zusammenhängend in seinem Archiv."""
+    e: TensorEintrag = quelle.tensoren[n]
+    t0 = time.perf_counter()
+    roh = np.ascontiguousarray(quelle.roh(n)).reshape(-1).view(np.uint8)
+    if roh.nbytes != e.bytes:
+        raise Uds7ModellFehler(f"{n}: {roh.nbytes} statt {e.bytes} Bytes")
+    exps = ist_expertentensor(n)
+    n_exp = int(e.form[0]) if exps else 0
+    if exps and (n_exp <= 0 or e.bytes % n_exp):
+        raise Uds7ModellFehler(f"{n}: {e.bytes} Bytes nicht in {n_exp} Experten teilbar")
+    bereiche = teil_bereiche(e.bytes, teil, einheit=e.bytes // n_exp if exps else 1, ausrichtung=A.AUSRICHTUNG)
+    t_lesen = time.perf_counter() - t0
+    teile_: list[dict[str, Any]] = []
+    archive: dict[str, Any] = {}
+    for k, (von, laenge) in enumerate(bereiche):
+        name = f"tensoren-{nr0 + k:03d}.uds7"
+        mitglied = A.teil_mitglied(n, k)
+        stueck = roh[von:von + laenge]
+        t1 = time.perf_counter()
+        groesse = nativ.packen({mitglied: stueck}, ziel / name)
+        archive[name] = {"bytes": groesse, "tensoren": 1, "roh_bytes": laenge, "packen_s": round(time.perf_counter() - t1, 3),
+                         "lesen_s": round(t_lesen / len(bereiche), 3), "teil": {"tensor": n, "nr": k, "von": len(bereiche)}}
+        teile_.append({"archiv": name, "mitglied": mitglied, "versatz": von, "bytes": laenge, "sha256": A.sha(stueck)})
+    gepackt = sum(int(a["bytes"]) for a in archive.values())
+    ablage = None
+    if n in GET_ROWS_TENSOREN:
+        ablage = ablage_urteil(e.bytes, gepackt, get_rows=True)
+    elif exps:
+        eb = e.bytes // n_exp
+        ablage = experten_ablage_urteil(e.bytes, gepackt, fehlgriff_zeiten(ziel / teile_[0]["archiv"], teile_[0]["mitglied"],
+                                                                           roh[:teile_[0]["bytes"]], teile_[0]["bytes"] // eb), n_exp)
+    if ablage is not None:
+        ablage["packen_gepackt_s"] = round(sum(float(a["packen_s"]) for a in archive.values()), 3)
+        if ablage["art"] == "roh_zusammenhaengend":
+            t2 = time.perf_counter()
+            for tl in teile_:
+                (ziel / tl["archiv"]).unlink()
+                groesse_roh, lage = roh_ausgerichtet_packen(ziel / tl["archiv"], tl["mitglied"],
+                                                            roh[tl["versatz"]:tl["versatz"] + tl["bytes"]], max_datei=max_datei)
+                archive[tl["archiv"]]["bytes"] = groesse_roh
+                archive[tl["archiv"]]["ablage"] = ablage["art"]
+                archive[tl["archiv"]]["ausrichtung"] = lage
+                tl["datei_versatz"] = lage["datei_versatz"]
+            # Host Fassung 16 bildet die Teile nur dann nacheinander ab, wenn jeder außer dem letzten ein Vielfaches der Ausrichtung ist
+            ablage["ausgerichtet"] = all(t["bytes"] % A.AUSRICHTUNG == 0 for t in teile_[:-1]) and all(
+                archive[t["archiv"]]["ausrichtung"]["ausgerichtet"] for t in teile_)
+            ablage["packen_roh_s"] = round(time.perf_counter() - t2, 3)
+            ablage["bytes_archiv_roh"] = int(sum(int(archive[tl["archiv"]]["bytes"]) for tl in teile_))
+    for name, a in archive.items():
+        a["sha256"] = A.datei_sha256(ziel / name)
+        a["quote"] = round(int(a["bytes"]) / max(1, int(a["roh_bytes"])), 4)
+        if fortschritt is not None:
+            fortschritt({"schritt": "tensoren", "archiv": name, **{k: a[k] for k in ("bytes", "quote", "packen_s")}})
+    eintrag = {"name": n, "dtype": e.dtype, "form": list(e.form), "bytes": e.bytes, "sha256": A.sha(roh), "teile": teile_,
+               "quelle": {"datei": e.datei, "datei_sha256": herkunft["dateien"][e.datei]["sha256"]}}
+    if ablage is not None:
+        eintrag["ablage"] = ablage
+    del roh
+    return eintrag, archive
+
+
 def _tensoren_schreiben(quelle: Any, namen: Sequence[str], ziel: Path, herkunft: dict[str, Any],
-                        fortschritt: Callable[[dict[str, Any]], None] | None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+                        fortschritt: Callable[[dict[str, Any]], None] | None,
+                        max_datei: int = A.MAX_DATEI_VORGABE) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     eintraege: list[dict[str, Any]] = []
     archive: dict[str, Any] = {}
-    einzeln = [n for n in namen if n in GET_ROWS_TENSOREN or ist_expertentensor(n)]
-    gruppen = _gruppen(quelle, [n for n in namen if n not in einzeln]) + [[n] for n in einzeln]
+    teil = A.teil_rohbytes(max_datei)
+    geteilt = [n for n in namen if quelle.tensoren[n].bytes > teil]
+    einzeln = [n for n in namen if (n in GET_ROWS_TENSOREN or ist_expertentensor(n)) and n not in geteilt]
+    gruppen = _gruppen(quelle, [n for n in namen if n not in einzeln and n not in geteilt], min(A.GRUPPE, teil)) + [[n] for n in einzeln]
     for nr, gruppe in enumerate(gruppen):
         name = f"tensoren-{nr:03d}.uds7"
         t0 = time.perf_counter()
@@ -368,26 +500,47 @@ def _tensoren_schreiben(quelle: Any, namen: Sequence[str], ziel: Path, herkunft:
         del dateien
         if fortschritt is not None:
             fortschritt({"schritt": "tensoren", "archiv": name, **{k: archives[k] for k in ("bytes", "quote", "packen_s")}})
+    nr = len(gruppen)
+    for n in geteilt:
+        eintrag, neu = _geteilt_schreiben(quelle, n, ziel, herkunft, teil, nr, fortschritt, max_datei)
+        eintraege.append(eintrag)
+        archive.update(neu)
+        nr += len(neu)
     return eintraege, archive
+
+
+def _experten_roh_bytes(quelle: Any, regel: dict[str, Any]) -> int:
+    return int(sum(quelle.tensoren[regel[r]].bytes for r in REGEL_ROLLEN if r in regel))
+
+
+def dateien_zaehlen(ordner: Path, max_datei: int) -> dict[str, Any]:
+    """Jede Datei des Modellordners gegen die Grenze: größte Datei, Zahl der Dateien, alle darüber."""
+    groessen = {p.name: p.stat().st_size for p in sorted(Path(ordner).iterdir()) if p.is_file()}
+    ueber = sorted(n for n, b in groessen.items() if b > max_datei)
+    groesste = max(groessen.items(), key=lambda kv: kv[1]) if groessen else ("", 0)
+    return {"grenze": int(max_datei), "dateien": len(groessen), "groesste_datei": groesste[0], "groesste_bytes": int(groesste[1]),
+            "ueber_grenze": ueber, "eingehalten": not ueber}
 
 
 def konvertieren(quelle_pfad: Path | str, ziel: Path | str, *, name: str | None = None, lizenz: str | None = None,
                  repo: str | None = None, revision: str | None = None, pruefsummen: Path | str | None = None,
                  schichten: Sequence[int] | None = None, pruefakte: bool = True, merker: Path | str | None = None,
                  faeden: int | None = None, fortschritt: Callable[[dict[str, Any]], None] | None = None, quantisiert: bool = False,
-                 begleit_aus: Path | str | None = None) -> dict[str, Any]:
+                 begleit_aus: Path | str | None = None, max_datei: int | None = None) -> dict[str, Any]:
     """BF16-Quelle -> UDS7-Modell in `ziel` (Ordner; vorhandene Archive: Fehler). `schichten`: nur diese Schichten (Ausschnitt zur
     Probe ohne Einbettung und Kopf; das Manifest trägt `teil`, der Lader lehnt ab). `faeden`: Fäden der nativen Packer
     (Umgebung UDISCO_UDS7_FAEDEN für die Dauer des Aufrufs; None = Vorgabe der Bibliothek). Rückgabe: der Beleg (auch in
     `belege.uds7`). `quantisiert`: GGUF-Blöcke unverändert übernehmen (sonst nur BF16/F16/F32-Quellen); `begleit_aus`: Tokenizer und
-    Vorlage einer GGUF-Quelle aus diesem Herstellerordner (gegen die GGUF-Metadaten geprüft)."""
+    Vorlage einer GGUF-Quelle aus diesem Herstellerordner (gegen die GGUF-Metadaten geprüft). `max_datei`: Grenze je Datei in Bytes
+    (None = 2 GiB - 64 MiB, mindestens 1 MiB); größere Tensoren werden in Teilarchive geteilt."""
+    max_datei = A.max_datei_pruefen(max_datei)
     vorher = os.environ.get("UDISCO_UDS7_FAEDEN")
     if faeden:
         os.environ["UDISCO_UDS7_FAEDEN"] = str(int(faeden))
     try:
         return _konvertieren(quelle_pfad, ziel, name=name, lizenz=lizenz, repo=repo, revision=revision, pruefsummen=pruefsummen,
                              schichten=schichten, pruefakte=pruefakte, merker=merker, fortschritt=fortschritt, quantisiert=quantisiert,
-                             begleit_aus=begleit_aus)
+                             begleit_aus=begleit_aus, max_datei=max_datei)
     finally:
         if faeden:
             if vorher is None:
@@ -399,13 +552,14 @@ def konvertieren(quelle_pfad: Path | str, ziel: Path | str, *, name: str | None 
 def _konvertieren(quelle_pfad: Path | str, ziel: Path | str, *, name: str | None, lizenz: str | None, repo: str | None,
                   revision: str | None, pruefsummen: Path | str | None, schichten: Sequence[int] | None, pruefakte: bool,
                   merker: Path | str | None, fortschritt: Callable[[dict[str, Any]], None] | None, quantisiert: bool = False,
-                  begleit_aus: Path | str | None = None) -> dict[str, Any]:
+                  begleit_aus: Path | str | None = None, max_datei: int = A.MAX_DATEI_VORGABE) -> dict[str, Any]:
     t0 = time.perf_counter()
     nativ.bibliothek()
     quelle = oeffnen(quelle_pfad, quantisiert=quantisiert)
     try:
         return _aus_quelle(quelle, Path(ziel), t0=t0, name=name, lizenz=lizenz, repo=repo, revision=revision, pruefsummen=pruefsummen,
-                           schichten=schichten, pruefakte=pruefakte, merker=merker, fortschritt=fortschritt, begleit_aus=begleit_aus)
+                           schichten=schichten, pruefakte=pruefakte, merker=merker, fortschritt=fortschritt, begleit_aus=begleit_aus,
+                           max_datei=max_datei)
     finally:
         quelle.close()
 
@@ -446,7 +600,10 @@ def begleit_pruefen(quelle: Any, ordner: Path | str) -> tuple[dict[str, bytes], 
 
 def _aus_quelle(quelle: Any, ziel: Path, *, t0: float, name: str | None, lizenz: str | None, repo: str | None, revision: str | None,
                 pruefsummen: Path | str | None, schichten: Sequence[int] | None, pruefakte: bool, merker: Path | str | None,
-                fortschritt: Callable[[dict[str, Any]], None] | None, begleit_aus: Path | str | None = None) -> dict[str, Any]:
+                fortschritt: Callable[[dict[str, Any]], None] | None, begleit_aus: Path | str | None = None,
+                max_datei: int = A.MAX_DATEI_VORGABE) -> dict[str, Any]:
+    max_datei = A.max_datei_pruefen(max_datei)
+    teil_bytes = A.teil_rohbytes(max_datei)
     q_res, z_res = quelle.pfad.resolve(), ziel.resolve()
     if z_res == q_res or q_res in z_res.parents:
         raise Uds7ModellFehler(f"Ziel {ziel} liegt in der Quelle -- die Quelle wird nie verändert")
@@ -467,6 +624,11 @@ def _aus_quelle(quelle: Any, ziel: Path, *, t0: float, name: str | None, lizenz:
         kern_namen = [n for n in sorted(quelle.tensoren) if n not in experten_namen]
     if ziel.exists() and any(p.suffix == ".uds7" for p in ziel.iterdir()):
         raise Uds7ModellFehler(f"{ziel} enthält schon UDS7-Archive -- nicht überschrieben")
+    zu_gross = {s: _experten_roh_bytes(quelle, v) for s, v in experten.items() if _experten_roh_bytes(quelle, v) > teil_bytes}
+    if zu_gross:
+        s0 = min(zu_gross)
+        raise Uds7ModellFehler(f"Expertenablage Schicht {s0}: {zu_gross[s0]} Rohbytes über der Teilgröße {teil_bytes} B "
+                               f"(max_datei {max_datei}) -- die Teilung der Schichtablage ist noch nicht gebaut; Grenze größer wählen")
     gebraucht = {quelle.tensoren[n].datei for n in kern_namen} | {quelle.tensoren[v[r]].datei for v in experten.values()
                                                                     for r in REGEL_ROLLEN if r in v}
     if quelle.art == "safetensors":
@@ -486,7 +648,7 @@ def _aus_quelle(quelle: Any, ziel: Path, *, t0: float, name: str | None, lizenz:
         ablagen[str(s)] = _experten_schreiben(quelle, s, regel, ziel)
         if fortschritt is not None:
             fortschritt({"schritt": "experten", "schicht": s, **{k: ablagen[str(s)][k] for k in ("bytes", "quote", "packen_s")}})
-    eintraege, archive = _tensoren_schreiben(quelle, kern_namen, ziel, herkunft, fortschritt)
+    eintraege, archive = _tensoren_schreiben(quelle, kern_namen, ziel, herkunft, fortschritt, max_datei)
     archive.update({a["archiv"]: {k: a[k] for k in ("bytes", "sha256", "roh_bytes", "quote", "lesen_s", "packen_s")}
                     for a in ablagen.values()})
     begleit: dict[str, Any] = {}
@@ -515,12 +677,17 @@ def _aus_quelle(quelle: Any, ziel: Path, *, t0: float, name: str | None, lizenz:
                                            else bauarten.qwen35moe.ZERLEGUNG) if experten else None, "rollen": list(A.ROLLEN),
                              "schichten": {s: {k: a[k] for k in ("archiv", "bytes", "sha256", "n", "formen", "quelltensoren")}
                                            for s, a in ablagen.items()}},
+                "max_datei": {"grenze": max_datei, "teil_rohbytes": teil_bytes, "geteilt": sorted(e["name"] for e in eintraege if "teile" in e)},
                 "zaehlung": _zaehlung(quelle, kern_namen, experten, modul if teil is None else None),
                 "werkzeug": {"modul": "uds7modell", "version": __version__, "bibliothek_stand": lib.get("stand")}}
     kern_dateien[A.MANIFEST] = A.json_bytes(manifest)
     t1 = time.perf_counter()
     kern_bytes = nativ.packen(kern_dateien, ziel / A.KERN)
     kern = {"bytes": kern_bytes, "packen_s": round(time.perf_counter() - t1, 3), "manifest_bytes": len(kern_dateien[A.MANIFEST])}
+    grenze = dateien_zaehlen(ziel, max_datei)
+    if not grenze["eingehalten"]:
+        raise Uds7ModellFehler(f"Dateigrenze {max_datei} B überschritten: {', '.join(grenze['ueber_grenze'])} (größte "
+                               f"{grenze['groesste_bytes']} B) -- Reserve der Teilgröße reicht nicht")
     rund = rundreise_pruefen(ziel, quelle)
     akten: dict[str, Any] = {}
     urteile: dict[str, str] = {}
@@ -532,15 +699,19 @@ def _aus_quelle(quelle: Any, ziel: Path, *, t0: float, name: str | None, lizenz:
             urteile[a] = f"{akte.get('verdict')} ({round(time.perf_counter() - t2, 3)} s)"
     beleg = {"schema": A.SCHEMA_BELEG, "name": name, "ziel": str(ziel), "quelle": manifest["quelle"], "familie": familie, "teil": teil,
              "kern": kern, "archive": archive, "pruefakten": urteile, "rundreise": rund, "zaehlung": manifest["zaehlung"],
+             "max_datei": {**grenze, "teil_rohbytes": teil_bytes, "geteilt": manifest["max_datei"]["geteilt"]},
              "bytes": kern_bytes + sum(int(a["bytes"]) for a in archive.values()),
              "roh_bytes": sum(int(a["roh_bytes"]) for a in archive.values()),
              "herkunft_pruefen_s": herkunft["pruefen_s"], "gehasht_bytes": herkunft["gehasht_bytes"],
              "bibliothek": lib, "faeden": os.environ.get("UDISCO_UDS7_FAEDEN"), "dauer_s": round(time.perf_counter() - t0, 3),
              "erzeugt": manifest["erzeugt"]}
     beleg["quote"] = round(beleg["bytes"] / max(1, beleg["roh_bytes"]), 4)
-    beleg["urteil"] = "PASS" if rund["bitgleich"] and all(str(u).startswith("PASS") for u in urteile.values()) else "FAIL"
-    nativ.packen({A.BELEG: A.json_bytes(beleg), **{f"pruefakte/{a}.json": A.json_bytes(v) for a, v in akten.items()}},
-                 ziel / A.BELEGE, codec="zstd", stufe=3)
+    beleg["urteil"] = "PASS" if (rund["bitgleich"] and grenze["eingehalten"]
+                                 and all(str(u).startswith("PASS") for u in urteile.values())) else "FAIL"
+    belege_bytes = nativ.packen({A.BELEG: A.json_bytes(beleg), **{f"pruefakte/{a}.json": A.json_bytes(v) for a, v in akten.items()}},
+                                ziel / A.BELEGE, codec="zstd", stufe=3)
+    if belege_bytes > max_datei:
+        raise Uds7ModellFehler(f"{A.BELEGE}: {belege_bytes} B über der Dateigrenze {max_datei} B")
     beleg["beleg"] = str(ziel / A.BELEGE)
     return beleg
 
@@ -559,7 +730,7 @@ def rundreise_pruefen(ordner: Path | str, quelle: Any = None) -> dict[str, Any]:
         finally:
             offen.close()
     t0 = time.perf_counter()
-    n_t = n_e = 0
+    n_t = n_e = n_g = n_teile = 0
     with A.Uds7Modell(ordner) as m:
         for name, a in (m.manifest.get("archive") or {}).items():
             if A.datei_sha256(m.ordner / name) != a["sha256"]:
@@ -569,6 +740,9 @@ def rundreise_pruefen(ordner: Path | str, quelle: Any = None) -> dict[str, Any]:
             if quelle is not None and not np.array_equal(np.ascontiguousarray(quelle.roh(e["name"])), werte.reshape(-1).view(np.uint8)):
                 raise Uds7ModellFehler(f"{e['name']}: nicht bitgleich zur Quelle")
             n_t += 1
+            if "teile" in e:
+                n_g += 1
+                n_teile += len(e["teile"])
         for s in m.schichten_mit_experten():
             abl = m.ablage(s)
             tq = abl.index["quelltensoren"]
@@ -613,7 +787,8 @@ def rundreise_pruefen(ordner: Path | str, quelle: Any = None) -> dict[str, Any]:
                     raise Uds7ModellFehler(f"Schicht {s}, {tq[rolle]['name']}: nicht bitgleich zur Quelle")
                 n_e += 1
             del gu, dn
-    return {"tensoren": n_t, "experten_tensoren": n_e, "bitgleich": True, "gegen_quelle": quelle is not None,
+    return {"tensoren": n_t, "experten_tensoren": n_e, "geteilte_tensoren": n_g, "teile": n_teile, "bitgleich": True,
+            "gegen_quelle": quelle is not None,
             "dauer_s": round(time.perf_counter() - t0, 3)}
 
 
@@ -623,5 +798,5 @@ def beleg_lesen(ordner: Path | str) -> dict[str, Any]:
 
 
 __all__ = ["BEGLEIT_FUER_GGUF", "EXPERTEN_ENDUNG", "GET_ROWS_TENSOREN", "ROH_QUOTE_AB", "ablage_urteil", "begleit_pruefen", "beleg_lesen",
-           "experten_ablage_urteil", "fehlgriff_zeiten", "gchunk_urteil", "herkunft_pruefen", "ist_expertentensor", "konvertieren",
-           "rundreise_pruefen", "schicht_von"]
+           "dateien_zaehlen", "experten_ablage_urteil", "fehlgriff_zeiten", "gchunk_urteil", "herkunft_pruefen", "ist_expertentensor",
+           "konvertieren", "roh_ausgerichtet_packen", "rundreise_pruefen", "schicht_von", "teil_bereiche"]

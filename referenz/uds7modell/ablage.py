@@ -1,11 +1,13 @@
-"""Ablageformat `uds7modell/1` und sein Leser.
+"""Ablageformat `uds7modell/2` (liest auch `uds7modell/1`) und sein Leser.
 
 Ein konvertiertes Modell ist ein Ordner (Name mit dem Zusatz `uds7`, etwa `qwen3.6-35b-a3b-bf16-uds7`):
 
 * `modell.uds7` -- Mitglied `modell.json` (Manifest) und die Begleitdateien der Quelle `quelle/<datei>` (config.json, Tokenizer,
   Chat-Vorlage, Lizenztext bzw. die GGUF-Metadaten),
 * `tensoren-<nnn>.uds7` -- je Tensor außerhalb der Experten ein Mitglied `t/<tensorname>` mit den Rohbytes der Quelle
-  (little endian, unverändert), Archive zu höchstens GRUPPE Rohbytes,
+  (little endian, unverändert), Archive zu höchstens GRUPPE Rohbytes; ein Tensor über der Teilgröße (aus der Dateigrenze
+  `max_datei`, Vorgabe 2 GiB - 64 MiB wegen der Asset-Grenze von GitHub Releases) wird in Byte-Bereiche geteilt, je Teil ein Archiv
+  mit dem Mitglied `t/<tensorname>.teil-<kkk>`; das Manifest führt je Teil Archiv, Mitglied, Versatz, Bytes und SHA-256 (Schema 2),
 * `pager-schicht-<ii>.uds7` -- je MoE-Schicht ein Mitglied je Experte und Rolle `e<jjjj>.gate|up|down` (BF16-Rohbytes) und
   `index.json` (Formen, SHA-256 je Experte und Rolle, Kartensummen je Stück zu 256 KiB),
 * `belege.uds7` -- `konvertierung.json` (Beleg mit Zeiten, Größen, Rundreise) und `pruefakte/<archiv>.json` (native Prüfakten).
@@ -32,7 +34,9 @@ from uds7modell import nativ, quanten
 from uds7modell.fehler import Uds7ModellFehler
 from uds7modell.quellen import DTYPES
 
-SCHEMA = "uds7modell/1"
+SCHEMA = "uds7modell/2"
+#: lesbare Manifest-Schemata: 1 ohne Teile (bis Repository 0.1.0), 2 mit Teilen (`teile` je geteiltem Tensor, `max_datei`)
+SCHEMATA_LESBAR = ("uds7modell/1", SCHEMA)
 SCHEMA_EXPERTEN = "uds7modell.experten/1"
 SCHEMA_BELEG = "uds7modell.konvertierung/1"
 FORMAT = "uds7-gchunk-bxf2"
@@ -47,6 +51,19 @@ EXPERTEN_INDEX = "index.json"
 ROLLEN = ("gate", "up", "down")
 #: höchstens so viele Rohbytes je Tensorarchiv (ein größerer Tensor bekommt ein eigenes Archiv)
 GRUPPE = 1 << 30
+#: Vorgabe der Dateigrenze je Archiv: 2 GiB minus 64 MiB Reserve (Asset-Grenze von GitHub Releases: unter 2 GiB je Datei)
+MAX_DATEI_VORGABE = (2 << 30) - (64 << 20)
+#: kleinste erlaubte Dateigrenze (darunter bleibt neben Kopf und Chunktabelle kein sinnvoller Teil)
+MAX_DATEI_MIN = 1 << 20
+#: Teile enden an Vielfachen der Stückgröße des gchunk-Profils (256 KiB)
+TEIL_RASTER = 256 << 10
+TEIL_ENDUNG = ".teil-"
+#: Ausrichtung roher Teile (Host Fassung 16, P2 über Teilarchive): die Daten jedes roh abgelegten Teils beginnen in seiner Datei an
+#: einem Vielfachen von 64 KiB (Abbildungsgranularität unter Windows, Vielfaches der Seitengröße unter Linux); dafür steht ein
+#: Füllmitglied (Nullen) im Archiv, dessen Größe der Konverter aus der gemessenen Lage bestimmt. Der Host legt die Teile als Ansichten
+#: nacheinander in einen zusammenhängenden Adressbereich; den Rest des letzten Teils hinter der letzten 64-KiB-Grenze kopiert er
+AUSRICHTUNG = 64 << 10
+FUELL_VOR = "_ausrichtung.vor"
 ZUSATZ = "uds7"
 #: Ollama-ähnlicher Name, Kleinbuchstaben, optional :Etikett; der Stamm endet auf `-uds7`
 NAME_MUSTER = re.compile(r"^[a-z0-9][a-z0-9._-]{0,95}(?::[a-z0-9_][a-z0-9._-]{0,30})?$")
@@ -77,6 +94,55 @@ def name_mit_zusatz(name: str) -> str:
     if not NAME_MUSTER.match(voll):
         raise Uds7ModellFehler(f"Name {name!r}: a-z, 0-9, . _ -, höchstens 96 Zeichen, optional :Etikett")
     return voll
+
+
+def max_datei_pruefen(max_datei: int | None) -> int:
+    """Dateigrenze je Archiv in Bytes (None = MAX_DATEI_VORGABE); kleiner als MAX_DATEI_MIN oder keine ganze Zahl: Fehler."""
+    if max_datei is None:
+        return MAX_DATEI_VORGABE
+    if isinstance(max_datei, bool) or not isinstance(max_datei, int):
+        raise Uds7ModellFehler(f"max_datei {max_datei!r}: ganze Zahl in Bytes")
+    if max_datei < MAX_DATEI_MIN:
+        raise Uds7ModellFehler(f"max_datei {max_datei} B: kleiner als das Minimum {MAX_DATEI_MIN} B (1 MiB)")
+    return int(max_datei)
+
+
+def teil_rohbytes(max_datei: int) -> int:
+    """Rohbytes je Teil bzw. höchstens je Tensorarchiv zur Dateigrenze: Grenze minus Reserve für Kopf, Chunktabelle und SHA-256
+    (max(64 KiB, Grenze/128)), abgerundet auf TEIL_RASTER. Ob die Datei die Grenze hält, prüft der Konverter nach dem Schreiben."""
+    max_datei = max_datei_pruefen(max_datei)
+    reserve = max(64 << 10, max_datei // 128)
+    return (max_datei - reserve) // TEIL_RASTER * TEIL_RASTER
+
+
+def teil_mitglied(name: str, k: int) -> str:
+    return f"{TENSOR_PRAEFIX}{name}{TEIL_ENDUNG}{int(k):03d}"
+
+
+def teile(e: dict[str, Any]) -> list[dict[str, Any]]:
+    """Teile eines Manifest-Tensoreintrags: geteilt die Liste `teile`, sonst ein Teil (Archiv, Mitglied, Versatz 0, alle Bytes)."""
+    if "teile" in e:
+        return list(e["teile"])
+    return [{"archiv": e["archiv"], "mitglied": e["mitglied"], "versatz": 0, "bytes": int(e["bytes"]), "sha256": e["sha256"]}]
+
+
+def teile_pruefen(e: dict[str, Any], archive: dict[str, Any] | None = None) -> None:
+    """Aufbau der Teile: mindestens zwei, lückenlos und ohne Überlappung ab Versatz 0, Summe gleich den Bytes des Tensors, je Teil
+    Archiv, Mitglied, SHA-256; mit `archive` (Manifest) steht jedes Teilarchiv dort. Abweichung = Uds7ModellFehler."""
+    tl = e.get("teile")
+    if not isinstance(tl, list) or len(tl) < 2:
+        raise Uds7ModellFehler(f"{e.get('name')}: Teile fehlen oder nur einer")
+    pos = 0
+    for k, t in enumerate(tl):
+        if not isinstance(t, dict) or not all(f in t for f in ("archiv", "mitglied", "versatz", "bytes", "sha256")):
+            raise Uds7ModellFehler(f"{e['name']}: Teil {k} unvollständig")
+        if int(t["versatz"]) != pos or int(t["bytes"]) <= 0:
+            raise Uds7ModellFehler(f"{e['name']}: Teil {k} bei Versatz {t['versatz']} statt {pos} (Lücke oder Überlappung)")
+        if archive is not None and t["archiv"] not in archive:
+            raise Uds7ModellFehler(f"{e['name']}: Teil {k} im Archiv {t['archiv']}, das nicht im Manifest steht")
+        pos += int(t["bytes"])
+    if pos != int(e["bytes"]):
+        raise Uds7ModellFehler(f"{e['name']}: Teile ergeben {pos} statt {e['bytes']} Bytes")
 
 
 def experten_archiv(schicht: int) -> str:
@@ -169,10 +235,17 @@ class Uds7Modell:
         except (ValueError, nativ.NativFehler) as f:
             self._kern.close()
             raise Uds7ModellFehler(f"{kern}: Manifest nicht lesbar ({f})") from None
-        if self.manifest.get("schema") != SCHEMA:
+        if self.manifest.get("schema") not in SCHEMATA_LESBAR:
             self._kern.close()
-            raise Uds7ModellFehler(f"{kern}: Schema {self.manifest.get('schema')!r} statt {SCHEMA}")
+            raise Uds7ModellFehler(f"{kern}: Schema {self.manifest.get('schema')!r} statt {' oder '.join(SCHEMATA_LESBAR)}")
         self._tensoren = {e["name"]: e for e in self.manifest["tensoren"]}
+        try:
+            for e in self.manifest["tensoren"]:
+                if "teile" in e:
+                    teile_pruefen(e, self.manifest.get("archive") or {})
+        except Uds7ModellFehler:
+            self._kern.close()
+            raise
         self._archive: dict[str, nativ.Archiv] = {}
         self._ablagen: dict[int, ExpertenAblage] = {}
         if pruefe_dateien:
@@ -204,11 +277,33 @@ class Uds7Modell:
             a = self._archive[name] = nativ.Archiv(self.ordner / name)
         return a
 
+    def geteilt(self, name: str) -> bool:
+        return "teile" in self.eintrag(name)
+
+    def roh_in(self, name: str, aus: np.ndarray) -> None:
+        """Rohbytes des Tensors in `aus` (uint8, zusammenhängend, genau `bytes`): ein geteilter Tensor Teil für Teil an seinen Versatz,
+        jeder Teil gegen seine SHA-256 im Manifest. Die SHA-256 des ganzen Tensors prüft `numpy`."""
+        e = self.eintrag(name)
+        if aus.nbytes != int(e["bytes"]):
+            raise Uds7ModellFehler(f"{name}: Ziel mit {aus.nbytes} statt {e['bytes']} Bytes")
+        if "teile" not in e:
+            self._archiv(e["archiv"]).lesen_in(e["mitglied"], aus)
+            return
+        for k, t in enumerate(e["teile"]):
+            ziel = aus[int(t["versatz"]):int(t["versatz"]) + int(t["bytes"])]
+            try:
+                self._archiv(t["archiv"]).lesen_in(t["mitglied"], ziel)
+            except nativ.NativFehler as f:
+                raise Uds7ModellFehler(f"{name}: Teil {k} ({t['archiv']}) nicht lesbar ({f})") from None
+            if sha(ziel) != t["sha256"]:
+                raise Uds7ModellFehler(f"{name}: Teil {k} ({t['archiv']}) beschädigt (SHA-256 weicht vom Manifest ab)")
+
     def numpy(self, name: str) -> np.ndarray:
-        """Tensor als numpy-Feld (BF16 als uint16-Bitmuster, GGUF-Blöcke als Rohbytes uint8), SHA-256 gegen das Manifest geprüft."""
+        """Tensor als numpy-Feld (BF16 als uint16-Bitmuster, GGUF-Blöcke als Rohbytes uint8), SHA-256 gegen das Manifest geprüft; ein
+        geteilter Tensor wird aus seinen Teilen zusammengesetzt (jeder Teil und das Ganze geprüft)."""
         e = self.eintrag(name)
         aus = np.empty(int(e["bytes"]), dtype=np.uint8)
-        self._archiv(e["archiv"]).lesen_in(e["mitglied"], aus)
+        self.roh_in(name, aus)
         if sha(aus) != e["sha256"]:
             raise Uds7ModellFehler(f"{name}: beschädigt (SHA-256 weicht vom Manifest ab)")
         if quanten.ist_quantisiert(e["dtype"]):
@@ -277,6 +372,6 @@ def ist_modell(ordner: Path) -> bool:
     return (Path(ordner) / KERN).is_file()
 
 
-__all__ = ["BELEG", "BELEGE", "FORMAT", "KENNZEICHEN_GGUF", "KERN", "MANIFEST", "ROLLEN", "SCHEMA", "ExpertenAblage", "Uds7Modell",
-           "experten_archiv",
-           "experten_mitglied", "ist_modell", "name_mit_zusatz", "sha"]
+__all__ = ["BELEG", "BELEGE", "FORMAT", "KENNZEICHEN_GGUF", "KERN", "MANIFEST", "MAX_DATEI_MIN", "MAX_DATEI_VORGABE", "ROLLEN", "SCHEMA",
+           "SCHEMATA_LESBAR", "ExpertenAblage", "Uds7Modell", "experten_archiv", "experten_mitglied", "ist_modell", "max_datei_pruefen",
+           "name_mit_zusatz", "sha", "teil_mitglied", "teil_rohbytes", "teile", "teile_pruefen"]

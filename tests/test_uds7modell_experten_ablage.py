@@ -177,7 +177,7 @@ def test_moe_quelle_wahl() -> None:
             ggml.moe_quelle(falsch, t, 1)
     with pytest.raises(Uds7ModellFehler, match="keine Expertentensoren"):
         ggml.moe_quelle("abbild", [], 4)
-    assert ggml.HOST_FASSUNG == 13
+    assert ggml.HOST_FASSUNG == 16
     assert ggml.moe_quelle("ring", t, 1) == ("ring", []) and ggml.moe_quelle("ring_direkt", t, 1) == ("ring_direkt", [])
     with pytest.raises(Uds7ModellFehler, match="ggml_moe_quelle ring: 1"):
         ggml.moe_quelle("ring", t, 2)
@@ -188,7 +188,7 @@ def test_quellen_host_und_patch() -> None:
     """Host Fassung 12 (Bit 5 u7g_abbild_gepinnt, Bit 6 u7g_ring) und die siebte und achte Patchstelle stehen in den Quellen."""
     nat = Path(__file__).resolve().parents[1] / "nativ_ggml"
     cpp = (nat / "uds7_ggml.cpp").read_text(encoding="utf-8")
-    assert "u7g_fassung() { return 13; }" in cpp and "U7G_EXPORT int u7g_leser_zaehler" in cpp and "U7G_EXPORT int u7g_abbild_gepinnt" in cpp and "U7G_EXPORT int u7g_ring" in cpp
+    assert "u7g_fassung() { return 16; }" in cpp and "U7G_EXPORT int u7g_leser_zaehler" in cpp and "U7G_EXPORT int u7g_abbild_gepinnt" in cpp and "U7G_EXPORT int u7g_ring" in cpp
     assert "ggml_backend_register_host_buffer" in cpp and "Schalter Bit 4 und Bit 5 schließen sich aus" in cpp
     patch = (nat / "patches" / "llama-b13146-init-from-user-optional.patch").read_text(encoding="utf-8")
     assert "u7g (patch point 7)" in patch and "ggml_backend_buffer_is_host(w->buffer)" in patch

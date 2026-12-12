@@ -2,7 +2,8 @@
 
     uds7modell bibliothek                         native UDiSCo-Bibliothek: Pfad, Stand, Fähigkeiten (oder Download-Hinweis)
     uds7modell konvertieren QUELLE ZIEL [...]     BF16 safetensors-Ordner oder GGUF (mit --quantisiert auch Q8_0/Q6_K/IQ3/IQ4_XS)
-                                                  -> UDS7-Modellordner (Name mit -uds7)
+                                                  -> UDS7-Modellordner (Name mit -uds7); --max-datei BYTES: keine Datei
+                                                  darüber (Vorgabe 2 GiB - 64 MiB), größere Tensoren in Teilarchiven
     uds7modell info ORDNER                        Manifest: Name, Bauart, Lizenz, Größen, Zählung, Beleg
     uds7modell pruefen ORDNER [--quelle Q]        Rundreise: SHA-256 je Tensor, Experten zusammengesetzt, optional gegen die Quelle
     uds7modell antworten ORDNER --prompt TEXT     eine Antwort (Chat-Vorlage der Quelle), Pager-Zähler mit --json
@@ -101,6 +102,9 @@ def parser() -> argparse.ArgumentParser:
     k.add_argument("--faeden", type=int, help="Fäden der nativen Packer (UDISCO_UDS7_FAEDEN)")
     k.add_argument("--quantisiert", action="store_true",
                    help="GGUF mit Blocktypen (Q8_0, Q6_K, IQ3_XXS, IQ3_S, IQ4_XS) unverändert übernehmen, entpackt im Lader")
+    k.add_argument("--max-datei", type=int, default=None, metavar="BYTES",
+                   help="höchstens so viele Bytes je Datei (Vorgabe 2 GiB - 64 MiB = 2080374784, mindestens 1 MiB); "
+                        "größere Tensoren werden in Teilarchive geteilt")
     k.add_argument("--begleit-aus", help="GGUF: Tokenizer und Vorlage aus diesem Herstellerordner (gegen die GGUF-Metadaten geprüft)")
     i = u.add_parser("info", help="Manifest lesen")
     i.add_argument("ordner")
@@ -134,6 +138,26 @@ def parser() -> argparse.ArgumentParser:
     g.add_argument("--quelle", required=True, help="die GGUF, aus der das Modell konvertiert wurde (SHA-256 gegen das Manifest)")
     g.add_argument("--ziel", help="Ablage außerhalb des Modellordners (Tempo ggml_kopf=<ziel> beim Laden)")
     g.add_argument("--ohne-sha", action="store_true", help="SHA-256 der Quelle nicht prüfen (nur Größe und Tensortabelle)")
+    x = u.add_parser("gguf-auszug", help="nur-Text-GGUF aus einer GGUF mit Bild-/MTP-Teil (Ollama qwen35) in der Benennung von llama.cpp")
+    x.add_argument("quelle")
+    x.add_argument("ziel")
+    x.add_argument("--herkunft", help="Herkunft (SHA-256 je Tensor) als JSON hierhin; Vorgabe <ziel ohne .gguf>.herkunft.json")
+    r = u.add_parser("gguf-export", help="Rückweg: die GGUF-Quelle eines Modells bytegleich aus UDS7 schreiben (SHA-256 gegen das Manifest)")
+    r.add_argument("modell")
+    r.add_argument("ziel")
+    lg = u.add_parser("logits-lauf", help="Rechenweg ggml: Logits und Token der ersten Schritte je Gerät als <aus>.npz/.json")
+    lg.add_argument("ordner")
+    lg.add_argument("aus", help="Pfad ohne Endung; .json und .npz dürfen nicht vorhanden sein")
+    lg.add_argument("--geraet", default="cpu", help="cuda[:N], vulkan[:N] oder cpu (cpu nur ohne sichtbare Karte)")
+    lg.add_argument("--schritte", type=int, default=32)
+    lg.add_argument("--gguf", help="dieselbe Rechnung aus dieser GGUF-Datei über denselben Host, bitgenau verglichen")
+    lg.add_argument("--prompt", action="append", help="mehrfach; Vorgabe: zwei feste Prompts")
+    lg.add_argument("--num-ctx", type=int, default=2048)
+    lg.add_argument("--tempo", action="append", metavar="SCHLÜSSEL=WERT")
+    lv = u.add_parser("logits-vergleich", help="Probe gegen Bezug aus logits-lauf: PASS, OFFEN oder HALT (Exitcode 0 nur bei PASS)")
+    lv.add_argument("bezug")
+    lv.add_argument("probe")
+    lv.add_argument("--toleranz", type=float, help="höchstes rel_max (max_abs / größtes |Logit| des Bezugs); ohne: nur bitgleich ist PASS")
     return p
 
 
@@ -155,9 +179,9 @@ def main(argv: list[str] | None = None) -> int:
             beleg = konverter.konvertieren(a.quelle, a.ziel, name=a.name, lizenz=a.lizenz, repo=a.repo, revision=a.revision,
                                            pruefsummen=a.pruefsummen, schichten=schichten, pruefakte=not a.ohne_pruefakte,
                                            merker=a.merker, faeden=a.faeden, fortschritt=melden, quantisiert=a.quantisiert,
-                                           begleit_aus=a.begleit_aus)
+                                           begleit_aus=a.begleit_aus, max_datei=a.max_datei)
             _drucken(beleg if a.json else {k: beleg[k] for k in ("name", "urteil", "bytes", "roh_bytes", "quote", "rundreise",
-                                                                  "pruefakten", "zaehlung", "dauer_s", "beleg")}, a.json)
+                                                                  "pruefakten", "zaehlung", "max_datei", "dauer_s", "beleg")}, a.json)
             return 0 if beleg["urteil"] == "PASS" else 1
         elif a.befehl == "info":
             from uds7modell import ablage, konverter
@@ -209,6 +233,39 @@ def main(argv: list[str] | None = None) -> int:
             from uds7modell import ggml
 
             _drucken(ggml.kopf_ergaenzen(a.modell, a.quelle, sha_pruefen=not a.ohne_sha, ziel=a.ziel), a.json)
+        elif a.befehl == "gguf-auszug":
+            from pathlib import Path
+
+            from uds7modell import auszug
+
+            ziel = Path(a.ziel)
+            herkunft = Path(a.herkunft) if a.herkunft else ziel.with_name(ziel.stem + ".herkunft.json")
+            if herkunft.exists():
+                raise Uds7ModellFehler(f"Herkunft {herkunft} vorhanden")
+            erg = auszug.nur_text(a.quelle, ziel)
+            herkunft.write_text(json.dumps(erg, ensure_ascii=False, indent=1), encoding="utf-8")
+            _drucken({"ziel": erg["ziel"], "herkunft": str(herkunft), "tensoren": len(erg["tensoren"]),
+                      "weggelassen": len(erg["weggelassen"]), "schluessel_geaendert": erg["schluessel_geaendert"]}, a.json)
+        elif a.befehl == "gguf-export":
+            from uds7modell import rueckweg
+
+            _drucken(rueckweg.gguf_aus_uds7(a.modell, a.ziel), a.json)
+        elif a.befehl == "logits-lauf":
+            from uds7modell import gegenprobe
+
+            erg = gegenprobe.logits_lauf(a.ordner, a.aus, geraet=a.geraet, tempo=_tempo(a.tempo), schritte=a.schritte, gguf=a.gguf,
+                                         prompts=a.prompt or gegenprobe.PROMPTS, n_ctx=a.num_ctx)
+            kurz = {k: erg[k] for k in ("geraet", "laden_s", "dateien")}
+            kurz["laeufe"] = [{k: z[k] for k in ("tokens_antwort", "prefill_token_je_s", "token_je_s")} for z in erg["laeufe"]]
+            if "gguf" in erg:
+                kurz["gguf"] = [{k: z[k] for k in ("ids_gleich", "logits_bitgleich", "max_abs", "token_je_s")} for z in erg["gguf"]["laeufe"]]
+            _drucken(kurz, a.json)
+        elif a.befehl == "logits-vergleich":
+            from uds7modell import gegenprobe
+
+            v = gegenprobe.logits_vergleichen(a.bezug, a.probe, toleranz=a.toleranz)
+            _drucken(v, a.json)
+            return 0 if v["urteil"] == "PASS" else 1
         elif a.befehl == "speicher":
             from pathlib import Path
 

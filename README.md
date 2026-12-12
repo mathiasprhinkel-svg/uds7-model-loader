@@ -1,13 +1,14 @@
 # uds7-model-loader
 
-**Fassung 0.1.0 – Vorschau.** Schnittstellen, Ablageformat und Befehle können sich bis 1.0 noch ändern.
+**Fassung 0.2.0 – Vorschau.** Schnittstellen, Ablageformat und Befehle können sich bis 1.0 noch ändern.
 
 ## Geschwindigkeit
 
 **Schneller als Ollama auf derselben Karte.** Über den Rechenweg ggml läuft Qwen3.6-35B-A3B UD-Q3_K_S aus UDS7 mit Fassung 0.1.0
 bei 97,34 gegen 87,82 Token/s (110,8 %) und 98,20 gegen 88,35 Token/s (111,1 %), gerundet **+11 %** (gemessen am 10.12.2026). Mit
-der Entwicklungsfassung (kommt mit 0.2) läuft Qwen4-35B-A3B Q4_K_M aus UDS7 gegen Ollama `qwen4:35b-a3b` Q4_K_M bei 69,12 gegen
-49,38 Token/s (140,0 %) und 69,81 gegen 49,63 Token/s (140,7 %), gerundet **+40 %** (gemessen am 11.12.2026).
+dem Entwicklungsstand vor 0.2.0 läuft Qwen4-35B-A3B Q4_K_M aus UDS7 gegen Ollama `qwen4:35b-a3b` Q4_K_M bei 69,12 gegen
+49,38 Token/s (140,0 %) und 69,81 gegen 49,63 Token/s (140,7 %), gerundet **+40 %** (gemessen am 11.12.2026; mit dem
+veröffentlichten Stand 0.2.0 nicht wiederholt).
 
 Bedingungen: gleiche Karte (NVIDIA GeForce RTX 5060 Ti), gleiche Fragen und Einstellungen (Temperatur 0, höchstens 128 Token je
 Antwort, Kontext 4096), beide Reihenfolgen, Mittel aus je 6 Antworten. Einzelmessungen, keine Zusagen für andere Systeme; alle
@@ -19,11 +20,20 @@ Archiven:
 - **Konverter:** ein BF16-Modell (safetensors-Ordner oder GGUF) oder eine quantisierte GGUF wird bitgleich in UDS7 gchunk mit dem
   Profil Lesezeit überführt. Je Tensor steht eine SHA-256 im Manifest; nach dem Schreiben liest der Konverter jeden Tensor zurück
   und vergleicht ihn mit der Quelle (Rundreise). Es gibt keine zusätzliche Quantisierung.
+- **Teilarchive:** keine Datei eines konvertierten Modells wird größer als `--max-datei` (Vorgabe 2 GiB − 64 MiB, unter der
+  Dateigrenze von GitHub Releases). Größere Tensoren liegen in Byte-Bereichen über mehrere Archive verteilt, je Teil mit SHA-256
+  (Ablageformat `uds7modell/2`; Modelle im Format `uds7modell/1` bleiben lesbar).
 - **Lader mit Pager:** die Experten eines MoE-Modells liegen je Schicht und Experte einzeln ladbar; ein Pager hält sie nach einer
-  RAM- und einer Kartengrenze vor. Bauart heute: Qwen3.5/3.6-MoE.
-- **Rechenweg ggml (schneller Weg):** für Modelle aus einer GGUF-Quelle rechnet llama.cpp direkt auf den GGUF-Blöcken aus den
-  UDS7-Archiven – ohne GGUF-Datei auf der Platte. Dafür gibt es einen kleinen nativen Host (`nativ_ggml/uds7_ggml.cpp`) und einen
-  Patchsatz für llama.cpp b13146 ([nativ_ggml/README.md](nativ_ggml/README.md)).
+  RAM- und einer Kartengrenze vor. Bauart des eigenen Python-Rechenwegs: Qwen3.5/3.6-MoE.
+- **Rechenweg ggml (schneller Weg):** llama.cpp rechnet direkt auf den Gewichten aus den UDS7-Archiven – ohne GGUF-Datei auf der
+  Platte. Dafür gibt es einen kleinen nativen Host (`nativ_ggml/uds7_ggml.cpp`, Fassung 16) und einen Patchsatz für llama.cpp
+  b13146 ([nativ_ggml/README.md](nativ_ggml/README.md)). Geräte `cuda[:N]`, `vulkan[:N]` und `cpu`; wie viele Expertenschichten
+  im Arbeitsspeicher bleiben, wählt der Lader aus den Tensorgrößen und dem freien Kartenspeicher. Modelle aus einer BF16-Quelle
+  (safetensors) rechnen ebenfalls über diesen Weg.
+- **GGUF-Werkzeuge:** `gguf-export` schreibt die GGUF-Quelle eines konvertierten Modells bytegleich zurück (SHA-256 gegen das
+  Manifest), `gguf-auszug` macht aus einer GGUF mit Bild- und MTP-Teil (etwa Qwen3.5 aus Ollama) eine reine Text-GGUF in der
+  Benennung von llama.cpp, `logits-lauf` und `logits-vergleich` vergleichen die Logits der ersten Schritte zwischen Geräten oder
+  gegen die GGUF-Datei (PASS nur bei Bitgleichheit, ohne freigegebene Toleranz).
 - **Benchmark:** mehrachsige Messung (Datei, Laden, Lesezeit, Token/s, Speicher, Abweichung der Logits) mit Vergleich gegen ein
   Modell über die Ollama-Schnittstelle.
 
@@ -35,18 +45,19 @@ Modelle im UDS7-Format tragen den Zusatz `uds7` im Namen, etwa `qwen3.6-35b-a3b-
   `udisco_uds7.dll` (Windows) bzw. `libudisco_uds7.so` (Linux). UDS7 wird ausschließlich über diese Bibliothek gelesen und
   geschrieben; dieses Repository enthält keine UDiSCo-Quellen und keinen eigenen UDS7-Leser.
   **Mindestfassung: UDiSCo-Werkzeug 1.29.0** (UDS7 mit dem Profil Lesezeit und Exponentenfenster). Geprüft mit der
-  veröffentlichten Fassung **1.42.9** (siehe [docs/STATUS-UND-RELEASES.md](docs/STATUS-UND-RELEASES.md)).
+  veröffentlichten Fassung **1.43.5** (siehe [docs/STATUS-UND-RELEASES.md](docs/STATUS-UND-RELEASES.md)).
   Gesucht wird die Bibliothek in dieser Reihenfolge: `--bibliothek PFAD` bzw. Umgebung `UDISCO_LIB`, dann die Orte des
   Werkzeug-Setups (Windows `%LOCALAPPDATA%\udisco\uds7`, `%ProgramFiles%\UDiSCo\uds7`; Linux `~/udisco-uds7`,
   `~/.local/share/udisco/uds7`, `/opt/udisco/uds7`) und jeder Ordner im `PATH` mit `udisco-uds7`.
 - **Python** ab 3.11, **numpy** ab 1.26, **torch** ab 2.4 (CPU genügt für Konverter, Lader und Tests).
 - Für Antworten: **tokenizers** und **jinja2** (Extra `chat`); für Speicherzahlen im Benchmark **psutil** (Extra `messen`).
-- **Rechenweg ggml (optional):** Windows mit einer NVIDIA-Karte und CUDA, llama.cpp b13146 mit dem Patchsatz dieses Repositorys
-  und der Host `uds7_ggml` – Bau in [nativ_ggml/README.md](nativ_ggml/README.md). Unter Linux ist dieser Weg nicht ausgeführt
+- **Rechenweg ggml (optional):** llama.cpp b13146 mit dem Patchsatz dieses Repositorys und der Host `uds7_ggml` – Bau in
+  [nativ_ggml/README.md](nativ_ggml/README.md). Gemessen unter Windows mit einer NVIDIA-Karte und CUDA; die CPU ist mit einem
+  kleinen Modell geprüft (Ordner von llama.cpp ohne Karten-Backend); Vulkan auf einer Karte und Linux sind nicht ausgeführt
   (UNVERIFIED).
 
 Die Kartenwege des eigenen Python-Rechenwegs (`--tempo kartenweg=cuda`, `experten_rechnen`, `dicht_rechnen`, `dicht_als`,
-`experten_tabelle`) brauchen zusätzlich die Kartenbibliothek `udisco_karte`. Sie ist im veröffentlichten Werkzeug 1.42.9 **nicht**
+`experten_tabelle`) brauchen zusätzlich die Kartenbibliothek `udisco_karte`. Sie ist im veröffentlichten Werkzeug 1.43.5 **nicht**
 enthalten; ohne sie melden diese Wege den Grund und der Rest arbeitet auf der CPU bzw. über den Rechenweg ggml.
 
 ## Installation
@@ -67,6 +78,9 @@ uds7modell pruefen <ziel>/qwen3.6-35b-a3b-bf16-uds7 --quelle <bf16-quelle>
 uds7modell antworten <ziel>/qwen3.6-35b-a3b-bf16-uds7 --prompt "Hallo"
 uds7modell konvertieren <q3_k_s.gguf> <ziel>/qwen3.6-35b-a3b-q3_k_s-uds7 --quantisiert
 uds7modell antworten <ziel>/qwen3.6-35b-a3b-q3_k_s-uds7 --prompt "Hallo" --geraet cuda:0 --tempo rechenweg=ggml
+uds7modell gguf-export <ziel>/qwen3.6-35b-a3b-q3_k_s-uds7 <ordner>/qwen3.6-35b-a3b-q3_k_s.gguf
+uds7modell logits-lauf <modell> <ordner>/cpu --geraet cpu
+uds7modell logits-vergleich <ordner>/cpu <ordner>/vulkan
 ```
 
 Für den Rechenweg ggml zeigen die Umgebungsvariablen `UDS7_GGML_HOST` (Pfad der gebauten `uds7_ggml.dll`) und `UDS7_GGML_LLAMA`
@@ -100,17 +114,24 @@ Hardware, keine Zusagen für andere Systeme.
 | dieselbe Messung: Speicher und Laden | VRAM-Spitze 15.489/15.491 MiB gegen Ollama 15.374/15.375 MiB; Arbeitssatz-Spitze 2.827–2.831 MiB gegen llama-server 3.038 MiB; Laden 10,5–13,3 s gegen 7,0–7,9 s |
 | Rechenweg ggml: Genauigkeit | alle 733 Tensoren (15.348.206.080 B) aus UDS7; Logits über 21 Stellen bitgleich zur Rechnung aus der GGUF-Datei (gleiche Platzierung) |
 | eigener Python-Rechenweg auf denselben Q3-Blöcken (alle Experten fest auf der Karte) | 16,91 Token/s gegen Ollama 86,77 Token/s (19,5 %) |
-| Entwicklungsfassung (kommt mit 0.2): Rechenweg ggml, Qwen4-35B-A3B Q4_K_M aus UDS7 (Experten von 13 Schichten im Arbeitsspeicher, Teilung 128), A/B gegen Ollama `qwen4:35b-a3b` Q4_K_M in beiden Reihenfolgen, Mittel aller 6 Antworten | 69,12 gegen 49,38 Token/s (140,0 %) und 69,81 gegen 49,63 Token/s (140,7 %) |
+| Entwicklungsstand vor 0.2.0: Rechenweg ggml, Qwen4-35B-A3B Q4_K_M aus UDS7 (Experten von 13 Schichten im Arbeitsspeicher, Teilung 128), A/B gegen Ollama `qwen4:35b-a3b` Q4_K_M in beiden Reihenfolgen, Mittel aller 6 Antworten | 69,12 gegen 49,38 Token/s (140,0 %) und 69,81 gegen 49,63 Token/s (140,7 %) |
+| Entwicklungsstand vor 0.2.0: Rechenweg ggml, Qwen3.6-35B-A3B BF16 aus UDS7 (safetensors-Quelle, Experten aller 40 Schichten im Arbeitsspeicher), ohne Vergleich über Ollama | 19,64 Token/s im Mittel aller 6 Antworten; Laden 55,5 s; Experten 64.424.509.440 B im Arbeitsspeicher |
+| Teilarchive: Qwen4-35B-A3B Q4_K_M mit Vorgabegrenze neu konvertiert | 134 Dateien, größte 2.064.385.057 B; Prüfung gegen die Quelle bestanden; geteilt gegen ungeteilt gleich schnell (64,67 gegen 65,35 Token/s) bei gleichen Antworten, der Host legt die Teile als Ansichten ab statt sie zu kopieren |
+| Rechenweg ggml auf der CPU, Qwen3.5-2B (dicht) aus UDS7 | Logits der ersten 32 Schritte zweier Prompts bitgleich zur Rechnung aus der GGUF-Datei über denselben Host, Token gleich; `gguf-export` schreibt die Quelle bytegleich zurück (SHA-256 gleich) |
 
 ## Grenzen dieser Fassung
 
-- **Schnell ist nur der Rechenweg ggml**, und der rechnet auf **quantisierten GGUF-Gewichten** (Q-Weg). Der BF16-Weg läuft über
-  den eigenen Python-Rechenweg und ist langsam; eine belastbare Tempomessung des BF16-Wegs am großen Modell steht aus.
+- **Schnell ist nur der Rechenweg ggml.** Der eigene Python-Rechenweg ist deutlich langsamer; mit BF16-Gewichten ist auch der
+  Rechenweg ggml durch die Experten im Arbeitsspeicher begrenzt (siehe oben).
 - **Linux:** der Code ist plattformneutral geschrieben, Tests und Messungen sind aber nur unter Windows gelaufen; Linux ist
   **UNVERIFIED** (auch der Bau von llama.cpp und des Hosts unter Linux).
-- Der Rechenweg ggml ist mit **CUDA** unter Windows gemessen; andere Backends sind nicht geprüft.
-- Bauart heute nur **Qwen3.5/3.6-MoE**; andere Bauarten lehnt der Lader mit Grund ab.
-- Die Kartenbibliothek `udisco_karte` fehlt im veröffentlichten UDiSCo-Werkzeug 1.42.9 (siehe oben).
+- Der Rechenweg ggml ist mit **CUDA** unter Windows gemessen; die CPU nur mit einem kleinen Modell geprüft; **Vulkan** auf einer Karte
+  ist nicht ausgeführt.
+- Bauart des eigenen Python-Rechenwegs nur **Qwen3.5/3.6-MoE**; andere Bauarten lehnt der Lader mit Grund ab. Über den Rechenweg
+  ggml geprüft: Qwen3.6-35B-A3B, Qwen3.5-2B und Qwen4-35B-A3B.
+- Die Expertenablage einer Schicht wird nicht auf mehrere Dateien geteilt; ist sie größer als `--max-datei`, lehnt der Konverter
+  vor dem Schreiben ab.
+- Die Kartenbibliothek `udisco_karte` fehlt im veröffentlichten UDiSCo-Werkzeug 1.43.5 (siehe oben).
 - Die MTP-Spekulation im Rechenweg ggml (`uds7_spec`) ist experimentell: schneller, aber die Token sind nicht bitgleich zum Weg
   ohne Spekulation.
 
@@ -121,7 +142,7 @@ Stand, offene Punkte und Testergebnisse: [docs/STATUS-UND-RELEASES.md](docs/STAT
 | Thema | Datei |
 |---|---|
 | Aufbau: Konverter, Format, Lader, Pager, Rechenweg ggml | [docs/ARCHITEKTUR.md](docs/ARCHITEKTUR.md) |
-| Ablageformat `uds7modell/1` | [docs/FORMAT.md](docs/FORMAT.md) |
+| Ablageformat `uds7modell/2` (liest `/1`) | [docs/FORMAT.md](docs/FORMAT.md) |
 | Befehle, Python-API, Optionen, Zähler | [docs/FUNKTIONEN.md](docs/FUNKTIONEN.md) |
 | Installation und Tests unter Windows und Linux | [docs/BAU-UND-PRUEFUNG.md](docs/BAU-UND-PRUEFUNG.md) |
 | llama.cpp-Patches, Bau von llama.cpp und Host | [nativ_ggml/README.md](nativ_ggml/README.md) |

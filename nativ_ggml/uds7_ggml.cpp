@@ -17,6 +17,14 @@
 //   Fassung 12 (C2b): Schalter Bit 6 -- Ringweg: Experten aus dem Datei-Abbild (nicht gepinnt), Fehlgriffe über den Leser des
 //   Expertencaches (llama-Patchstelle 8, llama_model_add_user_mapping); Bit 7 Direct I/O statt gepuffert; u7g_ring(modell, aus[3])
 //   Fassung 13 (C2c): u7g_leser_zaehler(kontext, aus[11]) -- Zähler des Lesers und der Host-Suche (llama-Patchstelle 9)
+//   Fassung 14 (C1-Gemeinkosten): u7g_zeit_setzen(modus, grenzen) vor dem Kontext -- Zeitmessung je Rechenschritt über cb_eval
+//   Fassung 15 (BF16 aus safetensors): Planzeile U -- Tensor aus einer BF16-Quelle, beim Laden nativ umgeformt (BF16 -> F32, +1,
+//     -exp, Umordnung der V-Köpfe nach Zeilen oder Spalten wie convert_hf_to_gguf); u7g_umformen(...) für die Gegenprobe
+//   (0 aus = Vorgabe, kein Rückruf; 1 je Knoten; 2 nur an Grenzknoten, Namensanfänge durch Komma); u7g_zeit_lesen/_leeren/_rueckrufe
+//   Fassung 16 (Teilarchive, Repository 0.2): Planzeile S -- ein Tensor aus k Teilarchiven (Byte-Bereiche nacheinander). P2 über
+//     Teile: liegt jeder Teil roh, zusammenhängend und an 64 KiB ausgerichtet, werden die Teile als Ansichten nacheinander in einen
+//     reservierten zusammenhängenden Adressbereich gelegt (Windows: VirtualAlloc2 mit Platzhalter + MapViewOfFile3; Linux: mmap
+//     PROT_NONE + MAP_FIXED je Teil -- Linux UNVERIFIED); sonst Kopie Teil für Teil. Bit 5/6: Fehler erst, wenn die Ansicht scheitert
 #include <memory>
 #include <algorithm>
 #include <atomic>
@@ -25,6 +33,7 @@
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
+#include <cmath>
 #include <cstring>
 #include <mutex>
 #include <sstream>
@@ -118,6 +127,8 @@ struct Llama {
     bool (*moe_cache_get_stats)(llama_context *, uint64_t *) = nullptr;
     // C2c (Fassung 13, optional): Zähler des Lesers (neunte Patchstelle llama_moe_cache_get_reader_stats)
     bool (*moe_cache_get_reader_stats)(llama_context *, uint64_t *) = nullptr;
+    // Fassung 14 (optional): Op-Bezeichnung für die Zeitmessung (ggml-base)
+    const char * (*op_desc)(const struct ggml_tensor *) = nullptr;
     // C2b (Fassung 12, optional): Abbilder des Aufrufers als Mappings (achte Patchstelle)
     void (*add_user_mapping)(llama_model *, const char *, const void *, size_t) = nullptr;
     // C2 (Fassung 11): Registrierfunktionen des Karten-Backends (ggml_backend_register_host_buffer), über die Geräteregistrierung
@@ -270,12 +281,123 @@ struct Leser {
 // --- Plan: woher jeder GGUF-Tensor kommt ------------------------------------------------------------------------------------------
 // Zeilen, Felder mit Tabulator:  T <name> <archiv> <mitglied> <bytes>
 //                                E <name> <archiv> <rolle> <n> <bytes_je_experte>   (Mitglieder e%04d.<rolle>, j = 0..n-1)
+//                                U <name> <archiv> <mitglied> <bytes_quelle> <umformung>   (Fassung 15, Quelle BF16)
+//                                S <name> <bytes> <k> (<archiv> <mitglied> <bytes>)*k        (Fassung 16, Teilarchive nacheinander)
+// Umformung: durch Komma getrennte Schritte in dieser Reihenfolge -- f32 (BF16 -> F32), plus1, negexp (-exp, nur nach f32),
+// zeilen:<start>:<nk>:<nvk>:<hd> (Zeilen [start, start+nk*nvk*hd) von (nk, nvk, hd) nach (nvk, nk, hd)), spalten:<nk>:<nvk>:<hd>
+// (dasselbe auf den Spalten jeder Zeile). Zeile = ne[0] des Tensors (1D: ein Element).
+struct Umformung {
+    bool f32 = false;
+    struct Schritt { char art; int64_t start, nk, nvk, hd; };   // 'p' plus1, 'e' negexp, 'z' zeilen, 's' spalten
+    std::vector<Schritt> schritte;
+};
+
+struct TeilQuelle {
+    std::string archiv, mitglied;
+    uint64_t bytes = 0;
+};
+
 struct Eintrag {
     char art = 'T';
     std::string archiv, mitglied, rolle;
     uint64_t bytes = 0;
     int n = 0;
+    Umformung um;   // nur U
+    std::vector<TeilQuelle> teile;   // nur S (Fassung 16)
 };
+
+static bool umformung_lesen(const std::string & text, Umformung & u, std::string & grund) {
+    std::vector<std::string> teile;
+    size_t a = 0;
+    for (size_t b; (b = text.find(',', a)) != std::string::npos; a = b + 1) teile.push_back(text.substr(a, b - a));
+    teile.push_back(text.substr(a));
+    for (size_t i = 0; i < teile.size(); ++i) {
+        const std::string & t = teile[i];
+        std::vector<std::string> f;
+        size_t c = 0;
+        for (size_t d; (d = t.find(':', c)) != std::string::npos; c = d + 1) f.push_back(t.substr(c, d - c));
+        f.push_back(t.substr(c));
+        auto zahl = [&](const std::string & z, int64_t & aus) -> bool {
+            if (z.empty() || z.find_first_not_of("0123456789") != std::string::npos || z.size() > 12) return false;
+            aus = std::stoll(z);
+            return true;
+        };
+        Umformung::Schritt s{0, 0, 0, 0, 0};
+        if (t == "f32") {
+            if (i != 0) { grund = "f32 nur als erster Schritt"; return false; }
+            u.f32 = true;
+            continue;
+        } else if (t == "plus1" || t == "negexp") {
+            if (!u.f32) { grund = t + " nur nach f32"; return false; }
+            s.art = t == "plus1" ? 'p' : 'e';
+        } else if (f[0] == "zeilen" && f.size() == 5) {
+            s.art = 'z';
+            if (!zahl(f[1], s.start) || !zahl(f[2], s.nk) || !zahl(f[3], s.nvk) || !zahl(f[4], s.hd)) { grund = "zeilen: Zahl"; return false; }
+        } else if (f[0] == "spalten" && f.size() == 4) {
+            s.art = 's';
+            if (!zahl(f[1], s.nk) || !zahl(f[2], s.nvk) || !zahl(f[3], s.hd)) { grund = "spalten: Zahl"; return false; }
+        } else {
+            grund = "Umformung '" + t + "' unbekannt";
+            return false;
+        }
+        if ((s.art == 'z' || s.art == 's') && (s.nk < 1 || s.nvk < 1 || s.hd < 1)) { grund = "Umordnung mit 0"; return false; }
+        u.schritte.push_back(s);
+    }
+    return true;
+}
+
+// Quellindex der Zielposition i im Bereich [start, start+nk*nvk*hd): Ziel (v, k, h) <- Quelle (k, v, h)
+static inline int64_t v_quelle(int64_t i, int64_t start, int64_t nk, int64_t nvk, int64_t hd) {
+    const int64_t r = i - start, h = r % hd, kv = r / hd, k = kv % nk, v = kv / nk;
+    return start + (k * nvk + v) * hd + h;
+}
+
+static inline float bf16_f32(uint16_t b) {
+    uint32_t x = uint32_t(b) << 16;
+    float f;
+    std::memcpy(&f, &x, 4);
+    return f;
+}
+
+// BF16-Quelle (n_werte Werte, Zeilenlänge zeile) nach ziel (F32 bei u.f32, sonst BF16); Rückgabe false mit grund bei Größenfehler
+static bool umformen(const Umformung & u, int64_t zeile, const uint8_t * quelle, uint64_t quelle_bytes, uint8_t * ziel, uint64_t ziel_bytes,
+                     std::string & grund) {
+    if (zeile < 1 || quelle_bytes % 2 || (quelle_bytes / 2) % uint64_t(zeile)) { grund = "Quelle passt nicht zur Zeilenlänge"; return false; }
+    const int64_t n = int64_t(quelle_bytes / 2), zeilen = n / zeile;
+    const uint64_t soll = uint64_t(n) * (u.f32 ? 4 : 2);
+    if (soll != ziel_bytes) { grund = "Ziel " + std::to_string(ziel_bytes) + " Bytes statt " + std::to_string(soll); return false; }
+    // Umordnung als Quellindex je Zielposition (Zeilen und Spalten getrennt, mehrere Schritte nacheinander zusammengesetzt)
+    std::vector<int64_t> zi, si;
+    for (const auto & s : u.schritte) {
+        if (s.art != 'z' && s.art != 's') continue;
+        const int64_t laenge = s.art == 'z' ? zeilen : zeile;
+        const int64_t start = s.art == 'z' ? s.start : 0;
+        if (start + s.nk * s.nvk * s.hd > laenge) { grund = "Umordnung über " + std::to_string(laenge) + " hinaus"; return false; }
+        std::vector<int64_t> & idx = s.art == 'z' ? zi : si;
+        if (idx.empty()) { idx.resize(size_t(laenge)); for (int64_t i = 0; i < laenge; ++i) idx[size_t(i)] = i; }
+        std::vector<int64_t> neu(idx);
+        for (int64_t i = start; i < start + s.nk * s.nvk * s.hd; ++i) neu[size_t(i)] = idx[size_t(v_quelle(i, start, s.nk, s.nvk, s.hd))];
+        idx.swap(neu);
+    }
+    const auto * q = reinterpret_cast<const uint16_t *>(quelle);
+    for (int64_t r = 0; r < zeilen; ++r) {
+        const int64_t rq = zi.empty() ? r : zi[size_t(r)];
+        for (int64_t c = 0; c < zeile; ++c) {
+            const uint16_t b = q[rq * zeile + (si.empty() ? c : si[size_t(c)])];
+            if (!u.f32) {
+                std::memcpy(ziel + 2 * (r * zeile + c), &b, 2);
+                continue;
+            }
+            float f = bf16_f32(b);
+            for (const auto & s : u.schritte) {
+                if (s.art == 'p') f = f + 1.0f;
+                else if (s.art == 'e') f = -std::exp(f);
+            }
+            std::memcpy(ziel + 4 * (r * zeile + c), &f, 4);
+        }
+    }
+    return true;
+}
 
 // --- P2: Datei-Abbild roh abgelegter Tensoren ----------------------------------------------------------------------------------
 // (Weg a): ein Tensor, den ggml nur über get_rows liest und der im Archiv roh und zusammenhängend liegt,
@@ -296,14 +418,27 @@ struct DateiAbbild {
     void * gepinnt = nullptr;
     size_t gepinnt_n = 0;
     void (*loesen)(void *) = nullptr;
+    // Fassung 16: Bereich aus Teilansichten (ansicht = Anfang, laenge = ganzer Bereich); je Teil eine Ansicht, gepinnte Teile einzeln
+    bool teilbereich = false;
+    struct Abschnitt { void * z; size_t n; bool privat; };   // Ansicht einer Datei oder privater Rest (Ende des letzten Teils)
+    std::vector<Abschnitt> teil_ansichten;
+    std::vector<void *> teil_gepinnt;
 };
+
+static void teilbereich_schliessen(DateiAbbild & a);
 
 static void abbild_schliessen(DateiAbbild & a) {
     if (a.gepinnt && a.loesen) a.loesen(a.gepinnt);
     a.gepinnt = nullptr;
     a.gepinnt_n = 0;
+    if (a.loesen) for (void * z : a.teil_gepinnt) a.loesen(z);
+    a.teil_gepinnt.clear();
     if (a.puffer && L.buffer_free) L.buffer_free(a.puffer);
     a.puffer = nullptr;
+    if (a.teilbereich) {
+        teilbereich_schliessen(a);
+        return;
+    }
 #ifdef _WIN32
     if (a.ansicht) UnmapViewOfFile(a.ansicht);
     if (a.abbildung) CloseHandle(a.abbildung);
@@ -393,6 +528,198 @@ static bool abbild_oeffnen(const std::string & pfad, uint64_t versatz, uint64_t 
     return true;
 }
 
+// --- Fassung 16: Teilansichten in einem reservierten zusammenhängenden Adressbereich ---------------------------------------------
+// Jeder Teil wird als Ansicht seiner Datei nacheinander in den Bereich gelegt; der Konverter legt rohe Teile an 64 KiB ausgerichtet ab
+// (Füllmitglied davor), jeder Teil außer dem letzten ist ein Vielfaches von 64 KiB. Vom letzten Teil wird nur bis zur letzten
+// 64-KiB-Grenze abgebildet; der Rest (unter 64 KiB) kommt als Kopie in privaten Speicher dahinter -- die Datei braucht keine Füllung
+// hinter den Daten (die Reihenfolge der Mitglieder bestimmt das Archiv, nicht der Konverter)
+static constexpr uint64_t TEIL_AUSRICHTUNG = uint64_t(64) << 10;
+struct TeilLage {
+    std::string archiv;
+    uint64_t versatz = 0, bytes = 0, laenge = 0, rest = 0;   // Daten in der Datei, Rohbytes, abgebildete Länge, kopierter Rest
+};
+
+#ifdef _WIN32
+#ifndef MEM_RESERVE_PLACEHOLDER
+#define MEM_RESERVE_PLACEHOLDER 0x00040000
+#endif
+#ifndef MEM_REPLACE_PLACEHOLDER
+#define MEM_REPLACE_PLACEHOLDER 0x00004000
+#endif
+#ifndef MEM_PRESERVE_PLACEHOLDER
+#define MEM_PRESERVE_PLACEHOLDER 0x00000002
+#endif
+// zur Laufzeit aus kernelbase.dll (ab Windows 10 1803): kein Bindungszwang an mincore.lib, ohne die Funktionen Kopie statt Ansicht
+using virtualalloc2_t = PVOID (WINAPI *)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, void *, ULONG);
+using mapviewoffile3_t = PVOID (WINAPI *)(HANDLE, HANDLE, PVOID, ULONG64, SIZE_T, ULONG, ULONG, void *, ULONG);
+static bool platzhalter_funktionen(virtualalloc2_t & va2, mapviewoffile3_t & mv3) {
+    HMODULE kb = GetModuleHandleW(L"kernelbase.dll");
+    if (!kb) kb = LoadLibraryW(L"kernelbase.dll");
+    va2 = kb ? reinterpret_cast<virtualalloc2_t>(GetProcAddress(kb, "VirtualAlloc2")) : nullptr;
+    mv3 = kb ? reinterpret_cast<mapviewoffile3_t>(GetProcAddress(kb, "MapViewOfFile3")) : nullptr;
+    return va2 && mv3;
+}
+#endif
+
+static void teilbereich_schliessen(DateiAbbild & a) {
+#ifdef _WIN32
+    // jede ersetzte Ansicht einzeln lösen; nicht ersetzte Platzhalter (Abbruch mitten im Aufbau) danach freigeben
+    auto * b = static_cast<uint8_t *>(a.ansicht);
+    size_t pos = 0;
+    for (auto & s : a.teil_ansichten) {
+        if (s.z && !s.privat) UnmapViewOfFile(s.z);
+        else if (b) VirtualFree(b + pos, 0, MEM_RELEASE);   // privater Rest oder noch nicht ersetzter Platzhalter
+        pos += s.n;
+    }
+    if (b && pos < a.laenge) VirtualFree(b + pos, 0, MEM_RELEASE);
+#else
+    if (a.ansicht) munmap(a.ansicht, a.laenge);   // eine Freigabe für Reserve und alle MAP_FIXED-Teile
+#endif
+    a.teil_ansichten.clear();
+    a.teilbereich = false;
+    a.ansicht = nullptr;
+    a.laenge = 0;
+}
+
+// Bereich aus allen Teilen anlegen; false mit Grund, wenn ein Schritt scheitert (der Aufrufer liest dann Teil für Teil)
+static bool teilbereich_oeffnen(const std::vector<TeilLage> & lagen, DateiAbbild & a, std::string & grund) {
+    uint64_t gesamt = 0;
+    for (const auto & l : lagen) gesamt += l.laenge + (l.rest + TEIL_AUSRICHTUNG - 1) / TEIL_AUSRICHTUNG * TEIL_AUSRICHTUNG;
+    a.teilbereich = true;
+    a.laenge = size_t(gesamt);
+#ifdef _WIN32
+    virtualalloc2_t va2 = nullptr;
+    mapviewoffile3_t mv3 = nullptr;
+    if (!platzhalter_funktionen(va2, mv3)) {
+        grund = "VirtualAlloc2/MapViewOfFile3 fehlen (Windows älter als 10 1803)";
+        a.teilbereich = false;
+        a.laenge = 0;
+        return false;
+    }
+    a.ansicht = va2(GetCurrentProcess(), nullptr, SIZE_T(gesamt), MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, nullptr, 0);
+    if (!a.ansicht) {
+        grund = "VirtualAlloc2 (Platzhalter " + std::to_string(gesamt) + " B) " + std::to_string(GetLastError());
+        a.teilbereich = false;
+        a.laenge = 0;
+        return false;
+    }
+    auto * b = static_cast<uint8_t *>(a.ansicht);
+    uint64_t pos = 0;
+    for (size_t k = 0; k < lagen.size(); ++k) {
+        const auto & l = lagen[k];
+        HANDLE d = CreateFileW(breit(l.archiv).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (d == INVALID_HANDLE_VALUE) {
+            grund = l.archiv + ": CreateFileW " + std::to_string(GetLastError());
+            teilbereich_schliessen(a);
+            return false;
+        }
+        if (l.laenge) {
+            a.teil_ansichten.push_back({nullptr, size_t(l.laenge), false});
+            // Platzhalter teilen: [pos, pos + laenge) wird eigener Platzhalter (nicht nötig, wenn er schon bis zum Ende reicht)
+            if (pos + l.laenge < gesamt && !VirtualFree(b + pos, SIZE_T(l.laenge), MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) {
+                grund = "Platzhalter teilen (Teil " + std::to_string(k) + ") " + std::to_string(GetLastError());
+                CloseHandle(d);
+                teilbereich_schliessen(a);
+                return false;
+            }
+            HANDLE abb = CreateFileMappingW(d, nullptr, PAGE_READONLY, 0, 0, nullptr);
+            if (!abb) {
+                grund = l.archiv + ": CreateFileMappingW " + std::to_string(GetLastError());
+                CloseHandle(d);
+                teilbereich_schliessen(a);
+                return false;
+            }
+            void * v = mv3(abb, GetCurrentProcess(), b + pos, ULONG64(l.versatz), SIZE_T(l.laenge), MEM_REPLACE_PLACEHOLDER, PAGE_READONLY,
+                           nullptr, 0);
+            const DWORD fe = GetLastError();
+            CloseHandle(abb);   // die Ansicht hält die Abbildung
+            if (v != b + pos) {
+                grund = l.archiv + ": MapViewOfFile3 (Teil " + std::to_string(k) + ") " + std::to_string(fe);
+                CloseHandle(d);
+                teilbereich_schliessen(a);
+                return false;
+            }
+            a.teil_ansichten.back().z = v;
+            pos += l.laenge;
+        }
+        if (l.rest) {   // Rest des letzten Teils: privater Speicher im verbleibenden Platzhalter, aus der Datei gelesen
+            const uint64_t n = (l.rest + TEIL_AUSRICHTUNG - 1) / TEIL_AUSRICHTUNG * TEIL_AUSRICHTUNG;
+            a.teil_ansichten.push_back({nullptr, size_t(n), true});
+            void * v = va2(GetCurrentProcess(), b + pos, SIZE_T(n), MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE,
+                           nullptr, 0);
+            if (v != b + pos) {
+                grund = "VirtualAlloc2 (Rest " + std::to_string(l.rest) + " B) " + std::to_string(GetLastError());
+                CloseHandle(d);
+                teilbereich_schliessen(a);
+                return false;
+            }
+            a.teil_ansichten.back().z = v;
+            OVERLAPPED ov{};
+            const uint64_t ab = l.versatz + l.laenge;
+            ov.Offset = DWORD(ab & 0xffffffffu);
+            ov.OffsetHigh = DWORD(ab >> 32);
+            DWORD gelesen = 0;
+            if (!ReadFile(d, v, DWORD(l.rest), &gelesen, &ov) || gelesen != DWORD(l.rest)) {
+                grund = l.archiv + ": Rest nicht lesbar (" + std::to_string(GetLastError()) + ")";
+                CloseHandle(d);
+                teilbereich_schliessen(a);
+                return false;
+            }
+            DWORD alt = 0;
+            VirtualProtect(v, SIZE_T(n), PAGE_READONLY, &alt);
+            pos += n;
+        }
+        CloseHandle(d);
+    }
+#else
+    void * r = mmap(nullptr, size_t(gesamt), PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (r == MAP_FAILED) {
+        grund = "mmap (Reserve " + std::to_string(gesamt) + " B)";
+        a.teilbereich = false;
+        a.laenge = 0;
+        return false;
+    }
+    a.ansicht = r;
+    auto * b = static_cast<uint8_t *>(r);
+    uint64_t pos = 0;
+    for (size_t k = 0; k < lagen.size(); ++k) {
+        const auto & l = lagen[k];
+        const int fd = open(l.archiv.c_str(), O_RDONLY);
+        if (fd < 0) {
+            grund = l.archiv + ": open";
+            teilbereich_schliessen(a);
+            return false;
+        }
+        if (l.laenge) {
+            void * v = mmap(b + pos, size_t(l.laenge), PROT_READ, MAP_SHARED | MAP_FIXED, fd, off_t(l.versatz));
+            if (v != b + pos) {
+                grund = l.archiv + ": mmap MAP_FIXED (Teil " + std::to_string(k) + ")";
+                close(fd);
+                teilbereich_schliessen(a);
+                return false;
+            }
+            a.teil_ansichten.push_back({v, size_t(l.laenge), false});
+            pos += l.laenge;
+        }
+        if (l.rest) {
+            const uint64_t n = (l.rest + TEIL_AUSRICHTUNG - 1) / TEIL_AUSRICHTUNG * TEIL_AUSRICHTUNG;
+            void * v = mmap(b + pos, size_t(n), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+            if (v != b + pos || pread(fd, v, size_t(l.rest), off_t(l.versatz + l.laenge)) != ssize_t(l.rest)) {
+                grund = l.archiv + ": Rest nicht lesbar";
+                close(fd);
+                teilbereich_schliessen(a);
+                return false;
+            }
+            mprotect(v, size_t(n), PROT_READ);
+            a.teil_ansichten.push_back({v, size_t(n), true});
+            pos += n;
+        }
+        close(fd);
+    }
+#endif
+    return true;
+}
+
 struct Modell {
     llama_model * modell = nullptr;
     gguf_context * kopf = nullptr;
@@ -409,6 +736,9 @@ struct Modell {
     ggml_backend_buffer_t stueck_puffer = nullptr;
     uint8_t * stueck[2] = {nullptr, nullptr};
     uint64_t bytes_direkt = 0, bytes_stueckweise = 0;
+    uint64_t bytes_umgeformt = 0;   // Fassung 15: Planzeilen U
+    int tensoren_teilansicht = 0;   // Fassung 16: Planzeilen S als Teilansichten (P2 über Teile)
+    uint64_t bytes_teile = 0;       // Fassung 16: Planzeilen S kopiert (Teil für Teil)
     // P2: abgebildete Tensoren (Datei-Abbild statt Kopie), freigegeben erst nach dem Modell (Destruktor)
     bool abbild_aus = false;
     // C (Fassung 10): Experten der RAM-Schichten im gepinnten Host-Puffer der Karte (Schalter Bit 4), damit der Expertencache
@@ -467,6 +797,67 @@ static void * user_ptr(const char * name, size_t nbytes, ggml_backend_buffer_t *
         return nullptr;
     };
     auto it = m->plan.find(name);
+    if (it != m->plan.end() && it->second.art == 'S' && it->second.bytes == nbytes) {
+        // Fassung 16: Teile als Ansichten nacheinander; jede Vorbedingung, die nicht hält, heißt Kopie (Bit 5/6: Fehler)
+        const Eintrag & e = it->second;
+        std::vector<TeilLage> lagen;
+        std::string grund;
+        for (size_t k = 0; k < e.teile.size(); ++k) {
+            const TeilQuelle & q = e.teile[k];
+            int64_t h = 0, nr = 0;
+            if (m->leser_haupt.griff(q.archiv, q.mitglied, h, nr, grund) != 0) return nicht("Teil " + std::to_string(k) + " nicht lesbar (" + grund + ")");
+            const int64_t c_n = U.anzahl(h, nr);
+            if (c_n <= 0) return nicht("Teil " + std::to_string(k) + " ohne Chunks");
+            uint64_t start = 0, pos = 0;
+            for (int64_t c = 0; c < c_n; ++c) {
+                uint64_t f[4] = {0, 0, 0, 0};
+                if (U.gespeichert_info(h, nr, c, f) != 0 || f[3] != 0 || f[0] != f[1]) return nicht("Teil " + std::to_string(k) + " liegt nicht roh");
+                if (c == 0) start = f[2];
+                else if (f[2] != start + pos) return nicht("Teil " + std::to_string(k) + " liegt nicht zusammenhängend");
+                pos += f[1];
+            }
+            if (pos != q.bytes) return nicht("Teil " + std::to_string(k) + ": Größe im Archiv weicht ab");
+            const bool letzter = k + 1 == e.teile.size();
+            if (start % TEIL_AUSRICHTUNG != 0 || (!letzter && q.bytes % TEIL_AUSRICHTUNG != 0))
+                return nicht("Teil " + std::to_string(k) + " nicht an 64 KiB ausgerichtet (Daten ab " + std::to_string(start) + ")");
+            const uint64_t laenge = q.bytes / TEIL_AUSRICHTUNG * TEIL_AUSRICHTUNG;   // letzter Teil: Rest als Kopie
+            lagen.push_back({q.archiv, start, q.bytes, laenge, q.bytes - laenge});
+        }
+        auto a = std::make_unique<DateiAbbild>();
+        if (!teilbereich_oeffnen(lagen, *a, grund)) {
+            if (muss) return nicht("Teilansicht nicht möglich (" + grund + ")");
+            protokoll(GGML_LOG_LEVEL_WARN, ("u7g: Teilansicht " + std::string(name) + " nicht möglich (" + grund + "), Kopie\n").c_str(), nullptr);
+            return nullptr;
+        }
+        a->puffer = L.cpu_buffer_from_ptr(a->ansicht, a->laenge);
+        if (!a->puffer) {
+            abbild_schliessen(*a);
+            return nicht("ohne CPU-Puffer über der Teilansicht");
+        }
+        if (muss && !ring) {   // C2: jeden Teil einzeln pinnen (Experten liegen nie über zwei Teilen)
+            a->loesen = m->loesen;
+            for (const auto & s : a->teil_ansichten) {   // je Abschnitt (Ansicht bzw. privater Rest) einzeln
+                if (!m->pinnen || !m->pinnen(s.z, s.n)) {
+                    abbild_schliessen(*a);
+                    return nicht("Teil nicht pinnbar (ggml_backend_register_host_buffer)");
+                }
+                a->teil_gepinnt.push_back(s.z);
+                m->bytes_gepinnt += s.n;
+            }
+            m->tensoren_gepinnt++;
+        }
+        // Ringweg (Bit 6): der Leser des Expertencaches kennt nur ganze Dateien; Fehlgriffe aus Teilansichten liest llama über das
+        // Abbild (kein Direct I/O für diese Teile)
+        if (ring) {
+            m->ring_bytes_tensoren += nbytes;
+            m->ring_tensoren++;
+        }
+        m->tensoren_teilansicht++;
+        void * z = a->ansicht;
+        *puffer = a->puffer;
+        m->abbilder.push_back(std::move(a));
+        return z;
+    }
     if (it == m->plan.end() || it->second.art != 'T' || it->second.bytes != nbytes) return nicht("nicht als ganzer Tensor im Plan");
     const Eintrag & e = it->second;
     int64_t h = 0, nr = 0;
@@ -596,6 +987,103 @@ static bool experten_lesen(Modell * m, const Eintrag & e, int j0, int j1, uint8_
     return true;
 }
 
+// Fassung 16: Tensor aus Teilarchiven setzen (Kopie). Host: jeder Teil direkt an seinen Versatz in t->data. Karte: je Teil Chunk-Gruppen
+// bis STUECK, gelesen im Doppelpuffer (Teil i+1 lesen, während Teil i hochgeladen wird); der Griff wird je Stück neu geholt, weil der
+// Leser nur ein Archiv offen hält
+static bool geteilt_setzen(Modell * m, ggml_tensor * t, const Eintrag & e, bool host, std::string & grund) {
+    if (host) {
+        uint8_t * ziel = static_cast<uint8_t *>(t->data);
+        uint64_t von = 0;
+        for (const auto & q : e.teile) {
+            if (m->leser_haupt.lesen(q.archiv, q.mitglied, ziel + von, size_t(q.bytes), grund) != 0) return false;
+            von += q.bytes;
+        }
+        return true;
+    }
+    if (!stuecke_holen(m, t)) {
+        grund = "kein Zwischenpuffer für die Karte";
+        return false;
+    }
+    struct Stueck { size_t k; uint64_t von, bis; int64_t c0, c1; };   // c0 < 0: ganzer Teil (Teil <= STUECK, ohne Chunkweg)
+    std::vector<Stueck> st;
+    uint64_t basis = 0;
+    for (size_t k = 0; k < e.teile.size(); ++k) {
+        const auto & q = e.teile[k];
+        if (q.bytes <= Modell::STUECK || !U.anzahl || !U.groesse || !U.chunk_lesen) {
+            if (q.bytes > Modell::STUECK) {   // alte Bibliothek ohne chunkweises Lesen: Teil ganz über den Rückfallpuffer
+                m->puffer.resize(std::max<size_t>(m->puffer.size(), size_t(q.bytes)));
+                if (m->leser_haupt.lesen(q.archiv, q.mitglied, m->puffer.data(), size_t(q.bytes), grund) != 0) return false;
+                L.tensor_set(t, m->puffer.data(), basis, q.bytes);
+            } else {
+                st.push_back({k, basis, basis + q.bytes, -1, -1});
+            }
+            basis += q.bytes;
+            continue;
+        }
+        int64_t h = 0, nr = 0;
+        if (m->leser_haupt.griff(q.archiv, q.mitglied, h, nr, grund) != 0) return false;
+        const int64_t c_n = U.anzahl(h, nr);
+        uint64_t von = basis, groesse = 0;
+        int64_t c0 = 0;
+        for (int64_t c = 0; c < c_n; ++c) {
+            const int64_t g = U.groesse(h, nr, c);
+            if (g <= 0 || uint64_t(g) > Modell::STUECK) {
+                grund = q.mitglied + ": Chunk " + std::to_string(c) + " mit Größe " + std::to_string(g);
+                return false;
+            }
+            if (groesse + uint64_t(g) > Modell::STUECK) {
+                st.push_back({k, von, von + groesse, c0, c});
+                von += groesse;
+                groesse = 0;
+                c0 = c;
+            }
+            groesse += uint64_t(g);
+        }
+        st.push_back({k, von, von + groesse, c0, c_n});
+        if (von + groesse != basis + q.bytes) {
+            grund = q.mitglied + ": Chunks ergeben " + std::to_string(von + groesse - basis) + " Bytes, der Plan nennt " + std::to_string(q.bytes);
+            return false;
+        }
+        basis += q.bytes;
+    }
+    auto lesen = [&](const Stueck & s, uint8_t * ziel, std::string & g) -> bool {
+        const auto & q = e.teile[s.k];
+        if (s.c0 < 0) return m->leser_haupt.lesen(q.archiv, q.mitglied, ziel, size_t(q.bytes), g) == 0;
+        int64_t h = 0, nr = 0;
+        if (m->leser_haupt.griff(q.archiv, q.mitglied, h, nr, g) != 0) return false;
+        uint64_t pos = 0;
+        for (int64_t c = s.c0; c < s.c1; ++c) {
+            uint64_t aus = 0;
+            const int r = U.chunk_lesen(h, nr, c, ziel + pos, Modell::STUECK - pos, &aus);
+            if (r != 0) {
+                g = q.archiv + ": " + q.mitglied + " Chunk " + std::to_string(c) + " nicht lesbar (" + std::to_string(r) + ")";
+                return false;
+            }
+            pos += aus;
+        }
+        if (pos != s.bis - s.von) {
+            g = q.mitglied + ": Stück mit " + std::to_string(pos) + " statt " + std::to_string(s.bis - s.von) + " Bytes";
+            return false;
+        }
+        return true;
+    };
+    if (st.empty()) return true;
+    if (!lesen(st[0], m->stueck[0], grund)) return false;
+    for (size_t i = 0; i < st.size(); ++i) {
+        std::string gn;
+        bool ok_n = true;
+        std::thread vorlesen;
+        if (i + 1 < st.size()) vorlesen = std::thread([&, i]() { ok_n = lesen(st[i + 1], m->stueck[(i + 1) & 1], gn); });
+        L.tensor_set(t, m->stueck[i & 1], st[i].von, st[i].bis - st[i].von);
+        if (vorlesen.joinable()) vorlesen.join();
+        if (!ok_n) {
+            grund = gn;
+            return false;
+        }
+    }
+    return true;
+}
+
 static void tensor_setzen(ggml_tensor * t, void * ud) {
     auto * m = static_cast<Modell *>(ud);
     const std::string name = t->name;
@@ -606,7 +1094,7 @@ static void tensor_setzen(ggml_tensor * t, void * ud) {
         return;
     }
     const Eintrag & e = it->second;
-    const uint64_t erwartet = e.art == 'E' ? e.bytes * uint64_t(e.n) : e.bytes;
+    const uint64_t erwartet = e.art == 'E' ? e.bytes * uint64_t(e.n) : e.art == 'U' ? e.bytes / 2 * (e.um.f32 ? 4 : 2) : e.bytes;   // S: Summe
     if (erwartet != n) {
         m->fehler += (m->fehler.empty() ? "" : "; ") +
                      ("Tensor " + name + ": ggml erwartet " + std::to_string(n) + " Bytes, der Plan nennt " + std::to_string(erwartet));
@@ -635,6 +1123,53 @@ static void tensor_setzen(ggml_tensor * t, void * ud) {
     }
     const bool host = t->buffer && t->data && L.buffer_is_host(t->buffer);
     double t0 = jetzt_s();
+    if (e.art == 'S') {   // Fassung 16: Teile nacheinander; Host direkt nach t->data, Karte in Stücken bis STUECK (Doppelpuffer)
+        std::string g;
+        if (!geteilt_setzen(m, t, e, host, g)) {
+            m->fehler = name + ": " + g;
+            return;
+        }
+        const double d = jetzt_s() - t0;
+        m->lese_t_s += d;
+        m->lese_s += d;
+        m->bytes_t += n;
+        m->bytes_teile += n;
+        if (host) m->bytes_direkt += n;
+        else m->bytes_stueckweise += n;
+        m->bytes += n;
+        m->tensoren++;
+        m->gesetzt.push_back(name);
+        return;
+    }
+    if (e.art == 'U') {   // Fassung 15: Quelle ganz lesen, nativ umformen, in den Tensor schreiben
+        std::vector<uint8_t> quelle(e.bytes), aus;
+        std::string g;
+        if (m->leser_haupt.lesen(e.archiv, e.mitglied, quelle.data(), e.bytes, g) != 0) {
+            m->fehler = name + ": " + g;
+            return;
+        }
+        const double lese_u = jetzt_s() - t0;
+        uint8_t * ziel = host ? static_cast<uint8_t *>(t->data) : nullptr;
+        if (!ziel) {
+            aus.resize(n);
+            ziel = aus.data();
+        }
+        const int64_t zeile = t->ne[1] == 1 && t->ne[2] == 1 && t->ne[3] == 1 ? 1 : t->ne[0];
+        if (!umformen(e.um, zeile, quelle.data(), e.bytes, ziel, n, g)) {
+            m->fehler = name + ": Umformung: " + g;
+            return;
+        }
+        if (!host) L.tensor_set(t, ziel, 0, n);
+        m->lese_t_s += lese_u;
+        m->lese_s += lese_u;
+        m->bytes_t += n;
+        m->setz_s += jetzt_s() - t0 - lese_u;
+        m->bytes_umgeformt += n;
+        m->bytes += n;
+        m->tensoren++;
+        m->gesetzt.push_back(name);
+        return;
+    }
     double lese = 0;   // reine Lesezeit (bei Kartentensoren überlappt mit dem Hochladen)
     std::string grund;
     if (host) {
@@ -791,6 +1326,29 @@ static bool plan_lesen(const char * text, std::unordered_map<std::string, Eintra
             e.archiv = f[2];
             e.mitglied = f[3];
             e.bytes = std::stoull(f[4]);
+        } else if (f[0] == "U" && f.size() == 6) {
+            e.art = 'U';
+            e.archiv = f[2];
+            e.mitglied = f[3];
+            e.bytes = std::stoull(f[4]);   // Bytes der Quelle (BF16)
+            std::string g;
+            if (!umformung_lesen(f[5], e.um, g)) {
+                grund = "Plan Zeile " + std::to_string(nr) + " (" + f[1] + "): " + g;
+                return false;
+            }
+        } else if (f[0] == "S" && f.size() >= 4 && f.size() == 4 + 3 * std::stoull(f[3]) && std::stoull(f[3]) >= 1) {
+            e.art = 'S';
+            e.bytes = std::stoull(f[2]);
+            uint64_t summe = 0;
+            for (size_t i = 4; i + 2 < f.size(); i += 3) {
+                e.teile.push_back({f[i], f[i + 1], std::stoull(f[i + 2])});
+                summe += e.teile.back().bytes;
+            }
+            if (summe != e.bytes) {
+                grund = "Plan Zeile " + std::to_string(nr) + " (" + f[1] + "): Teile ergeben " + std::to_string(summe) + " statt " +
+                        std::to_string(e.bytes) + " Bytes";
+                return false;
+            }
         } else if (f[0] == "E" && f.size() == 6) {
             e.art = 'E';
             e.archiv = f[2];
@@ -820,9 +1378,39 @@ struct Kontext {
     // (Tensor ffn_moe_topk-<s> über cb_eval, llama.cpp ruft ihn je Knoten). Satz: [schicht, n_token, n_used, ids n_token*n_used]
     std::vector<int32_t> spur;
     std::vector<unsigned char> spur_puffer;
+    // Zeitmessung (Fassung 14, u7g_zeit_setzen vor dem Kontext): je Abschnitt des Schedulers (ein Knoten bzw. bis zum nächsten
+    // Grenzknoten) die Zeit vom ersten Nachfragen bis zum Rückruf nach dem Synchronisieren; vor_ns = Lücke seit dem vorigen Abschnitt
+    // (bzw. dem Beginn von llama_decode: Graphbau, Eingaben); ein Satz "<nach>" je llama_decode für den Rest bis zu dessen Ende.
+    int zeit_modus = 0;
+    std::vector<std::string> zeit_grenzen;
+    bool seg_offen = false;
+    int32_t seg_n = 0;
+    std::chrono::steady_clock::time_point seg_start, letztes_ende;
+    std::vector<struct ZeitSatz> zeit;
+    int64_t rueckrufe = 0;
 };
 
+// Satz der Zeitmessung, 160 Byte (Python: ggml.ZEIT_SATZ)
+struct ZeitSatz {
+    int64_t ns;
+    int64_t vor_ns;
+    int32_t op;          // ggml_op des letzten Knotens im Abschnitt; -2 = "<nach>"
+    int32_t n_knoten;    // Knoten im Abschnitt
+    int32_t typ0;        // ggml_type von src[0] (-1 ohne)
+    int32_t frei;
+    uint64_t bytes_src0;
+    uint64_t bytes_dst;
+    int64_t ne_src0[4];
+    int64_t ids_n;       // MUL_MAT_ID: Zahl der gewählten Experten (ne0*ne1 von src[2]), sonst 0
+    char name[48];
+    char op_desc[24];
+};
+static_assert(sizeof(ZeitSatz) == 160, "ZeitSatz 160 Byte");
+
 static std::atomic<int> g_spur_an{0};
+static std::atomic<int> g_zeit_modus{0};
+static std::mutex g_zeit_sperre;
+static std::string g_zeit_grenzen;
 
 // cb_eval: ask -> nur ffn_moe_topk-* anfordern; sonst die Experten-IDs (int32, Zeilen evtl. mit Abstand nb[1]) anhängen
 static bool spur_cb(struct ggml_tensor * t, bool ask, void * nutzer) {
@@ -842,6 +1430,53 @@ static bool spur_cb(struct ggml_tensor * t, bool ask, void * nutzer) {
         const auto * z = reinterpret_cast<const int32_t *>(k->spur_puffer.data() + size_t(r) * t->nb[1]);
         for (int64_t e = 0; e < n_used; ++e) k->spur.push_back(z[e]);
     }
+    return true;
+}
+
+// cb_eval der Zeitmessung (und der Spur): ask -> Abschnitt öffnen, Knoten anfordern (Modus 1 alle, Modus 2 Grenzknoten, Spur topk);
+// sonst Satz schreiben und die Spur bedienen
+static bool zeit_spur_cb(struct ggml_tensor * t, bool ask, void * nutzer) {
+    auto * k = static_cast<Kontext *>(nutzer);
+    const bool spur_knoten = g_spur_an && std::strncmp(t->name, "ffn_moe_topk-", 13) == 0;
+    if (ask) {
+        if (k->zeit_modus > 0) {
+            if (!k->seg_offen) {
+                k->seg_offen = true;
+                k->seg_n = 0;
+                k->seg_start = std::chrono::steady_clock::now();
+            }
+            ++k->seg_n;
+        }
+        bool need = spur_knoten;
+        if (k->zeit_modus == 1) {
+            need = true;
+        } else if (k->zeit_modus == 2) {
+            for (const auto & g : k->zeit_grenzen) {
+                if (std::strncmp(t->name, g.c_str(), g.size()) == 0) need = true;
+            }
+        }
+        return need;
+    }
+    ++k->rueckrufe;
+    if (k->zeit_modus > 0 && k->seg_offen) {
+        const auto jetzt = std::chrono::steady_clock::now();
+        ZeitSatz z{};
+        z.ns = std::chrono::duration_cast<std::chrono::nanoseconds>(jetzt - k->seg_start).count();
+        z.vor_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(k->seg_start - k->letztes_ende).count();
+        z.op = int32_t(t->op);
+        z.n_knoten = k->seg_n;
+        z.typ0 = t->src[0] ? int32_t(t->src[0]->type) : -1;
+        z.bytes_src0 = t->src[0] ? uint64_t(L.nbytes(t->src[0])) : 0;
+        z.bytes_dst = uint64_t(L.nbytes(t));
+        for (int i = 0; i < 4; ++i) z.ne_src0[i] = t->src[0] ? t->src[0]->ne[i] : 0;
+        z.ids_n = (t->op == GGML_OP_MUL_MAT_ID && t->src[2]) ? t->src[2]->ne[0] * t->src[2]->ne[1] : 0;
+        std::snprintf(z.name, sizeof(z.name), "%s", t->name);
+        std::snprintf(z.op_desc, sizeof(z.op_desc), "%s", L.op_desc ? L.op_desc(t) : "?");
+        k->zeit.push_back(z);
+        k->seg_offen = false;
+        k->letztes_ende = std::chrono::steady_clock::now();
+    }
+    if (spur_knoten) return spur_cb(t, false, nutzer);
     return true;
 }
 
@@ -870,7 +1505,31 @@ U7G_EXPORT const char * u7g_fehler() {
     return g_fehler.c_str();
 }
 
-U7G_EXPORT int u7g_fassung() { return 13; }
+U7G_EXPORT int u7g_fassung() { return 16; }
+
+// Gegenprobe der Umformung (Fassung 15): dieselbe Funktion wie beim Laden; 0 = gut, -1 Umformung ungültig, -2 Größen
+U7G_EXPORT int u7g_umformen(const char * umformung, int64_t zeile, const uint8_t * quelle, uint64_t quelle_bytes, uint8_t * ziel,
+                            uint64_t ziel_bytes) {
+    Umformung u;
+    std::string grund;
+    if (!umformung_lesen(umformung ? umformung : "", u, grund)) {
+        fehler_setzen(grund);
+        return -1;
+    }
+    if (!umformen(u, zeile, quelle, quelle_bytes, ziel, ziel_bytes, grund)) {
+        fehler_setzen(grund);
+        return -2;
+    }
+    return 0;
+}
+
+// Zeitmessung für die folgenden Kontexte (Fassung 14): modus 0 aus (Vorgabe, kein Rückruf), 1 je Knoten, 2 nur an Grenzknoten
+// (grenzen: Namensanfänge durch Komma). Wie die Spur teilt sie den Graphen (Synchronisieren je Abschnitt) -- nur für Messläufe.
+U7G_EXPORT void u7g_zeit_setzen(int modus, const char * grenzen) {
+    std::lock_guard<std::mutex> l(g_zeit_sperre);
+    g_zeit_modus = (modus == 1 || modus == 2) ? modus : 0;
+    g_zeit_grenzen = grenzen ? grenzen : "";
+}
 
 // Routing-Spur für die folgenden Kontexte an/aus (Fassung 6). Kostet Tempo (cb_eval teilt den Graphen, keine CUDA-Graphen) --
 // nur für Spurläufe ( gchunk-Beam-Kurve), nie für Tempomessungen.
@@ -883,9 +1542,12 @@ U7G_EXPORT int u7g_ladezeiten(int64_t modell, double * aus, int n) {
     auto * m = reinterpret_cast<Modell *>(modell);
     // Fassung 8 (P1): dazu Bytes direkt in Host-Puffer gelesen und Bytes stückweise über die gepinnten Stücke zur Karte
     // Fassung 9 (P2): dazu Bytes im Datei-Abbild
-    const double w[9] = {m->lese_t_s, m->lese_e_s, double(m->bytes_t), double(m->bytes_e), m->lese_s, m->setz_s,
-                         double(m->bytes_direkt), double(m->bytes_stueckweise), double(m->bytes_abbild)};
-    const int k = std::min(n, 9);
+    // Fassung 15: dazu Bytes umgeformter Tensoren (Planzeile U)
+    // Fassung 16: dazu Bytes der Planzeilen S, Teil für Teil kopiert, und Zahl der S-Tensoren als Teilansicht
+    const double w[12] = {m->lese_t_s, m->lese_e_s, double(m->bytes_t), double(m->bytes_e), m->lese_s, m->setz_s,
+                          double(m->bytes_direkt), double(m->bytes_stueckweise), double(m->bytes_abbild), double(m->bytes_umgeformt),
+                          double(m->bytes_teile), double(m->tensoren_teilansicht)};
+    const int k = std::min(n, 12);
     for (int i = 0; i < k; ++i) aus[i] = w[i];
     return k;
 }
@@ -953,6 +1615,7 @@ U7G_EXPORT int u7g_oeffnen(const char * llama_ordner, const char * udisco_biblio
     L.cpu_buffer_from_ptr = reinterpret_cast<decltype(L.cpu_buffer_from_ptr)>(L.sym("ggml_backend_cpu_buffer_from_ptr"));
     L.moe_cache_get_stats = reinterpret_cast<decltype(L.moe_cache_get_stats)>(L.sym("llama_moe_cache_get_stats"));   // ohne Patch 6: nullptr
     L.moe_cache_get_reader_stats = reinterpret_cast<decltype(L.moe_cache_get_reader_stats)>(L.sym("llama_moe_cache_get_reader_stats"));   // ohne Patch 9: nullptr
+    L.op_desc = reinterpret_cast<decltype(L.op_desc)>(L.sym("ggml_op_desc"));   // Fassung 14, Zeitmessung
     L.dev_backend_reg = reinterpret_cast<decltype(L.dev_backend_reg)>(L.sym("ggml_backend_dev_backend_reg"));
     L.add_user_mapping = reinterpret_cast<decltype(L.add_user_mapping)>(L.sym("llama_model_add_user_mapping"));   // ohne Patch 8: nullptr
     L.reg_get_proc_address = reinterpret_cast<decltype(L.reg_get_proc_address)>(L.sym("ggml_backend_reg_get_proc_address"));
@@ -1281,8 +1944,18 @@ U7G_EXPORT int64_t u7g_kontext_ex(int64_t modell, int n_ctx, int n_batch, int fa
     }
     auto * k = new Kontext();
     k->modell = m;
-    if (g_spur_an) {
-        cp.cb_eval = spur_cb;
+    int zeit_modus = 0;
+    {
+        std::lock_guard<std::mutex> l(g_zeit_sperre);
+        zeit_modus = g_zeit_modus.load();
+        std::stringstream ss(g_zeit_grenzen);
+        for (std::string g; std::getline(ss, g, ',');) {
+            if (!g.empty()) k->zeit_grenzen.push_back(g);
+        }
+    }
+    k->zeit_modus = zeit_modus;
+    if (g_spur_an || zeit_modus > 0) {
+        cp.cb_eval = zeit_spur_cb;
         cp.cb_eval_user_data = k;
     }
     const int64_t cache_mib = g_moe_cache_mib.load();
@@ -1392,6 +2065,23 @@ U7G_EXPORT int u7g_leser_zaehler(int64_t kontext, uint64_t * aus) {
     return 0;
 }
 
+// Zeitmessung lesen (Fassung 14): Zahl der Sätze (aus nullptr) bzw. kopiert höchstens n Sätze à 160 Byte
+U7G_EXPORT int64_t u7g_zeit_lesen(int64_t kontext, void * aus, int64_t n) {
+    auto * k = reinterpret_cast<Kontext *>(kontext);
+    if (!k) return -1;
+    const int64_t g = int64_t(k->zeit.size());
+    if (aus) std::memcpy(aus, k->zeit.data(), size_t(std::min(g, n)) * sizeof(ZeitSatz));
+    return g;
+}
+U7G_EXPORT void u7g_zeit_leeren(int64_t kontext) {
+    if (auto * k = reinterpret_cast<Kontext *>(kontext)) k->zeit.clear();
+}
+// Rückrufe nach dem Rechnen (ask = false) seit dem Anlegen des Kontexts: 0, solange weder Spur noch Zeitmessung an ist
+U7G_EXPORT int64_t u7g_zeit_rueckrufe(int64_t kontext) {
+    auto * k = reinterpret_cast<Kontext *>(kontext);
+    return k ? k->rueckrufe : -1;
+}
+
 U7G_EXPORT void u7g_kontext_freigeben(int64_t kontext) {
     auto * k = reinterpret_cast<Kontext *>(kontext);
     if (!k) return;
@@ -1402,7 +2092,23 @@ U7G_EXPORT void u7g_kontext_freigeben(int64_t kontext) {
 static int dekodieren(Kontext * k, llama_token * ids, int n) {
     for (int i = 0; i < n; i += k->n_batch) {   // Stücke höchstens n_batch (sonst bricht llama_decode bei langen Prompts ab)
         llama_batch b = L.batch_get_one(ids + i, std::min(k->n_batch, n - i));
+        if (k->zeit_modus > 0) {
+            k->seg_offen = false;
+            k->letztes_ende = std::chrono::steady_clock::now();
+        }
         int r = L.decode(k->ctx, b);
+        if (k->zeit_modus > 0) {   // Rest nach dem letzten Abschnitt bis zum Ende von llama_decode
+            ZeitSatz z{};
+            const auto jetzt = std::chrono::steady_clock::now();
+            z.ns = std::chrono::duration_cast<std::chrono::nanoseconds>(jetzt - k->letztes_ende).count();
+            z.op = -2;
+            z.n_knoten = k->seg_offen ? k->seg_n : 0;
+            z.typ0 = -1;
+            std::snprintf(z.name, sizeof(z.name), "<nach>");
+            std::snprintf(z.op_desc, sizeof(z.op_desc), "<nach>");
+            k->zeit.push_back(z);
+            k->seg_offen = false;
+        }
         if (r != 0) {
             fehler_setzen("llama_decode: " + std::to_string(r));
             return -1;

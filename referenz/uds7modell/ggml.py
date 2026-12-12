@@ -50,7 +50,9 @@ KOPF_ARCHIV = "ggml-kopf.uds7"
 KOPF_INFO = "ggml_kopf.json"
 HOST_NAMEN = {"win32": "uds7_ggml.dll", "darwin": "libuds7_ggml.dylib"}
 HOST_SONST = "libuds7_ggml.so"
-HOST_FASSUNG = 13
+HOST_FASSUNG = 16
+#: erste Host-Fassung mit Plan-Zeile S (Tensor aus Teilarchiven, Repository 0.2); bis dahin lehnt `plan` ein geteiltes Modell ab
+HOST_FASSUNG_TEILE = 16
 SPEC_NAMEN = {"win32": "uds7_spec.dll", "darwin": "libuds7_spec.dylib"}
 SPEC_SONST = "libuds7_spec.so"
 SPEC_FASSUNG = 2
@@ -142,9 +144,18 @@ def kopf_tabelle(kopf: bytes) -> list[dict[str, Any]]:
 
 
 def _soll(m: A.Uds7Modell) -> dict[str, dict[str, Any]]:
-    """Was das Manifest je GGUF-Tensor erwartet: dtype, Form, Bytes und Herkunft (Tensorarchiv oder Expertenrolle einer Schicht)."""
+    """Was das Manifest je GGUF-Tensor erwartet: dtype, Form, Bytes und Herkunft (Tensorarchiv oder Expertenrolle einer Schicht).
+    Modelle aus safetensors: die Abbildung `ggml_hf.eintraege` (Namen, Typen, Umformungen wie convert_hf_to_gguf)."""
+    from uds7modell import ggml_hf
+
+    if ggml_hf.ist_hf(m):
+        return ggml_hf.eintraege(m)
     soll: dict[str, dict[str, Any]] = {}
     for e in m.manifest["tensoren"]:
+        if "teile" in e:   # Repository 0.2: in Teilarchiven (Byte-Bereiche nacheinander), Host-Zeile S
+            soll[e["name"]] = {"dtype": e["dtype"], "form": list(e["form"]), "bytes": int(e["bytes"]), "art": "S",
+                               "teile": [{"archiv": t["archiv"], "mitglied": t["mitglied"], "bytes": int(t["bytes"])} for t in e["teile"]]}
+            continue
         soll[e["name"]] = {"dtype": e["dtype"], "form": list(e["form"]), "bytes": int(e["bytes"]), "art": "T", "archiv": e["archiv"],
                            "mitglied": e["mitglied"]}
     for s in m.schichten_mit_experten():
@@ -236,13 +247,29 @@ def kopf_laden(m: A.Uds7Modell, pfad: Path | str | None = None) -> tuple[bytes, 
     return kopf, {**herkunft, "bytes": len(kopf), "sha256": A.sha(kopf), **tabelle_pruefen(m, kopf)}
 
 
-def plan(m: A.Uds7Modell) -> str:
-    """Plan für den Host: je GGUF-Tensor eine Zeile (Tabulator) -- `T name archiv mitglied bytes` bzw. `E name archiv rolle n bytes`."""
+def plan(m: A.Uds7Modell, host_fassung: int = HOST_FASSUNG) -> str:
+    """Plan für den Host: je GGUF-Tensor eine Zeile (Tabulator) -- `T name archiv mitglied bytes`, `E name archiv rolle n bytes`,
+    (Fassung 15) `U name archiv mitglied bytes_quelle umformung` bzw. (Fassung 16) für einen geteilten Tensor `S name bytes k` und
+    dahinter k-mal `archiv mitglied bytes` (Teile nacheinander). Ein Modell mit Teilen und ein älterer Host: Uds7ModellFehler statt
+    eines Plans, den der Host ablehnt."""
+    soll = _soll(m)
+    geteilt = sorted(n for n, e in soll.items() if e["art"] == "S")
+    if geteilt and int(host_fassung) < HOST_FASSUNG_TEILE:
+        raise Uds7ModellFehler(f"{m.name}: {len(geteilt)} Tensoren in Teilarchiven (etwa {geteilt[0]}) -- der Rechenweg ggml braucht "
+                               f"Host-Fassung {HOST_FASSUNG_TEILE}, vorhanden {host_fassung}")
     zeilen = []
-    for name, e in sorted(_soll(m).items()):
+    for name, e in sorted(soll.items()):
+        if e["art"] == "S":
+            felder = ["S", name, str(e["bytes"]), str(len(e["teile"]))]
+            for t in e["teile"]:
+                felder += [str(m.ordner / t["archiv"]), t["mitglied"], str(t["bytes"])]
+            zeilen.append("\t".join(felder))
+            continue
         pfad = str(m.ordner / e["archiv"])
         if e["art"] == "T":
             zeilen.append(f"T\t{name}\t{pfad}\t{e['mitglied']}\t{e['bytes']}")
+        elif e["art"] == "U":   # Fassung 15: umgeformt (BF16-Quelle, Umformung nativ im Host)
+            zeilen.append(f"U\t{name}\t{pfad}\t{e['mitglied']}\t{e['bytes_quelle']}\t{e['op']}")
         else:
             zeilen.append(f"E\t{name}\t{pfad}\t{e['rolle']}\t{e['n']}\t{e['je']}")
     return "\n".join(zeilen) + "\n"
@@ -328,7 +355,7 @@ def experten_schichten(m: A.Uds7Modell) -> dict[int, int]:
 
 def _soll_schicht(m: A.Uds7Modell, s: int) -> list[dict[str, Any]]:
     abl = m.ablage(s)
-    return [{"bytes": abl.roh_bytes[i] * abl.n} for i in range(len(A.ROLLEN))]
+    return [{"bytes": abl.bytes_je_rolle[i] * abl.n} for i in range(len(A.ROLLEN))]
 
 
 # --- Host -------------------------------------------------------------------------------------------------------------------------
@@ -387,7 +414,10 @@ def host(pfad: str | os.PathLike[str] | None = None, llama_ordner: str | os.Path
                                   ("u7g_vokabel_modell", P, [I64]), ("u7g_vokabel_freigeben", None, [I64]),
                                   ("u7g_moe_cache_setzen", None, [I64, I64]), ("u7g_moe_cache_zaehler", c.c_int, [I64, U64P]),
                                   ("u7g_abbild_gepinnt", c.c_int, [I64, U64P]), ("u7g_ring", c.c_int, [I64, U64P]),
-                                  ("u7g_leser_zaehler", c.c_int, [I64, U64P])):
+                                  ("u7g_leser_zaehler", c.c_int, [I64, U64P]),
+                                  ("u7g_zeit_setzen", None, [c.c_int, c.c_char_p]), ("u7g_zeit_lesen", I64, [I64, P, I64]),
+                                  ("u7g_zeit_leeren", None, [I64]), ("u7g_zeit_rueckrufe", I64, [I64]),
+                                  ("u7g_umformen", c.c_int, [c.c_char_p, I64, P, c.c_uint64, P, c.c_uint64])):
             f = getattr(lib, name)
             f.restype, f.argtypes = rueck, args
         if lib.u7g_fassung() != HOST_FASSUNG:
@@ -448,16 +478,90 @@ def karten(lib: Any) -> list[tuple[int, int]]:
     return [(int(frei[i]), int(ges[i])) for i in range(max(0, n))]
 
 
-def cpu_moe_waehlen(m: A.Uds7Modell, kopf_bytes_gesamt: int, frei: int, reserve_gb: float = RESERVE_GB) -> int:
-    """Wie viele Schichten (von vorn) ihre Experten im RAM halten, damit Modell und Reserve auf die Karte passen (wie --n-cpu-moe)."""
-    je = experten_schichten(m)
-    bedarf = kopf_bytes_gesamt + int(reserve_gb * 1e9)
+#: Gerätearten des Rechenwegs: die Karte wählt der Host geräteneutral als n-te GPU von ggml,
+#: die Art bestimmt das Backend im Ordner von llama.cpp (ggml-cuda bzw. ggml-vulkan); cpu = Gegenprobe ohne sichtbare Karte
+GERAETE = ("cuda", "vulkan", "cpu")
+
+
+def geraet_lesen(geraet: Any) -> tuple[str, int | None]:
+    """'cuda', 'cuda:N', 'vulkan', 'vulkan:N' oder 'cpu' -> (Art, Kartenindex; None für cpu); sonst Uds7ModellFehler."""
+    g = str(geraet or "")
+    art, _, nr = g.partition(":")
+    if art not in GERAETE or (art == "cpu" and nr) or (nr and not nr.isdecimal()):
+        raise Uds7ModellFehler(f"Rechenweg ggml: Gerät {g!r} -- unterstützt sind cuda[:N], vulkan[:N] und cpu")
+    return art, (None if art == "cpu" else int(nr or 0))
+
+
+def backend_pruefen(art: str, ordner: str | os.PathLike[str]) -> None:
+    """Für eine Vulkan-Karte muss der Ordner von llama.cpp ggml-vulkan mitbringen und darf kein ggml-cuda enthalten (sonst wäre die
+    n-te GPU je nach Ladefolge eine andere Art); cuda und cpu prüfen hier nichts (cpu: `cpu_pruefen` nach dem Öffnen)."""
+    if art != "vulkan":
+        return
+    namen = {p.name.lower() for p in Path(ordner).iterdir()}
+
+    def da(backend: str) -> bool:
+        return f"{backend}.dll" in namen or f"lib{backend}.so" in namen or f"lib{backend}.dylib" in namen
+
+    if not da("ggml-vulkan"):
+        raise Uds7ModellFehler(f"Rechenweg ggml: Gerät vulkan, aber im Ordner {ordner} fehlt ggml-vulkan")
+    if da("ggml-cuda"):
+        raise Uds7ModellFehler(f"Rechenweg ggml: Gerät vulkan, aber der Ordner {ordner} bringt auch ggml-cuda mit -- getrennte Ordner nehmen")
+
+
+def cpu_pruefen(karten_liste: Sequence[tuple[int, int]]) -> None:
+    """Der Host legt alle Schichten auf die erste GPU (n_gpu_layers -1); die CPU rechnet nur, wenn ggml keine Karte sieht."""
+    if karten_liste:
+        raise Uds7ModellFehler(f"Rechenweg ggml: Gerät cpu nur ohne sichtbare Karte (ggml sieht {len(karten_liste)} GPU) -- etwa "
+                               "CUDA_VISIBLE_DEVICES=-1 oder ein Ordner von llama.cpp ohne GPU-Backend")
+
+
+#: Eingabe-Einbettungen (GET_ROWS): llama.cpp hält sie im RAM, sie zählen nicht zum Kartenbedarf. Gemessen am 11.12.2026 (qwen4 Q4_K_M,
+#: cpu_moe 13): CUDA0-Modellpuffer 14.086,24 MiB, nachgerechnet aus den Tensorgrößen ohne diese beiden und ohne nextn-Schicht 14.770.472.448 B
+HOST_EINGABE = ("token_embd.weight", "per_layer_token_embd.weight")
+
+
+def nextn_ab(md: dict[str, Any]) -> int | None:
+    """Erste nextn-/MTP-Schicht laut GGUF-Metadaten (block_count - nextn_predict_layers), None ohne nextn-Schicht."""
+    arch = md.get("general.architecture")
+    n = int(md.get(f"{arch}.nextn_predict_layers") or 0) if arch else 0
+    return int(md[f"{arch}.block_count"]) - n if n > 0 and f"{arch}.block_count" in md else None
+
+
+def karten_bedarf(groessen: dict[str, int], *, mtp_ab: int | None = None, mtp_geladen: bool = False,
+                  mtp_ram: bool = False) -> tuple[int, dict[int, int]]:
+    """Kartenbytes aus den Tensorgrößen: (Bytes ohne die Experten der Stammschichten, Expertenbytes je Stammschicht).
+
+    Ohne Kartenbedarf bleiben die Eingabe-Einbettungen (`HOST_EINGABE`) und die Schichten ab `mtp_ab`, wenn die MTP-Schicht nicht
+    geladen wird (llama.cpp überspringt sie dann); geladen mit `mtp_ram` liegen ihre Experten im RAM (Schalter Bit 2)."""
+    fest, je = 0, {}
+    for name, b in groessen.items():
+        if name in HOST_EINGABE:
+            continue
+        s = int(name.split(".")[1]) if name.startswith("blk.") else None
+        exps = name.endswith("_exps.weight")
+        if s is not None and mtp_ab is not None and s >= mtp_ab:
+            if mtp_geladen and not (exps and mtp_ram):
+                fest += int(b)
+        elif s is not None and exps:
+            je[s] = je.get(s, 0) + int(b)
+        else:
+            fest += int(b)
+    return fest, je
+
+
+def cpu_moe_waehlen(groessen: dict[str, int], frei: int, reserve_gb: float = RESERVE_GB, *, mtp_ab: int | None = None,
+                    mtp_geladen: bool = False, mtp_ram: bool = False) -> int:
+    """Wie viele Schichten (von vorn) ihre Experten im RAM halten, damit Tensoren und Reserve in den freien Kartenspeicher `frei`
+    passen (wie --n-cpu-moe). Gerechnet aus den Tensorgrößen (`karten_bedarf`), kein fester Wert je Modell; passt selbst mit allen
+    Experten im RAM nichts, ist die Wahl alle Stammschichten."""
+    fest, je = karten_bedarf(groessen, mtp_ab=mtp_ab, mtp_geladen=mtp_geladen, mtp_ram=mtp_ram)
+    bedarf = fest + sum(je.values()) + int(reserve_gb * 1e9)
     n = 0
     for s in sorted(je):
         if bedarf <= frei:
             break
         bedarf -= je[s]
-        n += 1
+        n = s + 1
     return n
 
 
@@ -588,6 +692,20 @@ class GgmlModell:
         return {"ids": [int(t) for t in aus[:n]], "prompt_s": float(werte[0]), "erzeugen_s": float(werte[1]),
                 "entworfen": int(werte[2]), "angenommen": int(werte[3]), "pruefschritte": k,
                 "annahme_je_schritt": [int(x) for x in annahme[:k]], "entwurf_je_schritt": [int(x) for x in entwurf[:k]]}
+
+    def zeit(self, leeren: bool = True) -> list[dict[str, Any]]:
+        """Sätze der Zeitmessung seit dem letzten Leeren (Tempo ggml_zeit, Host Fassung 14), siehe `zeit_saetze_lesen`."""
+        n = int(self.lib.u7g_zeit_lesen(self.kontext, None, 0))
+        roh = np.zeros(max(0, n), dtype=ZEIT_SATZ)
+        if n > 0:
+            self.lib.u7g_zeit_lesen(self.kontext, roh.ctypes.data, n)
+        if leeren:
+            self.lib.u7g_zeit_leeren(self.kontext)
+        return zeit_saetze_lesen(roh.tobytes())
+
+    def zeit_rueckrufe(self) -> int:
+        """Rückrufe des Schedulers nach dem Rechnen seit dem Anlegen des Kontexts (0, solange weder Spur noch Zeitmessung an ist)."""
+        return int(self.lib.u7g_zeit_rueckrufe(self.kontext))
 
     def spur(self, leeren: bool = True) -> list[dict[str, Any]]:
         """Routing-Spur seit dem letzten Leeren (Tempo ggml_spur): je Rechenschritt und Schicht {schicht, ids [n_token, n_used]}."""
@@ -836,7 +954,10 @@ def moe_quelle(wahl: Any, eintraege: Iterable[dict[str, Any]], ram_schichten: in
         raise Uds7ModellFehler(f"ggml_moe_quelle {wahl!r}: None, {' oder '.join(MOE_QUELLEN)}")
     exps = [e for e in eintraege if str(e.get("name", "")).startswith("blk.") and str(e["name"]).endswith("_exps.weight")
             and int(str(e["name"]).split(".")[1]) < int(ram_schichten)]
-    gepackt = sorted(str(e["name"]) for e in exps if (e.get("ablage") or {}).get("art") != ABLAGE_ROH)
+    # geteilt (Teilarchive): ab Host-Fassung 16 als Teilansichten nacheinander abgebildet -- nur wenn jeder Teil an 64 KiB ausgerichtet
+    # liegt (`ablage.ausgerichtet` vom Konverter), sonst zählt er wie gepackt
+    gepackt = sorted(str(e["name"]) for e in exps if (e.get("ablage") or {}).get("art") != ABLAGE_ROH
+                     or ("teile" in e and not (e.get("ablage") or {}).get("ausgerichtet")))
     if wahl is None:
         return "gepinnt", gepackt
     if wahl != "gepinnt" and (gepackt or not exps):
@@ -856,6 +977,103 @@ def moe_cache_zaehler_lesen(werte: Sequence[int]) -> dict[str, Any]:
             "cache_bytes": w[8]}
 
 
+#: Satz der Zeitmessung von Host Fassung 14 (160 Byte, wie struct ZeitSatz in uds7_ggml.cpp)
+ZEIT_SATZ = np.dtype([("ns", "<i8"), ("vor_ns", "<i8"), ("op", "<i4"), ("n_knoten", "<i4"), ("typ0", "<i4"), ("frei", "<i4"),
+                      ("bytes_src0", "<u8"), ("bytes_dst", "<u8"), ("ne_src0", "<i8", (4,)), ("ids_n", "<i8"), ("name", "S48"),
+                      ("op_desc", "S24")])
+ZEIT_MODI = {"knoten": 1, "grenzen": 2}
+#: Knoten ohne Kernel (ggml-cuda überspringt sie): ihre Abschnittszeit ist die Grundlast je Abschnitt (Nachfragen, Synchronisieren)
+ZEIT_OHNE_KERNEL = ("VIEW", "RESHAPE", "PERMUTE", "TRANSPOSE", "NONE")
+
+
+def zeit_modus(tempo: dict[str, Any]) -> tuple[int, str]:
+    """Tempo ggml_zeit (None = aus, 'knoten', 'grenzen') und ggml_zeit_grenzen (Namensanfänge) -> (modus, grenzen für den Host)."""
+    w = tempo.get("ggml_zeit")
+    if w is None:
+        return 0, ""
+    if not isinstance(w, str) or w not in ZEIT_MODI:
+        raise Uds7ModellFehler(f"ggml_zeit {w!r}: erlaubt None, 'knoten', 'grenzen'")
+    if w == "knoten":
+        return 1, ""
+    g = tempo.get("ggml_zeit_grenzen") or []
+    if not g or any((not isinstance(x, str)) or (not x) or "," in x for x in g):
+        raise Uds7ModellFehler("ggml_zeit 'grenzen' braucht ggml_zeit_grenzen: Liste nicht leerer Namensanfänge ohne Komma")
+    return 2, ",".join(g)
+
+
+def zeit_saetze_lesen(roh: bytes) -> list[dict[str, Any]]:
+    """Rohe Sätze (je 160 Byte) als Liste von Wörterbüchern."""
+    if len(roh) % ZEIT_SATZ.itemsize:
+        raise Uds7ModellFehler(f"Zeitmessung: {len(roh)} Byte sind kein Vielfaches von {ZEIT_SATZ.itemsize}")
+    a = np.frombuffer(roh, dtype=ZEIT_SATZ)
+    return [{"ns": int(x["ns"]), "vor_ns": int(x["vor_ns"]), "op": int(x["op"]), "n_knoten": int(x["n_knoten"]),
+             "op_desc": x["op_desc"].decode("utf-8", "replace"), "name": x["name"].decode("utf-8", "replace"),
+             "bytes_src0": int(x["bytes_src0"]), "bytes_dst": int(x["bytes_dst"]), "ne_src0": [int(v) for v in x["ne_src0"]],
+             "ids_n": int(x["ids_n"])} for x in a]
+
+
+def _zeit_bytes(s: dict[str, Any]) -> int | None:
+    """Gelesene Gewichtsbytes, wo bestimmbar: MUL_MAT_ID nur die gewählten Experten, MUL_MAT die Matrix, GET_ROWS die Zeilen."""
+    if s["op_desc"] == "MUL_MAT_ID" and s["ne_src0"][2] > 0:
+        return s["bytes_src0"] // s["ne_src0"][2] * s["ids_n"]
+    if s["op_desc"] == "MUL_MAT":
+        return s["bytes_src0"]
+    if s["op_desc"] == "GET_ROWS":
+        return s["bytes_dst"]
+    return None
+
+
+def zeit_auswerten(saetze: Sequence[dict[str, Any]], *, schritte: int) -> dict[str, Any]:
+    """Zeitmessung je Op-Typ und je Schicht, je Rechenschritt (Token): ms, Anteil an der Summe der Abschnitte, netto ohne Grundlast
+    (Median der Abschnitte ohne Kernel), Bytes und GB/s, wo bestimmbar. Schicht aus dem Namenssuffix -<n>, sonst die des Vorgängers
+    („vorne“ vor der ersten); „<nach>“ (Rest von llama_decode) ohne Schicht. Lücken = Zeit zwischen den Abschnitten."""
+    import re
+    import statistics
+
+    if schritte <= 0:
+        raise Uds7ModellFehler("zeit_auswerten: schritte > 0")
+    grund = [s["ns"] for s in saetze if s["op_desc"] in ZEIT_OHNE_KERNEL and s["n_knoten"] == 1]
+    g = int(statistics.median(grund)) if grund else 0
+    summe_ns = sum(s["ns"] for s in saetze) or 1
+    je_op: dict[str, dict[str, Any]] = {}
+    je_schicht: dict[str, dict[str, Any]] = {}
+    schicht = "vorne"
+    for s in saetze:
+        d = s["op_desc"]
+        e = je_op.setdefault(d, {"anzahl": 0, "ns": 0, "netto_ns": 0, "bytes": 0, "bytes_bekannt": True})
+        e["anzahl"] += 1
+        e["ns"] += s["ns"]
+        e["netto_ns"] += 0 if d in ZEIT_OHNE_KERNEL else (s["ns"] if s["op"] < 0 else max(0, s["ns"] - g))
+        b = _zeit_bytes(s)
+        if b is None:
+            e["bytes_bekannt"] = False
+        else:
+            e["bytes"] += b
+        if s["op"] < 0:
+            continue
+        m = re.search(r"-(\d+)(?:\s|$)", s["name"])
+        if m:
+            schicht = m.group(1)
+        z = je_schicht.setdefault(schicht, {"anzahl": 0, "ns": 0, "netto_ns": 0})
+        z["anzahl"] += 1
+        z["ns"] += s["ns"]
+        z["netto_ns"] += 0 if d in ZEIT_OHNE_KERNEL else max(0, s["ns"] - g)
+    ms = lambda ns: ns / 1e6 / schritte   # noqa: E731
+    aus_op = {}
+    for d, e in sorted(je_op.items(), key=lambda kv: -kv[1]["ns"]):
+        r = {"anzahl": e["anzahl"], "ms_je_token": round(ms(e["ns"]), 6), "netto_ms_je_token": round(ms(e["netto_ns"]), 6),
+             "anteil": e["ns"] / summe_ns}
+        if e["bytes_bekannt"] and e["bytes"]:
+            r["bytes_je_token"] = e["bytes"] // schritte
+            r["gb_je_s_netto"] = round(e["bytes"] / e["netto_ns"], 3) if e["netto_ns"] else None
+        aus_op[d] = r
+    aus_schicht = {k: {"anzahl": v["anzahl"], "ms_je_token": round(ms(v["ns"]), 6), "netto_ms_je_token": round(ms(v["netto_ns"]), 6)}
+                   for k, v in je_schicht.items()}
+    luecken = sum(s["vor_ns"] for s in saetze)
+    return {"schritte": schritte, "saetze": len(saetze), "grundlast_ns": g, "je_op": aus_op, "je_schicht": aus_schicht,
+            "luecken_ms_je_token": round(ms(luecken), 6), "summe_ms_je_token": round(ms(sum(s["ns"] for s in saetze) + luecken), 6)}
+
+
 def leser_zaehler_lesen(werte: Sequence[int]) -> dict[str, Any]:
     """Die elf Zähler von `u7g_leser_zaehler` (C2c): Leser des Expertencaches und Host-Suche, Zeiten in ms."""
     w = [int(x) for x in werte]
@@ -865,16 +1083,17 @@ def leser_zaehler_lesen(werte: Sequence[int]) -> dict[str, Any]:
 
 
 def laden(ordner: Path | str, *, geraet: Any = "cpu", tempo: dict[str, Any]) -> GgmlModell:
-    """Modell über den Host laden: Kopf (geprüft), Plan, Tensoren aus UDS7 direkt in die ggml-Puffer, Kontext."""
+    """Modell über den Host laden: Kopf (geprüft), Plan, Tensoren aus UDS7 direkt in die ggml-Puffer, Kontext. `geraet`: cuda[:N],
+    vulkan[:N] (Ordner von llama.cpp mit ggml-vulkan, ohne ggml-cuda) oder cpu (nur wenn ggml keine Karte sieht), `geraet_lesen`."""
     from uds7modell import lader
 
     t0 = time.perf_counter()
     ram_phasen = [ram_probe("vor_laden")]
     geraet = str(geraet)
-    if not geraet.startswith("cuda"):
-        raise Uds7ModellFehler(f"Rechenweg ggml: Gerät {geraet} -- unterstützt ist eine CUDA-Karte (cuda oder cuda:N)")
-    karte = int(geraet.split(":")[1]) if ":" in geraet else 0
+    art, nr = geraet_lesen(geraet)
+    karte = nr or 0
     lib = host(tempo.get("ggml_host"), tempo.get("ggml_ordner"))
+    backend_pruefen(art, lib._llama)
     modell = A.Uds7Modell(ordner)
     handle = kontext = spek_handle = 0
     mtp = mtp_info = spek = None
@@ -903,10 +1122,16 @@ def laden(ordner: Path | str, *, geraet: Any = "cpu", tempo: dict[str, Any]) -> 
                         "experten_im_ram": bool(tempo.get("ggml_mtp_ram")), "kopf_gesamt_bytes": len(kopf), "kopf_gesamt_sha256": A.sha(kopf)}
             spek = spek_bibliothek(lib, tempo.get("ggml_spec"))
         k = karten(lib)
-        if karte >= len(k):
+        if art == "cpu":
+            cpu_pruefen(k)
+        elif karte >= len(k):
             raise Uds7ModellFehler(f"Rechenweg ggml: Karte {karte} nicht vorhanden (ggml sieht {len(k)} GPU)")
         cache_mib, cache_reserve = moe_cache_vorgabe(tempo)
+        if art == "cpu" and cache_mib:
+            raise Uds7ModellFehler("Rechenweg ggml: Expertencache (ggml_moe_cache) braucht eine Karte, Gerät cpu")
         cpu_moe = tempo.get("ggml_cpu_moe")
+        if art == "cpu" and cpu_moe is None:   # ohne Karte liegt ohnehin alles im RAM
+            cpu_moe = 0
         quelle = None
         if cache_mib:   # Fassung 10: Experten aller Stammschichten gepinnt im RAM, die Karte rechnet sie aus ihrem Cache
             if cpu_moe is None:
@@ -914,10 +1139,14 @@ def laden(ordner: Path | str, *, geraet: Any = "cpu", tempo: dict[str, Any]) -> 
             # Fassung 11 (C2): Fehlgriffe direkt aus dem an Ort und Stelle gepinnten Datei-Abbild (Bit 5) oder wie C1 (Bit 4)
             quelle, _ = moe_quelle(tempo.get("ggml_moe_quelle"), modell.manifest["tensoren"], int(cpu_moe))
             schalter |= MOE_SCHALTER[quelle]
-        if cpu_moe is None:
-            mtp_bytes = int(mtp_info["tensor_bytes"]) if mtp_info and not tempo.get("ggml_mtp_ram") else 0
-            cpu_moe = cpu_moe_waehlen(modell, int(kopf_info["tensor_bytes"]) + mtp_bytes, k[karte][0],
-                                      float(tempo.get("ggml_reserve_gb") or reserve_gb(int(tempo.get("ggml_batch") or BATCH))))
+        if cpu_moe is None:   # aus den Tensorgrößen und dem freien Kartenspeicher (11.12.2026: vorher 0 bei Modellen ohne Expertenablage)
+            groessen = {n: int(e["bytes"]) for n, e in _soll(modell).items()}
+            if mtp is not None:
+                groessen.update({n: int(e["bytes"]) for n, e in _soll(mtp).items() if n.startswith("blk.") and int(n.split(".")[1]) >= mtp_schicht})
+            ab = mtp_info["schicht"] if mtp_info else nextn_ab(gguf_metadaten(modell))
+            cpu_moe = cpu_moe_waehlen(groessen, k[karte][0],
+                                      float(tempo.get("ggml_reserve_gb") or reserve_gb(int(tempo.get("ggml_batch") or BATCH))),
+                                      mtp_ab=ab, mtp_geladen=mtp_info is not None, mtp_ram=bool(tempo.get("ggml_mtp_ram")))
         if tempo.get("ggml_abbild") is False:   # Fassung 9, Bit 3: roh abgelegte Tensoren trotzdem kopieren (Vergleich)
             schalter |= 8
         zeiten = (c.c_double * 4)()
@@ -935,8 +1164,8 @@ def laden(ordner: Path | str, *, geraet: Any = "cpu", tempo: dict[str, Any]) -> 
         lib.u7g_abbild_gepinnt(handle, gepinnt)
         ring = (c.c_uint64 * 3)()
         lib.u7g_ring(handle, ring)
-        lz = (c.c_double * 9)()
-        n_lz = int(lib.u7g_ladezeiten(handle, lz, 9))
+        lz = (c.c_double * 12)()
+        n_lz = int(lib.u7g_ladezeiten(handle, lz, 12))
         n = int(lib.u7g_gesetzt(handle, None, 0))
         puffer = c.create_string_buffer(n + 1)
         lib.u7g_gesetzt(handle, puffer, n + 1)
@@ -944,6 +1173,8 @@ def laden(ordner: Path | str, *, geraet: Any = "cpu", tempo: dict[str, Any]) -> 
         n_ctx = int(tempo.get("ggml_ctx") or lader.NUM_CTX_VORGABE)
         n_rs, n_out = (n_mtp, 1 + n_mtp) if spek is not None else (0, 0)
         lib.u7g_spur_setzen(1 if tempo.get("ggml_spur") else 0)
+        z_modus, z_grenzen = zeit_modus(tempo)
+        lib.u7g_zeit_setzen(z_modus, z_grenzen.encode("utf-8"))
         lib.u7g_moe_cache_setzen(cache_mib, cache_reserve)
         kontext = int(lib.u7g_kontext_ex(handle, n_ctx, int(tempo.get("ggml_batch") or BATCH), int(tempo.get("ggml_faeden") or 0),
                                          int(tempo.get("ggml_flash", -1)), kv_typ(tempo.get("ggml_kv")), n_rs, n_out, n_out))
@@ -976,13 +1207,16 @@ def laden(ordner: Path | str, *, geraet: Any = "cpu", tempo: dict[str, Any]) -> 
             lib.u7g_modell_freigeben(handle)
         modell.close()
         raise
-    stand = {"vorgabe": tempo, "rechenweg": "ggml", "geraet": geraet, "n_ctx": n_ctx, "cpu_moe": int(cpu_moe), "karte_frei_vorher": k[karte][0],
+    stand = {"vorgabe": tempo, "rechenweg": "ggml", "geraet": geraet, "n_ctx": n_ctx, "cpu_moe": int(cpu_moe), "karte_frei_vorher": k[karte][0] if k else None,
              "kopf": kopf_info, "host": {"bibliothek": lib._pfad, "llama": lib._llama, "udisco": lib._udisco}, "ram_phasen": ram_phasen,
              "geladen": {"tensoren": int(zeiten[3]), "bytes": int(zeiten[2]), "lese_s": round(zeiten[0], 3), "setz_s": round(zeiten[1], 3),
                          "lese_dicht_s": round(lz[0], 3), "lese_experten_s": round(lz[1], 3), "bytes_dicht": int(lz[2]),
                          "bytes_experten": int(lz[3]), "bytes_direkt_host": int(lz[6]) if n_lz >= 8 else None,
                          "bytes_stueckweise_karte": int(lz[7]) if n_lz >= 8 else None,
-                         "bytes_datei_abbild": int(lz[8]) if n_lz >= 9 else None, "s": round(lade_s, 3),
+                         "bytes_datei_abbild": int(lz[8]) if n_lz >= 9 else None,
+                         "bytes_umgeformt": int(lz[9]) if n_lz >= 10 else None,
+                         "bytes_teile_kopiert": int(lz[10]) if n_lz >= 12 else None,
+                         "tensoren_teilansicht": int(lz[11]) if n_lz >= 12 else None, "s": round(lade_s, 3),
                          "gesetzt_namen": len(gesetzt), "nicht_gerechnet": sorted(soll - set(gesetzt))},
              "bibliothek": nativ.info()["bibliothek"], "mtp": mtp_info and {**mtp_info, "spec": spek._pfad},
              "moe_cache": {"vorgabe_mib": cache_mib, "reserve_mib": cache_reserve, "quelle": quelle,
@@ -999,6 +1233,7 @@ def laden(ordner: Path | str, *, geraet: Any = "cpu", tempo: dict[str, Any]) -> 
 __all__ = [
     "ABLAGE_ROH",
     "BATCH",
+    "GERAETE",
     "KOPF_ARCHIV",
     "KOPF_BEGLEIT",
     "MOE_CACHE_RESERVE_MIB",
@@ -1008,9 +1243,13 @@ __all__ = [
     "SCHEMA_KOPF",
     "GgmlModell",
     "GgufTokenizer",
+    "backend_pruefen",
     "cpu_moe_waehlen",
+    "cpu_pruefen",
+    "geraet_lesen",
     "gguf_metadaten",
     "host",
+    "karten_bedarf",
     "kopf_aus_gguf",
     "kopf_ergaenzen",
     "kopf_laden",
@@ -1023,6 +1262,7 @@ __all__ = [
     "moe_cache_zaehler_lesen",
     "moe_quelle",
     "mtp_schicht_eigen",
+    "nextn_ab",
     "plan",
     "ram_probe",
     "reserve_gb",

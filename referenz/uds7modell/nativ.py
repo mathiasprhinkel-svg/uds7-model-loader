@@ -336,6 +336,17 @@ class Archiv:
             summe += int(felder[1])
         return summe
 
+    def lage(self, mitglied: str) -> list[tuple[int, int, int, int]]:
+        """Je Chunk des Mitglieds (Rohbytes, gespeichert, Versatz in der Datei, Art; 0 = roh), wie der ggml-Host sie liest."""
+        h, d = self.handle(), self.datei(mitglied)
+        felder = (c.c_uint64 * 4)()
+        aus = []
+        for i in range(self.chunks(mitglied)):
+            if int(self._lib.udisco_uds7_chunks_gespeichert_info(h, d, i, felder)) != 0:
+                raise NativFehler(f"{self.pfad.name}: {mitglied} Chunk {i} ohne Auskunft")
+            aus.append(tuple(int(x) for x in felder))
+        return aus
+
     def arten(self, mitglied: str) -> list[str]:
         """Speicherart je Chunk des Mitglieds, wie die Bibliothek sie meldet: 'roh', 'exponentenfenster' (BXF2) oder 'andere'
         (zstd, Gleitkomma-Felder, Betragsmaske)."""

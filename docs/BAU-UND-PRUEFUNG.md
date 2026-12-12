@@ -37,7 +37,12 @@ Qwen3.5-MoE, Byte-BPE-Tokenizer, Chat-Vorlage, README mit Lizenzkopf); es wird n
 | `test_uds7modell_gguf.py`, `test_uds7modell_gguf_begleit.py` | quantisierte GGUF-Quellen: Entpackung bitgleich zu ggml, Konvertierung mit unveränderten Blöcken, Begleitdateien |
 | `test_uds7modell_quant_kern.py`, `test_uds7modell_dicht_kern.py`, `test_uds7modell_moe_buendel.py`, `test_uds7modell_expertentabelle.py` | Kernwege des eigenen Rechenwegs: Nachbildung auf der CPU; Kartenteile nur mit der Kartenbibliothek `udisco_karte` und einer CUDA-Karte |
 | `test_uds7modell_speicher.py` | Speicherzählung aus der GGUF-Tensortabelle |
-| `test_uds7modell_ggml.py`, `test_uds7modell_moe_cache.py`, `test_uds7modell_ablage_roh.py`, `test_uds7modell_experten_ablage.py`, `test_uds7modell_ggml_mtp_eigen.py`, `test_uds7modell_benchmark_basen.py` | Rechenweg ggml: Kopf, Plan, Tabellenprüfung, Platzierung, Fehlerwege und Konverterregeln auf der CPU; Host-Teile nur mit `UDS7_GGML_HOST` und `UDS7_GGML_LLAMA` |
+| `test_uds7modell_ggml.py`, `test_uds7modell_moe_cache.py`, `test_uds7modell_ablage_roh.py`, `test_uds7modell_experten_ablage.py`, `test_uds7modell_ggml_mtp_eigen.py`, `test_uds7modell_benchmark_basen.py`, `test_uds7modell_zeitmessung.py` | Rechenweg ggml: Kopf, Plan, Tabellenprüfung, Platzierung, Fehlerwege, Zeitmessung und Konverterregeln auf der CPU; Host-Teile nur mit `UDS7_GGML_HOST` und `UDS7_GGML_LLAMA` |
+| `test_uds7modell_teile.py` | Teilarchive: Dateigrenze, Teilung an Expertengrenzen, Ausrichtung, Format `uds7modell/2`, Lesen von `uds7modell/1`, beschädigter und fehlender Teil, Plan-Zeile `S` |
+| `test_uds7modell_ggml_hf.py` | BF16-Quelle über den Rechenweg ggml: Namen, Typen und Umformungen gegen eine unabhängige Fassung, Ablehnungen |
+| `test_uds7modell_ggml_geraet.py` | Gerätewahl `cuda`, `vulkan`, `cpu` und die Prüfung des llama.cpp-Ordners |
+| `test_uds7modell_gguf_auszug.py`, `test_uds7modell_gguf_rueckweg.py` | `gguf-auszug` (Text-Tensoren bitgleich, Umbenennungen) und `gguf-export` (bytegleich zur Quelle, SHA-256, Ablehnungen) |
+| `test_uds7modell_gegenprobe.py` | `logits-lauf`/`logits-vergleich`: Urteile PASS, OFFEN, HALT und Toleranz |
 
 Kartentests werden übersprungen, wenn keine CUDA-Karte sichtbar ist oder `ZENITH_TEST_OHNE_KARTE` gesetzt ist (die Variable sperrt
 die Karte für den ganzen Lauf, `tests/conftest.py`).

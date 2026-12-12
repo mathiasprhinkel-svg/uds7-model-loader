@@ -10,7 +10,7 @@ geschrieben und gelesen (ctypes auf die exportierten Funktionen).
 | `nativ` | Bibliothek suchen und Mindestfassung prüfen. Schreiber `udisco_uds7_pack_write` (gchunk, Codec `auto-lesezeit`), chunkweiser Leser auf dem Speicherabbild (SHA-256 je Chunk und Datei in der Bibliothek), Kartenweg (`udisco_bxf2_karte_bedarf/_sammeln/_nachbildung/_pruefsumme`), Prüfakte (`udisco_pruefakte_erstellen`) |
 | `quellen` | eigener safetensors-Leser (JSON-Kopf geprüft, Werte als Speicherabbild) und eigener GGUF-Kopfleser (Fassung 2 und 3); quantisierte GGUF-Typen werden abgelehnt; kein Code aus dem Download wird ausgeführt |
 | `konverter` | Herkunft prüfen (SHA-256 je Datei, optional gegen `<quelle>.pruefsummen.json`), Experten je Schicht und übrige Tensoren packen, Manifest zuletzt, Rundreise gegen die Quelle, Prüfakte je Archiv, Beleg |
-| `ablage` | Format `uds7modell/1` lesen: Manifest, Begleitdateien, Tensoren mit SHA-256-Prüfung, Expertenablage je Schicht |
+| `ablage` | Format `uds7modell/2` (und `/1`) lesen: Manifest, Begleitdateien, Tensoren mit SHA-256-Prüfung, Expertenablage je Schicht |
 | `bauarten` | Register Familie → Rechenmodul. Erste Bauart `qwen3_5_moe` (Qwen3.5/3.6-MoE, Sprachteil): Gated DeltaNet, Gated Attention, MoE mit geteiltem Experten, eigene Fassung des Moduls |
 | `lader` | Laden (Bauart, Tempo, Grenzen), Pager mit zwei LRU-Stufen (Karte, RAM) und Zählern, Tokenizer und Chat-Vorlage der Quelle, Erzeugen mit Zustand, Ollama-Optionen |
 | `benchmark` | mehrachsige Messung mit Vergleich über eine Ollama-Schnittstelle, JSON-Protokoll und Markdown |
@@ -20,7 +20,8 @@ geschrieben und gelesen (ctypes auf die exportierten Funktionen).
 
 1. **Konvertieren:** Die Quelle wird nur gelesen. Expertentensoren (`gate_up_proj` [E, 2I, D], `down_proj` [E, D, I]) zerlegt
    die Bauartregel in gate, up und down je Experte. Diese Sichten gehen ohne Kopie aus dem Speicherabbild an den nativen
-   Schreiber. Die übrigen Tensoren gehen unverändert in Tensorarchive zu höchstens 1 GiB Rohbytes. Bild- und MTP-Tensoren der
+   Schreiber. Die übrigen Tensoren gehen unverändert in Tensorarchive zu höchstens 1 GiB Rohbytes und höchstens der Teilgröße der Dateigrenze (`--max-datei`); ein größerer Tensor
+   liegt in Teilarchiven (Byte-Bereiche, Expertentensoren an Expertengrenzen). Bild- und MTP-Tensoren der
    Quelle werden mitkonvertiert (bitgleich), aber nicht gerechnet.
 2. **Prüfen:** Jeder Tensor wird gegen seine SHA-256 und gegen die neu gelesene Quelle geprüft. Die Experten werden wieder zu den
    Quelltensoren zusammengesetzt und gegen deren SHA-256 geprüft. Dazu kommt die native Prüfakte je Archiv und SHA-256 jeder
@@ -153,7 +154,12 @@ bleibt die Ablage; eine GGUF-Datei entsteht nicht, auch nicht als Zwischenschrit
    Ablage auch außerhalb des Modellordners, Tempo `ggml_kopf`). `ggml.tabelle_pruefen` prüft die Tabelle Tensor für Tensor gegen
    das Manifest (Typ, Form, Bytes, Quelltensor der Expertenablage).
 2. **Plan:** `ggml.plan` nennt je GGUF-Tensor sein Archiv und Mitglied (`T`: Tensorarchiv, `E`: Pager-Archiv der Schicht mit
-   Rolle gate/up/down und Expertenzahl; Experte j ist der j-te zusammenhängende Block des Quelltensors).
+   Rolle gate/up/down und Expertenzahl; Experte j ist der j-te zusammenhängende Block des Quelltensors; `U`: BF16-Quelle, beim
+   Laden nativ umgeformt, ab Host-Fassung 15; `S`: Tensor aus k Teilarchiven nacheinander, ab Host-Fassung 16). Liegen alle Teile
+   eines `S`-Tensors roh und an 64 KiB ausgerichtet, legt der Host sie als Ansichten nacheinander in einen reservierten
+   zusammenhängenden Adressbereich (Windows: Platzhalter mit VirtualAlloc2, je Teil MapViewOfFile3; Linux: mmap PROT_NONE, je Teil
+   MAP_FIXED) -- der Tensor bleibt ein Datei-Abbild (P2); den Rest des letzten Teils hinter der letzten 64-KiB-Grenze kopiert er in
+   privaten Speicher am Ende des Bereichs. Sonst liest er Teil für Teil.
 3. **Host `uds7_ggml`** (C++, `nativ_ggml/uds7_ggml.cpp`, Windows-DLL und Linux-SO aus derselben Quelle): bindet llama.cpp, ggml und
    die UDiSCo-Bibliothek zur Laufzeit. `gguf_init_from_buffer` liest den Kopf, `llama_model_init_from_user` legt das Modell an und
    ruft je Tensor den Rückruf; der Host liest das Mitglied über `udisco_uds7` in einen Puffer und setzt es mit
@@ -162,7 +168,9 @@ bleibt die Ablage; eine GGUF-Datei entsteht nicht, auch nicht als Zwischenschrit
    (sonst blieben alle Abbildungen im Arbeitssatz: 16,7 GB statt 2,8 GB Spitze beim Laden). Nie liegt das ganze Modell im RAM, nur der größte Tensor als Puffer.
 4. **Platzierung:** alles auf die Karte, solange Tensoren plus Reserve (`ggml.reserve_gb`: 0,25 GB + 1 MB je Token der Teilung)
    in den freien Kartenspeicher passen; sonst bleiben die Experten der ersten Schichten im RAM (`tensor_buft_overrides`, wie
-   `--n-cpu-moe`). Teilung `ggml.BATCH` = 128 (bitgleich zu 256, etwas schneller, weniger Rechenpuffer): so passt Qwen3.6-35B-A3B UD-Q3_K_S ganz auf
+   `--n-cpu-moe`). Gerechnet aus den Tensorgrößen des Manifests (`ggml.karten_bedarf`): die Eingabe-Einbettungen
+   (`token_embd`, `per_layer_token_embd`) hält llama.cpp im RAM, eine nicht geladene nextn-Schicht entfällt, mit `ggml_mtp_ram`
+   liegen deren Experten im RAM; kein fester Wert je Modell. Teilung `ggml.BATCH` = 128 (bitgleich zu 256, etwas schneller, weniger Rechenpuffer): so passt Qwen3.6-35B-A3B UD-Q3_K_S ganz auf
    eine 16-GB-Karte.
 5. **Erzeugen:** `GgmlModell` hat den Vertrag von `GeladenesModell` (antworten, tok, tempo, pager, close); Tokenizer und Vorlage
    bleiben die des Moduls, Prefill und Schritte rechnet llama.cpp (gierig: argmax im Host; sonst Ziehung wie `lader.naechstes`).

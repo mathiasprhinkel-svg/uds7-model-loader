@@ -9,6 +9,8 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import numpy as np
 import pytest
@@ -128,27 +130,60 @@ def test_kopf_ergaenzen_aussen_und_gegenproben(probe: dict, tmp_path: Path) -> N
 
 
 def test_cpu_moe_waehlen_rechnet_von_vorn() -> None:
-    class M:
-        def schichten_mit_experten(self) -> list[int]:
-            return [0, 1, 2, 3]
+    g = {"rest.weight": 500, **{f"blk.{s}.ffn_up_exps.weight": 100 for s in range(4)}}
+    assert ggml.cpu_moe_waehlen(g, 10**9, reserve_gb=0.0) == 0
+    assert ggml.cpu_moe_waehlen(g, 700, reserve_gb=0.0) == 2
+    assert ggml.cpu_moe_waehlen(g, 0, reserve_gb=0.0) == 4
+    # Eingabe-Einbettungen bleiben im RAM und zählen nicht; ohne Expertenablage im Manifest (GGUF-Tensoren) trotzdem gewählt
+    assert ggml.cpu_moe_waehlen({**g, "token_embd.weight": 10**12, "per_layer_token_embd.weight": 10**12}, 700, reserve_gb=0.0) == 2
 
-    je = {0: 100, 1: 100, 2: 100, 3: 100}
-    alt = ggml.experten_schichten
-    ggml.experten_schichten = lambda m: je  # type: ignore[assignment]
-    try:
-        assert ggml.cpu_moe_waehlen(M(), 500, 10**9, reserve_gb=0.0) == 0
-        assert ggml.cpu_moe_waehlen(M(), 500, 350, reserve_gb=0.0) == 2
-        assert ggml.cpu_moe_waehlen(M(), 500, 0, reserve_gb=0.0) == 4
-    finally:
-        ggml.experten_schichten = alt
+
+def test_cpu_moe_waehlen_nextn_schicht() -> None:
+    g = {"rest.weight": 500, **{f"blk.{s}.ffn_up_exps.weight": 100 for s in range(3)}, "blk.3.attn.weight": 50,
+         "blk.3.ffn_up_exps.weight": 100}
+    assert ggml.karten_bedarf(g, mtp_ab=3) == (500, {0: 100, 1: 100, 2: 100})   # nicht geladen: übersprungen
+    assert ggml.karten_bedarf(g, mtp_ab=3, mtp_geladen=True) == (650, {0: 100, 1: 100, 2: 100})
+    assert ggml.karten_bedarf(g, mtp_ab=3, mtp_geladen=True, mtp_ram=True) == (550, {0: 100, 1: 100, 2: 100})
+    assert ggml.nextn_ab({"general.architecture": "x", "x.block_count": 41, "x.nextn_predict_layers": 1}) == 40
+    assert ggml.nextn_ab({"general.architecture": "x", "x.block_count": 40}) is None
+
+
+# qwen4 35B-A3B Q4_K_M (11.12.2026): Expertenbytes je Stammschicht (A = 522.190.848, B = 452.984.832), übrige Kartentensoren,
+# Eingabe-Einbettungen und nextn-Schicht 40 aus dem Manifest; freier Kartenspeicher vor dem Laden auf der RTX 5060 Ti 16 GB
+_QWEN4_EXPS = "AAAAABBABBABBABBABBABBABBABBABBABBAAAAAA"
+_QWEN4_REST = 1_640_203_776
+_QWEN4_FREI = 15_908_995_072
+
+
+def _qwen4_probe() -> dict[str, int]:
+    g = {"token_embd.weight": 286_064_640, "per_layer_token_embd.weight": 14_080_315_392, "rest.weight": _QWEN4_REST,
+         "blk.40.attn.weight": 557_088_000 - 522_190_848, "blk.40.ffn_up_exps.weight": 522_190_848}
+    g.update({f"blk.{s}.ffn_up_exps.weight": 522_190_848 if z == "A" else 452_984_832 for s, z in enumerate(_QWEN4_EXPS)})
+    return g
+
+
+def test_cpu_moe_waehlen_qwen4_16_gb() -> None:
+    g = _qwen4_probe()
+    fest, je = ggml.karten_bedarf(g, mtp_ab=40)
+    # Gegenprobe am gemessenen Lauf: cpu_moe 13 ergab CUDA0-Modellpuffer 14.086,24 MiB (Ausrichtung je Tensor ausgenommen)
+    assert abs(fest + sum(je[s] for s in range(13, 40)) - 14_086.24 * 2**20) < 2**20
+    # cpu_moe 0 (vorher die automatische Wahl): 21,1 GB, mehr als die Karte frei hat
+    assert fest + sum(je.values()) > _QWEN4_FREI
+    n = ggml.cpu_moe_waehlen(g, _QWEN4_FREI, ggml.reserve_gb(ggml.BATCH), mtp_ab=40)
+    assert n == 12
+    # passt neben den gemessenen Puffern des Laufs mit Teilung 128 (KV 80 + 20, RS 63,09, Rechenpuffer 232,72 MiB)
+    puffer = int((80 + 20 + 63.09 + 232.72) * 2**20)
+    assert fest + sum(je[s] for s in range(n, 40)) + puffer <= _QWEN4_FREI
+    assert fest + sum(je[s] for s in range(n - 1, 40)) + puffer > _QWEN4_FREI   # eine Schicht weniger passt nicht
 
 
 @mit_bibliothek
 def test_rechenweg_fehlerwege(probe: dict, monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(Uds7ModellFehler, match="rechenweg"):
         lader.laden(probe["modell"], tempo={"rechenweg": "unbekannt"})
-    with pytest.raises(Uds7ModellFehler, match="CUDA-Karte"):
-        lader.laden(probe["modell"], geraet="cpu", tempo={"rechenweg": "ggml"})
+    # cpu und vulkan sind seit der Erweiterung um Vulkan und CPU (12.12.2026) erlaubt; ein unbekanntes Gerät fällt vor dem Host auf
+    with pytest.raises(Uds7ModellFehler, match="Gerät"):
+        lader.laden(probe["modell"], geraet="rocm:0", tempo={"rechenweg": "ggml"})
     monkeypatch.delenv("UDS7_GGML_LLAMA", raising=False)
     monkeypatch.setattr(ggml, "_HOST", {})
     with pytest.raises(Uds7ModellFehler, match="Ordner von llama.cpp"):
@@ -156,6 +191,26 @@ def test_rechenweg_fehlerwege(probe: dict, monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.setattr(ggml, "host_kandidaten", lambda pfad=None: [Path(probe["basis"]) / "fehlt.dll"])
     with pytest.raises(Uds7ModellFehler, match="nicht gefunden"):
         lader.laden(probe["modell"], geraet="cuda:0", tempo={"rechenweg": "ggml", "ggml_ordner": str(probe["basis"])})
+
+
+@mit_bibliothek
+def test_rechenweg_geraet_vulkan_und_cpu_vor_dem_laden(probe: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Erweiterung um Vulkan und CPU 12.12.2026: vulkan nur mit ggml-vulkan (ohne ggml-cuda) im Ordner von llama.cpp, cpu nur ohne sichtbare Karte --
+    beides fällt auf, bevor ein Tensor gelesen wird (Host als Attrappe mit einer sichtbaren Karte)."""
+    ordner = tmp_path / "llama"
+    ordner.mkdir()
+    (ordner / "ggml-cuda.dll").write_bytes(b"")
+
+    def karten_eine(frei: Any, ges: Any, n: int) -> int:
+        frei[0], ges[0] = 8 << 30, 16 << 30
+        return 1
+
+    attrappe = SimpleNamespace(_llama=str(ordner), u7g_karten=karten_eine)
+    monkeypatch.setattr(ggml, "host", lambda pfad=None, llama_ordner=None: attrappe)
+    with pytest.raises(Uds7ModellFehler, match="fehlt ggml-vulkan"):
+        lader.laden(probe["modell"], geraet="vulkan:0", tempo={"rechenweg": "ggml"})
+    with pytest.raises(Uds7ModellFehler, match="ohne sichtbare Karte"):
+        lader.laden(probe["modell"], geraet="cpu", tempo={"rechenweg": "ggml"})
 
 
 @pytest.mark.skipif(not (os.environ.get("UDS7_GGML_HOST") and os.environ.get("UDS7_GGML_LLAMA")),

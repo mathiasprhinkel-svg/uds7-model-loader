@@ -182,7 +182,7 @@ def lesezeit(ordner: Path | str, quelle: Any = None, *, karte_schicht: bool = Tr
         puffer = np.empty(0, dtype=np.uint8)
         for name in archive:
             with nativ.Archiv(ordner / name) as a:
-                mitglieder = [e["mitglied"] for e in m.manifest["tensoren"] if e["archiv"] == name]
+                mitglieder = [t["mitglied"] for e in m.manifest["tensoren"] for t in A.teile(e) if t["archiv"] == name]
                 if name.startswith("pager-schicht-"):
                     abl_n = int(json.loads(a.lesen(A.EXPERTEN_INDEX).decode("utf-8"))["n"])
                     mitglieder = [A.experten_mitglied(j, r) for j in range(abl_n) for r in A.ROLLEN]

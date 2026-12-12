@@ -11,8 +11,8 @@ Gebraucht werden:
 2. der Host `uds7_ggml` aus diesem Ordner,
 3. die UDiSCo-Bibliothek `udisco_uds7` aus dem UDiSCo-Werkzeug ([threadcore.de/udisco](https://threadcore.de/udisco/)).
 
-Belegt ist dieser Weg unter **Windows mit CUDA** (NVIDIA GeForce RTX 5060 Ti, CUDA 13.5). Der Bau unter Linux ist beschrieben, aber
-nicht ausgeführt: **UNVERIFIED**.
+Belegt ist dieser Weg unter **Windows mit CUDA** (NVIDIA GeForce RTX 5060 Ti, CUDA 13.5); auf der CPU ist er mit einem kleinen
+Modell geprüft. Vulkan auf einer Karte und der Bau unter Linux sind beschrieben, aber nicht ausgeführt: **UNVERIFIED**.
 
 ## 1. Quelle llama.cpp b13146
 
@@ -153,6 +153,21 @@ uds7modell antworten <modell-uds7> --prompt "Hallo" --geraet cuda:0 --tempo rech
 
 Die Tests des Hosts (`tests/test_uds7modell_ggml.py` und weitere) laufen nur mit gesetztem `UDS7_GGML_HOST` und `UDS7_GGML_LLAMA`;
 ohne sie werden sie mit Grund übersprungen.
+
+### Geräte
+
+`--geraet` wählt `cuda[:N]`, `vulkan[:N]` oder `cpu`. Der Host nimmt die N-te Karte in der Reihenfolge von ggml; welches Backend
+das ist, bestimmt der Ordner in `UDS7_GGML_LLAMA`:
+
+| Gerät | Ordner von llama.cpp | Prüfung vor dem Laden |
+|---|---|---|
+| `cuda[:N]` | Bau mit `-DGGML_CUDA=ON` (oben) | – |
+| `vulkan[:N]` | Bau mit `-DGGML_VULKAN=ON`, ohne `ggml-cuda` im Ordner | ohne `ggml-vulkan` oder mit `ggml-cuda` im Ordner: Ablehnung mit Grund |
+| `cpu` | Bau ohne Karten-Backend (nur `ggml-cpu*`) | sieht ggml eine Karte, lehnt der Lader ab (sonst lägen die Schichten auf der ersten Karte) |
+
+Auch auf der CPU und mit Vulkan braucht der Nutzermodus die gepatchte `llama.dll` (optionale Tensoren, gebundene Ausgabe); die
+Release-Fassung von llama.cpp lehnt manche Modelle sonst beim Anlegen der Tensoren ab. Gegenprobe zwischen zwei Geräten oder gegen
+die GGUF-Datei: `uds7modell logits-lauf` und `uds7modell logits-vergleich`.
 
 ## Lizenz
 

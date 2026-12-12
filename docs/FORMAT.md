@@ -1,17 +1,49 @@
-# Ablageformat `uds7modell/1`
+# Ablageformat `uds7modell/2`
 
 Normativ. Ein konvertiertes Modell ist ein Ordner. Sein Name ist der Modellname aus `a-z 0-9 . _ -` mit dem Zusatz `-uds7` am
 Stamm, optional `:Etikett`. Alle Archive sind UDS7 gchunk und werden über die native UDiSCo-Bibliothek geschrieben und gelesen.
+Schema 2 (Repository ab 0.2.0) ergänzt Teilarchive und die Dateigrenze; ein Modell mit Schema `uds7modell/1` (ohne Teile) bleibt
+lesbar, seine Einträge sind dieselben.
 
 | Datei | Inhalt |
 |---|---|
 | `modell.uds7` | `modell.json` (Manifest) und `quelle/<datei>` (Begleitdateien der Quelle: config.json, generation_config.json, Tokenizer, Chat-Vorlage, Lizenztext, README bzw. `gguf_metadaten.json`) |
-| `tensoren-<nnn>.uds7` | je Tensor außerhalb der Experten ein Mitglied `t/<tensorname>`: die Rohbytes der Quelle (little endian, unverändert); höchstens 1 GiB Rohbytes je Archiv, ein größerer Tensor bekommt ein eigenes |
+| `tensoren-<nnn>.uds7` | je Tensor außerhalb der Experten ein Mitglied `t/<tensorname>`: die Rohbytes der Quelle (little endian, unverändert); höchstens 1 GiB und höchstens die Teilgröße Rohbytes je Archiv; ein Tensor über der Teilgröße liegt in Teilarchiven (siehe „Teilarchive“) |
 | `pager-schicht-<ii>.uds7` | je MoE-Schicht: `e<jjjj>.gate`, `e<jjjj>.up`, `e<jjjj>.down` (BF16-Rohbytes, Formen [I, D], [I, D], [D, I]; aus einer quantisierten GGUF die unveränderten Blöcke des Experten) und `index.json` |
 | `belege.uds7` | `konvertierung.json` (Beleg) und `pruefakte/<archiv>.json` (native Prüfakten) |
 
 Schreibreihenfolge: Experten, Tensoren, `modell.uds7`, Rundreise, Prüfakten, `belege.uds7`. Ohne `modell.uds7` gilt ein Ordner
 nicht als Modell.
+
+## Teilarchive und Dateigrenze
+
+Keine Datei des Modellordners liegt über der Dateigrenze `max_datei` (Konverter `--max-datei BYTES`, Vorgabe 2 GiB − 64 MiB =
+2.080.374.784 B wegen der Asset-Grenze von GitHub Releases, mindestens 1 MiB). Die Teilgröße ist die Grenze minus einer Reserve
+für Kopf, Chunktabelle und Prüfsummen (max(64 KiB, Grenze/128)), abgerundet auf 256 KiB; bei der Vorgabe 2.064.121.856 B.
+
+- Ein Tensor mit mehr Rohbytes als die Teilgröße wird in Byte-Bereiche geteilt. Jeder Teil ist ein eigenes Archiv
+  `tensoren-<nnn>.uds7` mit genau einem Mitglied `t/<tensorname>.teil-<kkk>` (k ab 000). Die Teile liegen lückenlos hintereinander;
+  zusammengesetzt ergeben sie die Rohbytes der Quelle.
+- Expertentensoren (`*_exps.weight`) werden an Expertengrenzen geteilt: jeder Teil außer dem letzten ist ein Vielfaches der Bytes
+  eines Experten.
+- Das Ablage-Urteil (gepackt oder roh und zusammenhängend) gilt für den ganzen Tensor; roh heißt dann: jeder Teil roh und
+  zusammenhängend in seinem Archiv.
+- Die Expertenablage je Schicht (`pager-schicht-<ii>.uds7`) wird nicht geteilt; liegt sie über der Teilgröße, lehnt der Konverter
+  vor dem Schreiben ab.
+- Nach dem Schreiben zählt der Konverter jede Datei gegen die Grenze; eine Überschreitung bricht ab (Urteil `PASS` nur, wenn
+  eingehalten).
+- Rohe Teile (Ablage-Urteil roh) beginnen in ihrer Datei an einem Vielfachen von 64 KiB: davor steht ein Füllmitglied
+  `_ausrichtung.vor` aus Nullen, dessen Größe der Konverter aus der gemessenen Lage der Chunks bestimmt. Die Reihenfolge der
+  Mitglieder bestimmt der Schreiber, abhängig von Inhalt und Größe; liegt die Füllung hinter den Daten, versucht der Konverter
+  größere Füllungen derselben Restklasse (Schritte von 64 KiB, höchstens 8, unter der Dateigrenze). Gelingt es nicht, liegt der Teil
+  roh ohne Ausrichtung (`ausgerichtet` false; der Host kopiert ihn dann). Wo es in die Teilgröße passt, ist jeder Teil außer dem letzten ein Vielfaches von 64 KiB (bei
+  Expertentensoren das kleinste gemeinsame Vielfache mit den Bytes eines Experten). Im Manifest: `teile[k].datei_versatz`,
+  `archive[...].ausrichtung` (`datei_versatz`, `fuell_vor`, `ausgerichtet`) und `ablage.ausgerichtet`. Der ggml-Host ab Fassung 16
+  bildet solche Teile nacheinander in einen zusammenhängenden Adressbereich ab (P2 bleibt erhalten).
+
+Der Leser prüft beim Öffnen den Aufbau der Teile (mindestens zwei, lückenlos ab Versatz 0, Summe gleich `bytes`, jedes
+Teilarchiv im Manifest mit Größe vorhanden), beim Lesen SHA-256 je Teil und des ganzen Tensors. Das UDS7-Format selbst ändert sich
+dadurch nicht: die Teilung liegt allein im Manifest.
 
 ## Profil
 
@@ -20,7 +52,7 @@ Betragsmaske oder mit dem bf16-Exponentenfenster BXF2 gespeichert. Gewählt wird
 bitgleich zurückgelesen. Die Bibliothek prüft beim Lesen SHA-256 je Chunk und Datei. Die Prüfsummenliste und der Merker der
 Herkunftsprüfung sowie `belege.uds7` sind zstd-gepackt.
 
-## Manifest `modell.json` (Schema `uds7modell/1`)
+## Manifest `modell.json` (Schema `uds7modell/2`)
 
 | Feld | Bedeutung |
 |---|---|
@@ -32,7 +64,8 @@ Herkunftsprüfung sowie `belege.uds7` sind zstd-gepackt.
 | `bauart` | `familie`, `lader` (Register hat die Familie), bei GGUF `konfiguration` (Metadaten ohne lange Listen) |
 | `begleit` | Begleitdatei → Mitglied, Bytes, SHA-256 |
 | `archive` | Archiv → Bytes, SHA-256 der Datei, Rohbytes, Quote, Lese- und Packzeit |
-| `tensoren` | je Tensor `name`, `dtype`, `form`, `bytes`, `sha256` der Rohbytes, `archiv`, `mitglied`, `quelle` (Datei und ihre SHA-256) |
+| `tensoren` | je Tensor `name`, `dtype`, `form`, `bytes`, `sha256` der Rohbytes (des ganzen Tensors), `archiv`, `mitglied`, `quelle` (Datei und ihre SHA-256); geteilt statt `archiv` und `mitglied` die Liste `teile` mit je `archiv`, `mitglied`, `versatz`, `bytes`, `sha256` des Teils; bei get_rows- und Expertentensoren `ablage` (Urteil) |
+| `max_datei` | (Schema 2) `grenze` in Bytes, `teil_rohbytes`, `geteilt` (Namen der geteilten Tensoren) |
 | `experten` | `regel` (`gate_up_fused` oder bei GGUF `gguf_getrennt`), `zerlegung`, `rollen`, `schichten` → Archiv, Bytes, SHA-256, `n`, `formen`, `quelltensoren` |
 | `begleit_pruefung` | nur mit `begleit_aus`: Ordner, SHA-256 je übernommener Datei, Vokabelzahl, `nur_in_gguf` (Token-IDs nur in der GGUF), `merges_gleich`, Vorlage gleich |
 | `zaehlung` | aus den Tensorformen gezählt: `parameter` (alle abgelegten Tensoren), `parameter_experten`, `parameter_gerechnet` (Tensoren, die die Bauart rechnet, mit allen Experten), `parameter_nur_abgelegt` (etwa Bild- und MTP-Teil), `parameter_aktiv` (gerechnete übrige + top-k Experten je Schicht) mit `aktiv_regel` |
