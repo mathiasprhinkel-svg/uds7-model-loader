@@ -68,12 +68,14 @@ TEMPO_VORGABE: dict[str, Any] = {"ram_anteil": 0.4, "ram_hoechstens_gb": 24.0, "
                                  "karte_abstand_gb": 2.5, "karte_experten": None, "ram_experten": None, "kartenweg": "aus",
                                  "rechnen": "float32", "experten_rechnen": "torch", "dicht_rechnen": "torch", "dicht_als": "entpackt",
                                  "experten_tabelle": "aus", "fest_schichten": None,
-                                 "rechenweg": "eigen", "ggml_ordner": None, "ggml_host": None, "ggml_kopf": None, "ggml_cpu_moe": None,
+                                 "rechenweg": None, "ggml_ordner": None, "ggml_host": None, "ggml_kopf": None, "ggml_cpu_moe": None,
                                  "ggml_reserve_gb": None, "ggml_ctx": None, "ggml_batch": None, "ggml_faeden": None, "ggml_flash": -1, "ggml_kv": None,
                                  "ggml_mtp": None, "ggml_mtp_n": None, "ggml_mtp_ram": None, "ggml_spec": None,
                                  "ggml_mtp_breite": None, "ggml_mtp_bezug": None,
-                                 "ggml_spec_typen": None, "ggml_spur": None, "ggml_zeit": None, "ggml_zeit_grenzen": None, "ggml_abbild": None,
-                                 "ggml_moe_cache": None, "ggml_moe_cache_reserve_mib": None, "ggml_moe_quelle": None}
+                                 "ggml_spec_typen": None, "ggml_spur": None, "ggml_zeit": None, "ggml_zeit_grenzen": None,
+                                 "ggml_abbild": None, "ggml_abbild_reserve_gb": None,
+                                 "ggml_moe_cache": None, "ggml_moe_cache_reserve_mib": None, "ggml_moe_quelle": None,
+                                 "ggml_gpu_schichten": None}
 #: ggml_mtp = Ordner eines UDS7-Modells nur mit der MTP-/NextN-Schicht (verlustfreie Spekulation, nur temperature 0), ggml_mtp_n =
 #: Entwurfslänge (Vorgabe ggml.MTP_N), ggml_mtp_ram = Experten der MTP-Schicht im RAM, ggml_spec = Pfad der Bibliothek uds7_spec
 #: ggml_mtp_breite = feste Stapelbreite jedes Prüfschritts (1 .. 1 + ggml_mtp_n; ggml rechnet je Breite mit anderen Kernen),
@@ -88,6 +90,7 @@ TEMPO_VORGABE: dict[str, Any] = {"ram_anteil": 0.4, "ram_hoechstens_gb": 24.0, "
 #: ggml_moe_quelle = woher die Fehlgriffe kommen (Host ab Fassung 11, C2): "abbild" Datei-Abbild der roh abgelegten Expertentensoren,
 #:   an Ort und Stelle gepinnt; "gepinnt" Kopie in den gepinnten Host-Puffer (C1); "ring"/"ring_direkt" Abbild ohne Pinnen, Fehlgriffe über den Ring des upstream-Lesers
 #:   (C2b, Fassung 12); None = gepinnt (C2a verworfen: Arbeitssatz, ggml.moe_quelle)
+#: None (Vorgabe ab 12.12.2026) = ggml, wenn Host und llama.cpp gefunden werden, sonst eigen mit Grund (`rechenweg_waehlen`);
 #: eigen = Bauart des Moduls (Python/torch mit den Kernen der Kartenbibliothek); ggml = nativer Host uds7_ggml über ggml/llama.cpp
 #: (MIT, extern), die GGUF-Blöcke kommen aus UDS7 direkt in die ggml-Puffer (nur Modelle mit GGUF-Blöcken)
 RECHENWEGE = ("eigen", "ggml")
@@ -660,9 +663,7 @@ class QuellGewichte:
     def __init__(self, quelle: Any) -> None:
         self.quelle = quelle if hasattr(quelle, "roh") else oeffnen(quelle)
         self.konfiguration = self.quelle.konfiguration
-        modul = bauarten.holen(self.quelle.familie)
-        if modul is None:
-            raise BauartFehler(f"Bauart {self.quelle.familie!r} ohne Lader")
+        modul = bauarten.python_lader(self.quelle.familie)
         self.modul = modul
         self.regeln = modul.experten_regel(self.konfiguration, self.quelle.tensoren)
         self.namen = set(self.quelle.tensoren) - {v[r] for v in self.regeln.values() for r in ("gate_up", "down")}
@@ -1267,6 +1268,41 @@ class GeladenesModell:
         self.modell.close()
 
 
+def rechenweg_waehlen(ordner: Path | str, t: dict[str, Any], geraet: Any) -> tuple[str, str]:
+    """(Rechenweg, Grund) für Tempo rechenweg None (Vorgabe ab 12.12.2026): ggml, wenn der Host
+    `uds7_ggml` und der Ordner von llama.cpp gefunden werden, das Gerät für ggml taugt und das Modell einen GGUF-Kopf trägt; sonst
+    eigen (Python/torch) als Rückfall mit genanntem Grund. Ein vorgegebener Rechenweg bleibt (Grund „vorgegeben“)."""
+    if t.get("rechenweg") is not None:
+        return str(t["rechenweg"]), "vorgegeben"
+    from uds7modell import ggml
+
+    llama = t.get("ggml_ordner") or os.environ.get("UDS7_GGML_LLAMA")
+    if not llama or not Path(llama).is_dir():
+        return "eigen", "Rückfall eigen: Ordner von llama.cpp fehlt (Tempo ggml_ordner oder Umgebung UDS7_GGML_LLAMA)"
+    host = [k for k in ggml.host_kandidaten(t.get("ggml_host")) if k.is_file()]
+    if not host:
+        return "eigen", "Rückfall eigen: Host uds7_ggml nicht gefunden (Tempo ggml_host, Umgebung UDS7_GGML_HOST, _nativ/ im Paket)"
+    try:
+        art, _ = ggml.geraet_lesen(str(geraet))
+    except Uds7ModellFehler as f:
+        return "eigen", f"Rückfall eigen: {f}"
+    if art == "cpu" and os.environ.get("CUDA_VISIBLE_DEVICES") != "-1":
+        namen = {p.name.lower() for p in Path(llama).iterdir()}
+        gpu = [b for b in ("ggml-cuda", "ggml-vulkan") if {f"{b}.dll", f"lib{b}.so"} & namen]
+        if gpu:
+            return "eigen", (f"Rückfall eigen: Gerät cpu, aber llama.cpp bringt {gpu[0]} mit (ggml rechnet auf der CPU nur ohne "
+                             "sichtbare Karte; Gerät cuda:N wählen)")
+    m = A.Uds7Modell(ordner)
+    try:
+        kopf = bool((m.manifest.get("begleit") or {}).get(ggml.KOPF_BEGLEIT)) or (bool(t.get("ggml_kopf")) and Path(t["ggml_kopf"]).is_file()) or \
+            (m.ordner / ggml.KOPF_ARCHIV).is_file()
+    finally:
+        m.close()
+    if not kopf:
+        return "eigen", f"Rückfall eigen: Modell ohne GGUF-Kopf ({ggml.KOPF_BEGLEIT}, {ggml.KOPF_ARCHIV})"
+    return "ggml", f"nativ: Host {host[0]} und llama.cpp {llama} gefunden"
+
+
 def laden(ordner: Path | str, *, geraet: Any = "cpu", tempo: dict[str, Any] | None = None) -> Any:
     """Ein UDS7-Modell laden: Manifest und Bauart prüfen (Teilkonvertierung oder Bauart ohne Lader: Fehler mit Grund), Tempo setzen,
     Netz der Bauart aufbauen, dann die Kartengrenze aus dem freien Kartenspeicher, Tokenizer der Quelle."""
@@ -1289,12 +1325,16 @@ def laden(ordner: Path | str, *, geraet: Any = "cpu", tempo: dict[str, Any] | No
     fest_max = t["fest_schichten"]
     if fest_max is not None and (isinstance(fest_max, bool) or not isinstance(fest_max, int) or fest_max < 0):
         raise Uds7ModellFehler(f"fest_schichten {fest_max!r}: None oder eine Zahl ab 0")
-    if t["rechenweg"] not in RECHENWEGE:
-        raise Uds7ModellFehler(f"rechenweg {t['rechenweg']!r}: {' oder '.join(RECHENWEGE)}")
+    if t["rechenweg"] is not None and t["rechenweg"] not in RECHENWEGE:
+        raise Uds7ModellFehler(f"rechenweg {t['rechenweg']!r}: {' oder '.join(RECHENWEGE)} (oder None = ggml, wenn vorhanden)")
+    weg, weg_grund = rechenweg_waehlen(ordner, t, geraet)
+    t["rechenweg"] = weg
     if t["rechenweg"] == "ggml":
         from uds7modell import ggml
 
-        return ggml.laden(ordner, geraet=geraet, tempo=t)
+        g = ggml.laden(ordner, geraet=geraet, tempo=t)
+        g.tempo["rechenweg_grund"] = weg_grund
+        return g
     modell = A.Uds7Modell(ordner)
     try:
         teil = modell.manifest.get("teil")
@@ -1306,6 +1346,7 @@ def laden(ordner: Path | str, *, geraet: Any = "cpu", tempo: dict[str, Any] | No
             raise BauartFehler(f"Bauart {familie!r} ({(modell.manifest.get('quelle') or {}).get('art')}) hat keinen Lader "
                                f"(bekannt: {', '.join(bauarten.bekannt())}); das Modell ist konvertiert und mit `uds7modell pruefen` "
                                "bitgleich prüfbar, rechnen braucht einen Eintrag in uds7modell.bauarten.BAUARTEN")
+        modul = bauarten.python_lader(familie)
         geraet = torch.device(geraet)
         if t["kartenweg"] == "cuda" and geraet.type != "cuda":
             raise Uds7ModellFehler(f"kartenweg cuda braucht eine CUDA-Karte als Gerät (geraet {geraet}); auf dem Rechner: nachbildung")
@@ -1373,7 +1414,8 @@ def laden(ordner: Path | str, *, geraet: Any = "cpu", tempo: dict[str, Any] | No
     except BaseException:
         modell.close()
         raise
-    stand = {"vorgabe": t, "ram_experten": pager.ram_experten, "ram_gepackt_grenze": pager.ram_gepackt_grenze,
+    stand = {"vorgabe": t, "rechenweg": "eigen", "rechenweg_grund": weg_grund, "ram_experten": pager.ram_experten,
+             "ram_gepackt_grenze": pager.ram_gepackt_grenze,
              "karte_experten": pager.karte_experten,
              "experte_bytes": pager.experte_bytes, "geraet": str(geraet), "bibliothek": nativ.info()["bibliothek"]}
     k = getattr(gewichte, "quant_karte", None) or getattr(getattr(gewichte, "dicht_linear", None), "karte", None)
@@ -1414,5 +1456,6 @@ __all__ = [
     "prompt_bauen",
     "quell_gewichte",
     "ram_grenze",
+    "rechenweg_waehlen",
     "stop_ids",
 ]

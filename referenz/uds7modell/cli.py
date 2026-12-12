@@ -191,6 +191,7 @@ def main(argv: list[str] | None = None) -> int:
                 mf = m.manifest
                 aus = {"name": mf["name"], "format": mf["format"], "quantisierung": mf.get("quantisierung"),
                        "familie": (mf.get("bauart") or {}).get("familie"), "lader": (mf.get("bauart") or {}).get("lader"),
+                       "rechenwege": (mf.get("bauart") or {}).get("rechenwege"),
                        "lizenz": mf.get("lizenz"), "quelle": {k: (mf.get("quelle") or {}).get(k) for k in ("art", "repo", "revision")},
                        "teil": mf.get("teil"), "bytes": m.bytes_gesamt(), "tensoren": len(mf["tensoren"]),
                        "experten_schichten": len(m.schichten_mit_experten()), "zaehlung": mf.get("zaehlung"),

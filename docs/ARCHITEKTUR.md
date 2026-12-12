@@ -171,8 +171,9 @@ bleibt die Ablage; eine GGUF-Datei entsteht nicht, auch nicht als Zwischenschrit
    `--n-cpu-moe`). Gerechnet aus den Tensorgrößen des Manifests (`ggml.karten_bedarf`): die Eingabe-Einbettungen
    (`token_embd`, `per_layer_token_embd`) hält llama.cpp im RAM, eine nicht geladene nextn-Schicht entfällt, mit `ggml_mtp_ram`
    liegen deren Experten im RAM; kein fester Wert je Modell. Teilung `ggml.BATCH` = 128 (bitgleich zu 256, etwas schneller, weniger Rechenpuffer): so passt Qwen3.6-35B-A3B UD-Q3_K_S ganz auf
-   eine 16-GB-Karte.
-5. **Erzeugen:** `GgmlModell` hat den Vertrag von `GeladenesModell` (antworten, tok, tempo, pager, close); Tokenizer und Vorlage
+   eine 16-GB-Karte. Passt ein Modell auch mit allen Experten im RAM nicht (dichte Modelle haben keine), legt der Host ab Fassung 17 nur die letzten Schichten und die Ausgabeschicht auf die Karte (`u7g_gpu_schichten_setzen`, n_gpu_layers wie llama.cpp), die vorderen rechnet die CPU: `ggml.gpu_schichten_waehlen` zählt je Schicht Tensoren plus ihren Anteil am Kontext (`ggml.kontext_bedarf`: K/V-Cache der Aufmerksamkeitsschichten und Zustände rekurrenter Schichten aus den GGUF-Metadaten) und nimmt von vorn so viele weg, bis Rest plus Reserve passen. Die CPU rechnet dann mit logischen Kernen − 4 Fäden (`ggml.faeden_vorgabe`; gemessen an qwen3.8:27b mit 4 CPU-Schichten auf 18 Kernen: 4 Fäden 14,7, 9 Fäden 17,6, 14 Fäden 18,2, 18 Fäden 17,6 Token/s ohne Spekulation -- alle Kerne verlieren gegen Hostfaden, Leser und System).
+5. **Vorgaben:** ohne `rechenweg` rechnet ggml, sobald Host, llama.cpp und GGUF-Kopf da sind (`lader.rechenweg_waehlen`), sonst der eigene Weg mit Grund. Dichte Modelle mit eigener nextn-Schicht rechnen mit MTP-Spekulation (n 3, `ggml.mtp_vorgabe`); MoE-Modelle ohne (gierige Spekulation wich dort ab, Messung 10.12.2026). MTP-Spekulation wählt gierig das argmax der Ziel-Logits im Prüfstapel; der Stapel rechnet in anderer Summenfolge als der Einzelschritt. An Gleichständen (Abstand Top-1/Top-2 kleiner als die Abweichung durch Platzierung und Stapel) kann sie daher ein anderes Token wählen als der Lauf ohne Spekulation -- belegt an qwen3.8:27b, Prompt 0, Stelle 28: Abstand 0,055, Logit-Abweichung allein durch die Platzierung (62 gegen 63 Schichten) bis 0,34 (`<lokaler Messordner>`); mit 62 Schichten und n 3 waren alle 6 Antworten gleich, mit 63 Schichten oder n 4 wichen 2 von 6 ab Stelle 28 ab. Für bitgenaue Läufe `--tempo ggml_mtp=aus`.
+6. **Erzeugen:** `GgmlModell` hat den Vertrag von `GeladenesModell` (antworten, tok, tempo, pager, close); Tokenizer und Vorlage
    bleiben die des Moduls, Prefill und Schritte rechnet llama.cpp (gierig: argmax im Host; sonst Ziehung wie `lader.naechstes`).
 
 Fremder Quelltext liegt nicht im Modul: llama.cpp (MIT) wird extern gebaut bzw. als Release bezogen; die Patches liegen unter
@@ -200,6 +201,23 @@ Einbettung, etwa qwen3.5:2b) rechnet der Kopf mit der Einbettung (Abbildungsschr
 (Bild- und MTP-Teil im selben Blob, `ssm_dt` ohne `.bias`) gehen zuerst durch `gguf-auszug`. Geprüft gegen transformers
 `Qwen3_5ForCausalLM` (Toleranz 2e-3), GGUF Q8_0 gegen BF16 mit umgeordneten V-Köpfen (Gegenprobe mit falscher Reihenfolge) und UDS7
 gegen Direktladung (bitgleich).
+
+## Bauart Qwen4 (`qwen4_moe`, GGUF `qwen4exp`), nur Rechenweg ggml
+
+Qwen4-35B-A3B (Ollama `qwen4:35b-a3b`) rechnet ausschließlich über den Rechenweg ggml: llama.cpp b13146 bringt die Bauart
+(`src/models/qwen4exp.cpp`: Hyper-Connections, Gated DeltaNet, Aufmerksamkeit mit Indexer und Kompression, MoE mit 256 Experten,
+PLE-n-Gramm-Einbettung, nextn-Schicht), der Patchsatz macht sie im Nutzermodus ohne Datei ladbar (Stellen 4 und 5). Einen eigenen
+Python-Rechenweg gibt es dafür nicht: die Bauart trägt `RECHENWEGE = ("ggml")` und kein `Modell`; `lader.laden` ohne
+`rechenweg=ggml`, `QuellGewichte` und der Python-Teil des Benchmarks melden das mit Grund (`bauarten.python_lader`).
+
+Der Eintrag liefert dem Konverter die Ablage und die Zählung. Die Experten bleiben ganze Tensoren in den Tensorarchiven (keine
+Expertenablage je Schicht), so wie der Rechenweg ggml sie liest und wie gemessen. Gezählt wird aus den Tensorformen: gesamt,
+Experten, PLE-Tabelle (`per_layer_token_embd`), gerechnet ohne die nextn-Schicht (`blk.<s>.nextn.*`, die ganze Schicht nur
+abgelegt), aktiv je Token = gerechnete Tensoren außer Experten und PLE-Tabelle + `expert_used_count` Experten je Schicht + die
+je Token nachgeschlagenen PLE-Werte (`(ple.ngram_size - 1) * ple.heads_per_ngram` Zeilen der Breite
+`embedding_length_per_layer_input`, wie `ple_n_heads` in llama.cpp). Die Einbettung `token_embd` zählt wie bei den übrigen
+Bauarten ganz. Den Tokenizer nimmt der Rechenweg ggml aus den GGUF-Metadaten (`GgufTokenizer`), die Chat-Vorlage aus
+`quelle/gguf_metadaten.json` -- ein Herstellerordner ist nicht nötig.
 
 ## GGUF-Blöcke
 

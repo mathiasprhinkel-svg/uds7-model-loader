@@ -17,7 +17,7 @@ MODUL = Path(__file__).resolve().parents[1]
 
 def test_quellen_fassung_14_und_exporte() -> None:
     host = (MODUL / "nativ_ggml" / "uds7_ggml.cpp").read_text(encoding="utf-8")
-    assert "U7G_EXPORT int u7g_fassung() { return 16; }" in host and ggml.HOST_FASSUNG == 16
+    assert "U7G_EXPORT int u7g_fassung() { return 17; }" in host and ggml.HOST_FASSUNG == 17
     for s in ("U7G_EXPORT void u7g_zeit_setzen(int modus, const char * grenzen)", "U7G_EXPORT int64_t u7g_zeit_lesen(",
               "U7G_EXPORT void u7g_zeit_leeren(", "U7G_EXPORT int64_t u7g_zeit_rueckrufe("):
         assert s in host, s

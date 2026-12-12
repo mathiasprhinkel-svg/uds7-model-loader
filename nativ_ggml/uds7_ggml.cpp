@@ -25,6 +25,8 @@
 //     Teile: liegt jeder Teil roh, zusammenhängend und an 64 KiB ausgerichtet, werden die Teile als Ansichten nacheinander in einen
 //     reservierten zusammenhängenden Adressbereich gelegt (Windows: VirtualAlloc2 mit Platzhalter + MapViewOfFile3; Linux: mmap
 //     PROT_NONE + MAP_FIXED je Teil -- Linux UNVERIFIED); sonst Kopie Teil für Teil. Bit 5/6: Fehler erst, wenn die Ansicht scheitert
+//   Fassung 17 (Schichtteilung dichter Modelle, 12.12.2026): u7g_gpu_schichten_setzen(n) vor dem Laden -- n_gpu_layers der folgenden
+//     Ladevorgänge (< 0 = alle, Vorgabe); die vorderen Schichten rechnet die CPU (Wahl in ggml.gpu_schichten_waehlen)
 #include <memory>
 #include <algorithm>
 #include <atomic>
@@ -1505,7 +1507,7 @@ U7G_EXPORT const char * u7g_fehler() {
     return g_fehler.c_str();
 }
 
-U7G_EXPORT int u7g_fassung() { return 16; }
+U7G_EXPORT int u7g_fassung() { return 17; }
 
 // Gegenprobe der Umformung (Fassung 15): dieselbe Funktion wie beim Laden; 0 = gut, -1 Umformung ungültig, -2 Größen
 U7G_EXPORT int u7g_umformen(const char * umformung, int64_t zeile, const uint8_t * quelle, uint64_t quelle_bytes, uint8_t * ziel,
@@ -1666,6 +1668,11 @@ U7G_EXPORT void u7g_moe_cache_setzen(int64_t mib, int64_t reserve_mib) {
     g_moe_cache_reserve_mib = reserve_mib >= 0 ? reserve_mib : 2048;
 }
 
+// Schichtteilung (ab Fassung 17): n_gpu_layers der folgenden u7g_modell_laden*/u7g_modell_laden_datei; < 0 = alle Schichten auf die
+// haupt_karte (Vorgabe, wie bis Fassung 16). llama.cpp legt die letzten n (Ausgabeschicht mitgezählt) auf die Karte, den Rest auf die CPU.
+static std::atomic<int> g_gpu_schichten{-1};
+U7G_EXPORT void u7g_gpu_schichten_setzen(int n) { g_gpu_schichten = n < 0 ? -1 : n; }
+
 // Freier und gesamter Speicher der GPU-Geräte (Reihenfolge wie ggml), höchstens n Einträge; Rückgabe Anzahl
 U7G_EXPORT int u7g_karten(uint64_t * frei, uint64_t * gesamt, int n) {
     if (!g_offen) return -1;
@@ -1723,7 +1730,7 @@ U7G_EXPORT int64_t u7g_modell_laden_ex(const uint8_t * kopf, uint64_t kopf_bytes
         return -3;
     }
     llama_model_params mp = L.model_default_params();
-    mp.n_gpu_layers = -1;
+    mp.n_gpu_layers = g_gpu_schichten.load();   // Fassung 17: Schichtteilung (Vorgabe -1 = alle)
     mp.split_mode = LLAMA_SPLIT_MODE_NONE;
     mp.main_gpu = haupt_karte;
     mp.load_mtp = (schalter & 1) != 0;
@@ -1831,7 +1838,7 @@ U7G_EXPORT int64_t u7g_modell_laden_datei(const char * pfad, int n_cpu_moe, int 
     }
     auto * m = new Modell();
     llama_model_params mp = L.model_default_params();
-    mp.n_gpu_layers = -1;
+    mp.n_gpu_layers = g_gpu_schichten.load();   // Fassung 17: Schichtteilung (Vorgabe -1 = alle)
     mp.split_mode = LLAMA_SPLIT_MODE_NONE;
     mp.main_gpu = haupt_karte;
     mp.load_mode = mmap ? LLAMA_LOAD_MODE_MMAP : LLAMA_LOAD_MODE_NONE;

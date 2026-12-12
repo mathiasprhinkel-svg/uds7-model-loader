@@ -237,7 +237,7 @@ def test_lader_setzt_teile_zusammen_logits_gleich(tmp_path: Path, monkeypatch: p
 @mit_bibliothek
 def test_ggml_plan_zeile_s_und_alter_host_abgelehnt(geteilt: dict) -> None:
     with A.Uds7Modell(geteilt["ziel"]) as m:
-        assert ggml.HOST_FASSUNG == ggml.HOST_FASSUNG_TEILE == 16
+        assert ggml.HOST_FASSUNG_TEILE == 16 and ggml.HOST_FASSUNG >= ggml.HOST_FASSUNG_TEILE   # 17: Schichtteilung (12.12.2026)
         with pytest.raises(Uds7ModellFehler, match="Host-Fassung"):
             ggml.plan(m, 15)                                # Host Fassung 15 (BF16, Zeile U) kennt keine Teile
         zeilen = {z.split("\t")[1]: z.split("\t") for z in ggml.plan(m).splitlines()}
@@ -334,7 +334,7 @@ def test_host_quelle_kennt_planzeile_s_und_teilansicht() -> None:
     """Host-Plan an der Quelle (gebaut wird Fassung 16 erst nach dem ): Zeile S im Planleser mit Summenprüfung, Kopie
     Teil für Teil, Teilansicht über Platzhalter (Windows) bzw. MAP_FIXED (Linux), Fehler bei Bit 5/6 erst, wenn die Ansicht scheitert."""
     cpp = (Path(__file__).resolve().parents[1] / "nativ_ggml" / "uds7_ggml.cpp").read_text(encoding="utf-8")
-    assert "U7G_EXPORT int u7g_fassung() { return 16; }" in cpp
+    assert "U7G_EXPORT int u7g_fassung() { return 17; }" in cpp
     assert 'f[0] == "S" && f.size() >= 4 && f.size() == 4 + 3 * std::stoull(f[3])' in cpp and "Teile ergeben" in cpp
     assert "static bool geteilt_setzen(" in cpp and "static bool teilbereich_oeffnen(" in cpp
     assert "MEM_RESERVE_PLACEHOLDER" in cpp and "MapViewOfFile3" in cpp and "MEM_PRESERVE_PLACEHOLDER" in cpp

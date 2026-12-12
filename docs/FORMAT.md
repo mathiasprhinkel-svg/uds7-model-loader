@@ -61,14 +61,14 @@ Herkunftsprüfung sowie `belege.uds7` sind zstd-gepackt.
 | `quelle` | `art` (safetensors/gguf), `pfad`, `repo`, `revision`, `lizenz`, `pruefsummen` (Liste und ihre SHA-256), `geprueft_gegen_liste`, `dateien` (Bytes und SHA-256 je benutzter Quelldatei) |
 | `lizenz` | Lizenz der Quelle (Pflicht) |
 | `teil` | `null` oder Ausschnitt `{schichten, vollstaendig: false, grund}` – ein Teil ist nicht ladbar |
-| `bauart` | `familie`, `lader` (Register hat die Familie), bei GGUF `konfiguration` (Metadaten ohne lange Listen) |
+| `bauart` | `familie`, `lader` (die Bauart hat einen eigenen Python-Rechenweg), `rechenwege` (ab 0.10.2, etwa `["ggml"]` bei qwen4exp, `["python", "ggml"]` sonst, leer ohne Bauart), bei GGUF `konfiguration` (Metadaten ohne lange Listen) |
 | `begleit` | Begleitdatei → Mitglied, Bytes, SHA-256 |
 | `archive` | Archiv → Bytes, SHA-256 der Datei, Rohbytes, Quote, Lese- und Packzeit |
 | `tensoren` | je Tensor `name`, `dtype`, `form`, `bytes`, `sha256` der Rohbytes (des ganzen Tensors), `archiv`, `mitglied`, `quelle` (Datei und ihre SHA-256); geteilt statt `archiv` und `mitglied` die Liste `teile` mit je `archiv`, `mitglied`, `versatz`, `bytes`, `sha256` des Teils; bei get_rows- und Expertentensoren `ablage` (Urteil) |
 | `max_datei` | (Schema 2) `grenze` in Bytes, `teil_rohbytes`, `geteilt` (Namen der geteilten Tensoren) |
 | `experten` | `regel` (`gate_up_fused` oder bei GGUF `gguf_getrennt`), `zerlegung`, `rollen`, `schichten` → Archiv, Bytes, SHA-256, `n`, `formen`, `quelltensoren` |
 | `begleit_pruefung` | nur mit `begleit_aus`: Ordner, SHA-256 je übernommener Datei, Vokabelzahl, `nur_in_gguf` (Token-IDs nur in der GGUF), `merges_gleich`, Vorlage gleich |
-| `zaehlung` | aus den Tensorformen gezählt: `parameter` (alle abgelegten Tensoren), `parameter_experten`, `parameter_gerechnet` (Tensoren, die die Bauart rechnet, mit allen Experten), `parameter_nur_abgelegt` (etwa Bild- und MTP-Teil), `parameter_aktiv` (gerechnete übrige + top-k Experten je Schicht) mit `aktiv_regel` |
+| `zaehlung` | aus den Tensorformen gezählt: `parameter` (alle abgelegten Tensoren), `parameter_experten`, `parameter_gerechnet` (Tensoren, die die Bauart rechnet, mit allen Experten), `parameter_nur_abgelegt` (etwa Bild- und MTP-Teil), bei qwen4exp `parameter_ple` (PLE-Tabelle), `parameter_aktiv` (gerechnete übrige + top-k Experten je Schicht) mit `aktiv_regel` |
 | `werkzeug` | Modul, Fassung, Stand der Bibliothek |
 
 ## Expertenindex `index.json` (Schema `uds7modell.experten/1`)

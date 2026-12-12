@@ -50,7 +50,7 @@ KOPF_ARCHIV = "ggml-kopf.uds7"
 KOPF_INFO = "ggml_kopf.json"
 HOST_NAMEN = {"win32": "uds7_ggml.dll", "darwin": "libuds7_ggml.dylib"}
 HOST_SONST = "libuds7_ggml.so"
-HOST_FASSUNG = 16
+HOST_FASSUNG = 17
 #: erste Host-Fassung mit Plan-Zeile S (Tensor aus Teilarchiven, Repository 0.2); bis dahin lehnt `plan` ein geteiltes Modell ab
 HOST_FASSUNG_TEILE = 16
 SPEC_NAMEN = {"win32": "uds7_spec.dll", "darwin": "libuds7_spec.dylib"}
@@ -417,7 +417,8 @@ def host(pfad: str | os.PathLike[str] | None = None, llama_ordner: str | os.Path
                                   ("u7g_leser_zaehler", c.c_int, [I64, U64P]),
                                   ("u7g_zeit_setzen", None, [c.c_int, c.c_char_p]), ("u7g_zeit_lesen", I64, [I64, P, I64]),
                                   ("u7g_zeit_leeren", None, [I64]), ("u7g_zeit_rueckrufe", I64, [I64]),
-                                  ("u7g_umformen", c.c_int, [c.c_char_p, I64, P, c.c_uint64, P, c.c_uint64])):
+                                  ("u7g_umformen", c.c_int, [c.c_char_p, I64, P, c.c_uint64, P, c.c_uint64]),
+                                  ("u7g_gpu_schichten_setzen", None, [c.c_int])):
             f = getattr(lib, name)
             f.restype, f.argtypes = rueck, args
         if lib.u7g_fassung() != HOST_FASSUNG:
@@ -563,6 +564,83 @@ def cpu_moe_waehlen(groessen: dict[str, int], frei: int, reserve_gb: float = RES
         bedarf -= je[s]
         n = s + 1
     return n
+
+
+#: Bytes je Wert des K/V-Caches (Tempo ggml_kv; None = F16) für `kontext_bedarf`; q8_0/q4_0 als Blockgröße / 32 Werte
+KV_BYTES = {"f16": 2.0, "q8_0": 34 / 32, "q4_0": 18 / 32}
+
+
+def kontext_bedarf(md: dict[str, Any], n_ctx: int, kv: str | None = None, n_rs: int = 0) -> int:
+    """Kartenbytes des Kontexts aus den GGUF-Metadaten (Auftrag 12.12.2026, dichte Modelle): K/V-Cache der Aufmerksamkeitsschichten
+    (n_ctx × head_count_kv × (key_length + value_length) × Bytes je Wert; mit full_attention_interval nur jede n-te Stammschicht)
+    und die Zustände rekurrenter Schichten (ssm.*: state_size × inner_size × 4 Byte, Faltung (conv_kernel - 1) × (inner_size +
+    2 × group_count × state_size) × 4 Byte je Zustand, `n_rs` zusätzliche Zustände der Spekulation). Gegenprobe qwen3.8:27b (Ollama-
+    Protokoll 12.12.2026, 4096 Zellen): K/V 256,00 MiB, gerechnet 256,00 MiB. Ohne die Schlüssel: 0."""
+    arch = md.get("general.architecture")
+    if not arch or f"{arch}.block_count" not in md:
+        return 0
+    name = str(kv).lower() if kv else "f16"
+    if name not in KV_BYTES:
+        raise Uds7ModellFehler(f"Tempo ggml_kv {kv!r}: erlaubt sind {', '.join(KV_BYTES)}")
+
+    def g(k: str) -> int:
+        w = md.get(f"{arch}.{k}")
+        return max(int(x) for x in w) if isinstance(w, list) else int(w or 0)
+
+    stamm = g("block_count") - g("nextn_predict_layers")
+    intervall = g("full_attention_interval")
+    n_attn = stamm // intervall if intervall > 0 else stamm
+    kopf_dim = g("attention.key_length") or g("embedding_length") // max(1, g("attention.head_count"))
+    wert_dim = g("attention.value_length") or kopf_dim
+    aus = int(n_attn * int(n_ctx) * g("attention.head_count_kv") * (kopf_dim + wert_dim) * KV_BYTES[name])
+    if g("ssm.state_size") and g("ssm.inner_size"):
+        n_rek = stamm - n_attn
+        zustand = g("ssm.state_size") * g("ssm.inner_size") * 4
+        faltung = max(0, g("ssm.conv_kernel") - 1) * (g("ssm.inner_size") + 2 * g("ssm.group_count") * g("ssm.state_size")) * 4
+        aus += n_rek * (zustand + faltung * (1 + max(0, int(n_rs))))
+    return aus
+
+
+def gpu_schichten_waehlen(groessen: dict[str, int], frei: int, reserve: int, *, n_schichten: int, mtp_ab: int | None = None,
+                          mtp_geladen: bool = False, mtp_ram: bool = False, cpu_moe: int = 0, kontext: int = 0) -> int:
+    """n_gpu_layers für den Host (Fassung 17, `u7g_gpu_schichten_setzen`): -1, wenn alles in den freien Kartenspeicher `frei` passt,
+    sonst so viele Schichten von hinten (Ausgabeschicht zuerst, dann die letzten Blöcke; wie llama.cpp i_gpu_start), dass Tensoren,
+    Kontext und `reserve` passen -- die vorderen Schichten rechnet die CPU (Teilung statt Überladen, Auftrag 12.12.2026).
+
+    `n_schichten` = block_count (llama.cpp zählt die nextn-Schicht mit, auch ungeladen); `cpu_moe` = Stammschichten, deren Experten
+    schon im RAM liegen (zählen nicht zur Karte); `kontext` = `kontext_bedarf`, gleichmäßig auf die Stammschichten verteilt (K/V und
+    Zustände einer CPU-Schicht liegen im RAM). Passt selbst ohne jede Blockschicht nichts (Ausgabe + Reserve > frei): Uds7ModellFehler."""
+    schicht: dict[int, int] = {s: 0 for s in range(int(n_schichten))}
+    ausgabe = 0                                 # Tensoren außerhalb der Blöcke (output, output_norm …), immer auf der Karte
+    for name, b in groessen.items():
+        if name in HOST_EINGABE:
+            continue
+        if not name.startswith("blk."):
+            ausgabe += int(b)
+            continue
+        s = int(name.split(".")[1])
+        mtp_schicht = mtp_ab is not None and s >= mtp_ab
+        if mtp_schicht and not mtp_geladen:
+            continue
+        if name.endswith("_exps.weight") and (mtp_ram if mtp_schicht else s < int(cpu_moe)):
+            continue
+        schicht[s] = schicht.get(s, 0) + int(b)
+    stamm = [s for s in schicht if mtp_ab is None or s < mtp_ab]
+    for s in stamm:
+        schicht[s] += int(kontext) // max(1, len(stamm))
+    bedarf = ausgabe + sum(schicht.values()) + int(reserve)
+    if bedarf <= frei:
+        return -1
+    if ausgabe + int(reserve) > frei:
+        raise Uds7ModellFehler(f"Rechenweg ggml: selbst ohne Blockschicht passt nichts auf die Karte -- Ausgabe {ausgabe >> 20} MiB + "
+                               f"Reserve {int(reserve) >> 20} MiB > frei {int(frei) >> 20} MiB")
+    n_cpu = 0
+    for s in sorted(schicht):
+        if bedarf <= frei:
+            break
+        bedarf -= schicht[s]
+        n_cpu = s + 1
+    return int(n_schichten) + 1 - n_cpu
 
 
 class GgufTokenizer:
@@ -885,6 +963,15 @@ class _OhnePager:
         pass
 
 
+def _ram_frei() -> int | None:
+    """Verfügbarer Arbeitsspeicher (psutil `available`, mit Dateicache), ohne psutil None."""
+    try:
+        import psutil
+    except ImportError:
+        return None
+    return int(psutil.virtual_memory().available)
+
+
 def ram_probe(wann: str) -> dict[str, Any]:
     """RAM des eigenen Prozesses (MiB) für die Phasen des Ladens: Arbeitssatz, privat (Commit), dazu die Spitzen seit Prozessstart
     (Windows: peak_wset, peak_pagefile = Spitze privat). Ohne psutil nur die Phase."""
@@ -964,6 +1051,79 @@ def moe_quelle(wahl: Any, eintraege: Iterable[dict[str, Any]], ram_schichten: in
         raise Uds7ModellFehler(f"ggml_moe_quelle {wahl}: {len(gepackt)} Expertentensoren nicht roh abgelegt"
                                f"{' (' + gepackt[0] + ' …)' if gepackt else ' (keine Expertentensoren)'} -- neu konvertieren")
     return str(wahl), gepackt
+
+
+#: Reserve des Arbeitsspeichers, die nach dem Kopieren der sonst abgebildeten Tensoren frei bleiben muss (Vorgabe `ggml_abbild`).
+#: Gemessen 12.12.2026 an qwen4:35b-a3b Q4_K_M (cpu_moe 12, 20,0 GB abgebildet): mit Kopie liegt der Prozess nach dem Laden bei
+#: 20,2 GB Arbeitssatz, die Spitze beim Laden 4,4 GB darüber (24,6 GB); 16 GB Reserve decken diese Spitze, das System und einen
+#: zweiten Lauf daneben -- derselbe Wert wie `lader.TEMPO_VORGABE['ram_reserve_gb']` für den eigenen Rechenweg.
+ABBILD_RESERVE_GB = 16.0
+#: Blockgröße und Fäden für das Vorwärmen des Datei-Abbilds
+VORWAERM_BLOCK = 16 * 2**20
+VORWAERM_FAEDEN = 8
+
+
+def abbild_bytes(eintraege: Iterable[dict[str, Any]], cpu_moe: int) -> tuple[int, list[str]]:
+    """(Bytes, Archive) der Tensoren, die der Host als Datei-Abbild nimmt statt sie zu kopieren: roh abgelegt (`ABLAGE_ROH`, geteilt
+    nur an 64 KiB ausgerichtet wie in `moe_quelle`) und im Arbeitsspeicher -- Experten der Schichten unter `cpu_moe` und roh abgelegte
+    Nicht-Experten (get_rows-Tabellen wie per_layer_token_embd). qwen4 bei cpu_moe 12: 20.000.575.488 B, gleich bytes_datei_abbild."""
+    b, archive = 0, set()
+    for e in eintraege:
+        name, abl = str(e.get("name", "")), e.get("ablage") or {}
+        if abl.get("art") != ABLAGE_ROH or ("teile" in e and not abl.get("ausgerichtet")):
+            continue
+        if name.endswith("_exps.weight") and not (name.startswith("blk.") and int(name.split(".")[1]) < int(cpu_moe)):
+            continue
+        b += int(e["bytes"])
+        archive.update(str(x["archiv"]) for x in e["teile"]) if "teile" in e else archive.add(str(e["archiv"]))
+    return b, sorted(archive)
+
+
+def abbild_waehlen(vorgabe: Any, abbild_b: int, ram_frei: int | None, reserve_b: int) -> tuple[bool, bool, str]:
+    """(kopieren, vorwärmen, Grund) für die Tensoren aus `abbild_bytes`. Vorgabe False = kopieren, True = Abbild, "vorwaermen" =
+    Abbild mit Vorwärmen; None = kopieren, wenn danach noch `reserve_b` frei bleibt (schnell ab der ersten Antwort, Laden länger),
+    sonst Abbild mit Vorwärmen (die Seiten liegen vor der ersten Antwort im Dateicache). Ohne bekannten freien Speicher: Abbild."""
+    gb = lambda x: f"{x / 1e9:.1f} GB"
+    if vorgabe is False:
+        return True, False, "vorgegeben: kopieren (ggml_abbild=false)"
+    if vorgabe is True:
+        return False, False, "vorgegeben: Datei-Abbild (ggml_abbild=true)"
+    if vorgabe == "vorwaermen":
+        return False, True, "vorgegeben: Datei-Abbild mit Vorwärmen (ggml_abbild=vorwaermen)"
+    if vorgabe is not None:
+        raise Uds7ModellFehler(f"ggml_abbild {vorgabe!r}: None, false, true oder \"vorwaermen\"")
+    if abbild_b <= 0:
+        return False, False, "nichts abgebildet (keine roh abgelegten Tensoren im Arbeitsspeicher)"
+    if ram_frei is None:
+        return False, True, f"Datei-Abbild mit Vorwärmen: freier Arbeitsspeicher unbekannt ({gb(abbild_b)} abgebildet)"
+    rest = int(ram_frei) - int(abbild_b)
+    if rest >= reserve_b:
+        return True, False, f"kopieren: frei {gb(ram_frei)}, Kopie {gb(abbild_b)}, Rest {gb(rest)} >= Reserve {gb(reserve_b)}"
+    return False, True, (f"Datei-Abbild mit Vorwärmen: frei {gb(ram_frei)}, Kopie {gb(abbild_b)}, Rest {gb(rest)} < Reserve "
+                         f"{gb(reserve_b)}")
+
+
+def abbild_vorwaermen(pfade: Iterable[str | os.PathLike[str]], *, faeden: int = VORWAERM_FAEDEN,
+                      block: int = VORWAERM_BLOCK) -> dict[str, Any]:
+    """Archive einmal ganz lesen (je Datei ein Faden, Blöcke zu `block` Byte), damit das Datei-Abbild des Hosts beim ersten Rechnen
+    aus dem Dateicache des Systems kommt statt von der Platte. Fehlende Dateien werden genannt, nicht gelesen."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    pfade = [Path(x) for x in pfade]
+    da = [x for x in pfade if x.is_file()]
+
+    def lesen(x: Path) -> int:
+        n = 0
+        with x.open("rb", buffering=0) as f:
+            puffer = bytearray(block)
+            while k := f.readinto(puffer):
+                n += k
+        return n
+
+    t0 = time.perf_counter()
+    with ThreadPoolExecutor(max_workers=max(1, int(faeden))) as ex:
+        n = sum(ex.map(lesen, da))
+    return {"dateien": len(da), "bytes": n, "s": round(time.perf_counter() - t0, 3), "fehlend": [str(x) for x in pfade if not x.is_file()]}
 
 
 def moe_cache_zaehler_lesen(werte: Sequence[int]) -> dict[str, Any]:
@@ -1058,7 +1218,7 @@ def zeit_auswerten(saetze: Sequence[dict[str, Any]], *, schritte: int) -> dict[s
         z["anzahl"] += 1
         z["ns"] += s["ns"]
         z["netto_ns"] += 0 if d in ZEIT_OHNE_KERNEL else max(0, s["ns"] - g)
-    ms = lambda ns: ns / 1e6 / schritte   # noqa: E731
+    ms = lambda ns: ns / 1e6 / schritte
     aus_op = {}
     for d, e in sorted(je_op.items(), key=lambda kv: -kv[1]["ns"]):
         r = {"anzahl": e["anzahl"], "ms_je_token": round(ms(e["ns"]), 6), "netto_ms_je_token": round(ms(e["netto_ns"]), 6),
@@ -1082,6 +1242,76 @@ def leser_zaehler_lesen(werte: Sequence[int]) -> dict[str, Any]:
             "host_suche_ms": round(w[7] / 1e6, 3), "faeden": w[8], "plaetze": w[9], "stueck_bytes": w[10]}
 
 
+#: Rechenfäden der CPU, wenn sie Schichten rechnet (Schichtteilung): logische Kerne minus FAEDEN_ABZUG. Gemessen 12.12.2026 an
+#: qwen3.8:27b (4 Schichten auf der CPU, 18 logische Kerne, MTP n 3): 4 (llama-Vorgabe) 14,7/24,0, 9 17,6/32,3, 14 18,2/34,7,
+#: 18 17,6/34,0 Token/s ohne/mit Spekulation; Token in allen Fällen gleich
+FAEDEN_ABZUG = 4
+
+
+def faeden_vorgabe(w: Any, gpu_schichten: int) -> int:
+    """Tempo ggml_faeden: gesetzt = diese Zahl; sonst bei Schichtteilung (gpu_schichten >= 0) logische Kerne - FAEDEN_ABZUG
+    (mindestens 1), ohne Teilung 0 (Vorgabe von llama.cpp, wie bis Host-Fassung 16)."""
+    if w:
+        return int(w)
+    return max(1, (os.cpu_count() or 8) - FAEDEN_ABZUG) if int(gpu_schichten) >= 0 else 0
+
+
+def mtp_vorgabe(w: Any, md: dict[str, Any], namen: Iterable[str], art: str) -> tuple[Any, str]:
+    """(ggml_mtp, Grund): vorgegeben bleibt vorgegeben ("aus"/False = ohne); None = automatisch -- "eigen" für ein dichtes Modell mit
+    eigener nextn-Schicht auf einer Karte (qwen3.8:27b, 12.12.2026: Token aller 6 Antworten ohne und mit Spekulation gleich bei
+    n_max 3; n_max 4 wich in 2 von 6 ab), sonst ohne: MoE-Modelle wichen gierig ab (Messung 10.12.2026), ohne Karte kein Gewinn."""
+    if w is not None:
+        return (None if w is False or w == "aus" else w), "vorgegeben"
+    if art == "cpu":
+        return None, "aus: Gerät cpu"
+    arch = md.get("general.architecture")
+    if not arch or int(md.get(f"{arch}.nextn_predict_layers") or 0) < 1:
+        return None, "aus: Modell ohne nextn-Schicht"
+    if schichten_mit_exps(namen):
+        return None, "aus: MoE-Modell (gierige Spekulation dort nicht tokengleich, Messung 10.12.2026)"
+    return "eigen", "eigen: dichtes Modell mit nextn-Schicht (Token gleich ohne/mit Spekulation belegt an qwen3.8:27b, n_max 3)"
+
+
+def gpu_schichten_vorgabe(w: Any) -> int | None:
+    """Tempo ggml_gpu_schichten: None = aus dem Kartenbedarf wählen (`gpu_schichten_waehlen`), -1 = alle Schichten auf die Karte
+    (wie bis Host-Fassung 16, ohne Prüfung), sonst n_gpu_layers >= 0 (llama.cpp-Zählung, Ausgabeschicht mitgezählt)."""
+    if w is None:
+        return None
+    if isinstance(w, bool) or not isinstance(w, int) or w < -1:
+        raise Uds7ModellFehler(f"ggml_gpu_schichten {w!r}: None, -1 (alle) oder eine Zahl ab 0")
+    return int(w)
+
+
+def _teilung(modell: A.Uds7Modell, mtp: A.Uds7Modell | None, mtp_info: dict[str, Any] | None, tempo: dict[str, Any], art: str,
+             frei: int, cpu_moe: int, mit_cache: bool, n_rs: int) -> tuple[int, int]:
+    """(n_gpu_layers, Kontextbytes) für `laden`: Vorgabe aus dem Tempo, sonst gewählt, wenn eine Karte rechnet, kein Expertencache
+    an ist und die Experten aller Stammschichten schon im RAM liegen (dichte Modelle: keine Experten) -- bei MoE-Modellen verschiebt
+    zuerst `cpu_moe_waehlen` Experten, ganze Schichten erst danach."""
+    w = gpu_schichten_vorgabe(tempo.get("ggml_gpu_schichten"))
+    md = gguf_metadaten(modell)
+    n_ctx = int(tempo.get("ggml_ctx") or 4096)
+    kontext = kontext_bedarf(md, n_ctx, tempo.get("ggml_kv"), n_rs)
+    if w is not None:
+        return w, kontext
+    if art == "cpu" or mit_cache:
+        return -1, kontext
+    groessen = {n: int(e["bytes"]) for n, e in _soll(modell).items()}
+    ab = mtp_info["schicht"] if mtp_info else nextn_ab(md)
+    if mtp is not None:
+        groessen.update({n: int(e["bytes"]) for n, e in _soll(mtp).items() if n.startswith("blk.") and int(n.split(".")[1]) >= ab})
+    stamm_exps = [s for s in schichten_mit_exps(groessen) if ab is None or s < ab]
+    if stamm_exps and cpu_moe <= max(stamm_exps):
+        return -1, kontext
+    bloecke = [int(n.split(".")[1]) for n in groessen if n.startswith("blk.")]
+    arch = md.get("general.architecture")
+    n_schichten = max(int(md.get(f"{arch}.block_count") or 0), max(bloecke, default=-1) + 1)
+    if mtp is not None:
+        n_schichten = max(n_schichten, int(ab) + 1)
+    reserve = int(float(tempo.get("ggml_reserve_gb") or reserve_gb(int(tempo.get("ggml_batch") or BATCH))) * 1e9)
+    return gpu_schichten_waehlen(groessen, frei, reserve, n_schichten=n_schichten, mtp_ab=ab, mtp_geladen=mtp_info is not None,
+                                 mtp_ram=bool(tempo.get("ggml_mtp_ram")), cpu_moe=cpu_moe, kontext=kontext), kontext
+
+
 def laden(ordner: Path | str, *, geraet: Any = "cpu", tempo: dict[str, Any]) -> GgmlModell:
     """Modell über den Host laden: Kopf (geprüft), Plan, Tensoren aus UDS7 direkt in die ggml-Puffer, Kontext. `geraet`: cuda[:N],
     vulkan[:N] (Ordner von llama.cpp mit ggml-vulkan, ohne ggml-cuda) oder cpu (nur wenn ggml keine Karte sieht), `geraet_lesen`."""
@@ -1103,15 +1333,21 @@ def laden(ordner: Path | str, *, geraet: Any = "cpu", tempo: dict[str, Any]) -> 
         kopf, kopf_info = kopf_laden(modell, tempo.get("ggml_kopf"))
         p = plan(modell)
         soll = set(_soll(modell))
-        if str(tempo.get("ggml_mtp") or "") == "eigen":
+        mtp_wahl, mtp_grund = mtp_vorgabe(tempo.get("ggml_mtp"), gguf_metadaten(modell), soll, art)
+        if mtp_wahl == "eigen" and mtp_grund != "vorgegeben":   # automatisch: ohne Bibliothek uds7_spec ohne Spekulation, mit Grund
+            try:
+                spek_bibliothek(lib, tempo.get("ggml_spec"))
+            except Uds7ModellFehler as f:
+                mtp_wahl, mtp_grund = None, f"aus: {f}"
+        if mtp_wahl == "eigen":
             # nextn-Schicht im Modell selbst (etwa qwen4exp aus Ollama): kein zweites Modell, nur load_mtp und die Spekulation
             mtp_schicht = mtp_schicht_eigen(gguf_metadaten(modell), modell.name)
             schalter = 1 | ((2 | (mtp_schicht << 8)) if tempo.get("ggml_mtp_ram") else 0)
             mtp_info = {"ordner": "im Modell", "schicht": mtp_schicht, "n_max": n_mtp, "experten_im_ram": bool(tempo.get("ggml_mtp_ram")),
                         "tensor_bytes": 0}   # schon in kopf_info.tensor_bytes enthalten
             spek = spek_bibliothek(lib, tempo.get("ggml_spec"))
-        elif tempo.get("ggml_mtp"):
-            mtp = A.Uds7Modell(tempo["ggml_mtp"])
+        elif mtp_wahl:
+            mtp = A.Uds7Modell(mtp_wahl)
             kopf_mtp, mtp_info = kopf_laden(mtp)
             kopf = kopf_mit_mtp(kopf, kopf_mtp)
             p += plan(mtp)
@@ -1147,8 +1383,23 @@ def laden(ordner: Path | str, *, geraet: Any = "cpu", tempo: dict[str, Any]) -> 
             cpu_moe = cpu_moe_waehlen(groessen, k[karte][0],
                                       float(tempo.get("ggml_reserve_gb") or reserve_gb(int(tempo.get("ggml_batch") or BATCH))),
                                       mtp_ab=ab, mtp_geladen=mtp_info is not None, mtp_ram=bool(tempo.get("ggml_mtp_ram")))
-        if tempo.get("ggml_abbild") is False:   # Fassung 9, Bit 3: roh abgelegte Tensoren trotzdem kopieren (Vergleich)
+        # Fassung 17 (12.12.2026): Schichtteilung statt Überladen, wenn das Modell trotz cpu_moe nicht auf die Karte passt
+        gpu_schichten, kontext_b = _teilung(modell, mtp, mtp_info, tempo, art, k[karte][0] if art != "cpu" else 0, int(cpu_moe),
+                                            bool(cache_mib), n_mtp if spek is not None else 0)
+        lib.u7g_gpu_schichten_setzen(int(gpu_schichten))
+        # Fassung 9, Bit 3: roh abgelegte Tensoren kopieren statt abbilden; Vorgabe (12.12.2026) über `abbild_waehlen`
+        abbild_b, abbild_archive = abbild_bytes(modell.manifest["tensoren"], int(cpu_moe)) if art != "cpu" and not cache_mib else (0, [])
+        if art == "cpu" or cache_mib:
+            kopieren = tempo.get("ggml_abbild") is False
+            vorwaermen, abbild_grund = False, ("vorgegeben: kopieren (ggml_abbild=false)" if kopieren else
+                                               f"wie bisher: {'Gerät cpu' if art == 'cpu' else 'Expertencache'}")
+        else:
+            kopieren, vorwaermen, abbild_grund = abbild_waehlen(
+                tempo.get("ggml_abbild"), abbild_b, _ram_frei(),
+                int(float(tempo.get("ggml_abbild_reserve_gb") or ABBILD_RESERVE_GB) * 1e9))
+        if kopieren:
             schalter |= 8
+        vorwaerm = abbild_vorwaermen([modell.ordner / a for a in abbild_archive]) if vorwaermen else None
         zeiten = (c.c_double * 4)()
         t1 = time.perf_counter()
         handle = int(lib.u7g_modell_laden_ex(c.c_char_p(kopf), len(kopf), p.encode("utf-8"), int(cpu_moe), karte,
@@ -1171,12 +1422,13 @@ def laden(ordner: Path | str, *, geraet: Any = "cpu", tempo: dict[str, Any]) -> 
         lib.u7g_gesetzt(handle, puffer, n + 1)
         gesetzt = [z for z in puffer.value.decode("utf-8").split("\n") if z]
         n_ctx = int(tempo.get("ggml_ctx") or lader.NUM_CTX_VORGABE)
+        faeden = faeden_vorgabe(tempo.get("ggml_faeden"), int(gpu_schichten))
         n_rs, n_out = (n_mtp, 1 + n_mtp) if spek is not None else (0, 0)
         lib.u7g_spur_setzen(1 if tempo.get("ggml_spur") else 0)
         z_modus, z_grenzen = zeit_modus(tempo)
         lib.u7g_zeit_setzen(z_modus, z_grenzen.encode("utf-8"))
         lib.u7g_moe_cache_setzen(cache_mib, cache_reserve)
-        kontext = int(lib.u7g_kontext_ex(handle, n_ctx, int(tempo.get("ggml_batch") or BATCH), int(tempo.get("ggml_faeden") or 0),
+        kontext = int(lib.u7g_kontext_ex(handle, n_ctx, int(tempo.get("ggml_batch") or BATCH), faeden,
                                          int(tempo.get("ggml_flash", -1)), kv_typ(tempo.get("ggml_kv")), n_rs, n_out, n_out))
         ram_phasen.append(ram_probe("nach_kontext"))
         lib.u7g_moe_cache_setzen(0, cache_reserve)   # nur dieser Kontext; der MTP-Kontext und spätere bleiben ohne Cache
@@ -1184,7 +1436,7 @@ def laden(ordner: Path | str, *, geraet: Any = "cpu", tempo: dict[str, Any]) -> 
             raise Uds7ModellFehler(f"ggml Kontext: {lib.u7g_fehler().decode('utf-8', 'replace')} ({kontext})")
         if spek is not None:
             spek_handle = int(spek.u7s_neu_ex(lib.u7g_llama_modell(handle), lib.u7g_llama_kontext(kontext), n_mtp,
-                                              int(tempo.get("ggml_faeden") or 0), int(tempo.get("ggml_spec_typen") or 1)))
+                                              faeden, int(tempo.get("ggml_spec_typen") or 1)))
             if spek_handle <= 0:
                 raise Uds7ModellFehler(f"MTP-Spekulation: {spek.u7s_fehler().decode('utf-8', 'replace')} ({spek_handle})")
             breite = int(tempo.get("ggml_mtp_breite") or 0)
@@ -1208,6 +1460,8 @@ def laden(ordner: Path | str, *, geraet: Any = "cpu", tempo: dict[str, Any]) -> 
         modell.close()
         raise
     stand = {"vorgabe": tempo, "rechenweg": "ggml", "geraet": geraet, "n_ctx": n_ctx, "cpu_moe": int(cpu_moe), "karte_frei_vorher": k[karte][0] if k else None,
+             "gpu_schichten": int(gpu_schichten), "kontext_bedarf_bytes": int(kontext_b), "faeden": faeden, "mtp_grund": mtp_grund,
+             "abbild_grund": abbild_grund, "abbild_bytes_gewaehlt": int(abbild_b), "abbild_vorwaermen": vorwaerm,
              "kopf": kopf_info, "host": {"bibliothek": lib._pfad, "llama": lib._llama, "udisco": lib._udisco}, "ram_phasen": ram_phasen,
              "geladen": {"tensoren": int(zeiten[3]), "bytes": int(zeiten[2]), "lese_s": round(zeiten[0], 3), "setz_s": round(zeiten[1], 3),
                          "lese_dicht_s": round(lz[0], 3), "lese_experten_s": round(lz[1], 3), "bytes_dicht": int(lz[2]),
@@ -1231,11 +1485,14 @@ def laden(ordner: Path | str, *, geraet: Any = "cpu", tempo: dict[str, Any]) -> 
 
 
 __all__ = [
+    "ABBILD_RESERVE_GB",
     "ABLAGE_ROH",
     "BATCH",
+    "FAEDEN_ABZUG",
     "GERAETE",
     "KOPF_ARCHIV",
     "KOPF_BEGLEIT",
+    "KV_BYTES",
     "MOE_CACHE_RESERVE_MIB",
     "MOE_QUELLEN",
     "MOE_SCHALTER",
@@ -1243,13 +1500,20 @@ __all__ = [
     "SCHEMA_KOPF",
     "GgmlModell",
     "GgufTokenizer",
+    "abbild_bytes",
+    "abbild_vorwaermen",
+    "abbild_waehlen",
     "backend_pruefen",
     "cpu_moe_waehlen",
     "cpu_pruefen",
+    "faeden_vorgabe",
     "geraet_lesen",
     "gguf_metadaten",
+    "gpu_schichten_vorgabe",
+    "gpu_schichten_waehlen",
     "host",
     "karten_bedarf",
+    "kontext_bedarf",
     "kopf_aus_gguf",
     "kopf_ergaenzen",
     "kopf_laden",
@@ -1262,6 +1526,7 @@ __all__ = [
     "moe_cache_zaehler_lesen",
     "moe_quelle",
     "mtp_schicht_eigen",
+    "mtp_vorgabe",
     "nextn_ab",
     "plan",
     "ram_probe",

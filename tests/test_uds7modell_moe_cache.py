@@ -59,7 +59,7 @@ def test_quellen_stimmen() -> None:
     """Host, Patch und Vorgabe passen zusammen: Fassung 15 (seit der BF16-Umformung), beide Exporte, Schalter Bit 4, sechste Patchstelle."""
     host = (MODUL / "nativ_ggml" / "uds7_ggml.cpp").read_text(encoding="utf-8")
     patch = (MODUL / "nativ_ggml" / "patches" / "llama-b13146-init-from-user-optional.patch").read_text(encoding="utf-8")
-    assert "U7G_EXPORT int u7g_fassung() { return 16; }" in host and ggml.HOST_FASSUNG == 16
+    assert "U7G_EXPORT int u7g_fassung() { return 17; }" in host and ggml.HOST_FASSUNG == 17
     for s in ("U7G_EXPORT void u7g_moe_cache_setzen(", "U7G_EXPORT int u7g_moe_cache_zaehler(", "schalter & 16",
               "llama_moe_cache_get_stats", "cp.moe_cache_cpu_share = 0.0f;"):
         assert s in host, s

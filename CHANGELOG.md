@@ -1,5 +1,16 @@
 # Änderungen
 
+## 0.2.2 – Vorschau
+
+- **Bauart Qwen4** (`qwen4_moe`, GGUF `qwen4exp`, etwa Qwen4-35B-A3B): konvertieren, `pruefen --quelle`, `gguf-export` bytegleich und Rechnen über den Rechenweg ggml. Die Zählung kennt Experten und die Per-Layer-Embedding-Tabelle (aktiv je Token nur die nachgeschlagenen Zeilen); die MTP-Schicht wird abgelegt. Der eigene Python-Rechenweg lehnt Qwen4 mit Grund ab, ebenso eine safetensors-Quelle.
+- `uds7modell info` und das Manifest nennen die Rechenwege einer Bauart (`bauart.rechenwege`).
+- **Schichtteilung dichter Modelle:** Host `uds7_ggml` Fassung 17 (`u7g_gpu_schichten_setzen`); der Lader zählt den Bedarf von K/V-Cache und rekurrenten Zuständen und legt so viele Schichten auf die Karte, wie mit Kontext und Reserve passen (`--tempo ggml_gpu_schichten` setzt die Zahl fest). Vorher lud ein dichtes Modell, das knapp nicht passte, über die Karte hinaus (Qwen3.8-27B auf 16 GB: 3,10 statt 34,44 Token/s).
+- **Vorgaben:** Rechenweg ggml, wenn Host, llama.cpp und GGUF-Kopf gefunden werden (sonst der eigene Weg mit Grund); MTP-Spekulation (n 3) für dichte Modelle mit MTP-Schicht (`ggml_mtp=aus` für bitgenaue Läufe; an Gleichständen kann die Spekulation andere Token wählen); bei Schichtteilung logische Kerne − 4 Fäden.
+- Geprüft am echten Qwen4-35B-A3B (GGUF Q4_K_M, Ollama): 135 Dateien unter 2 GiB, Rundreise und `pruefen --quelle` bitgleich, `gguf-export` schreibt die Quelle bytegleich zurück (SHA-256 gleich). Rechenweg ggml auf der CPU: Token und argmax aus UDS7 gleich der Rechnung aus der GGUF-Datei, Logits nicht bitgleich (größte Abweichung 11,8 % des größten Logits), weil llama.cpp aus der Datei die Q4_K-Gewichte für die CPU umpackt (`CPU_REPACK`) und aus UDS7 nicht.
+- README: Geschwindigkeit als Tabelle je Modell (UDS7 und Ollama, Karte, Datum, Fassung des Laders). Qwen4 +36,1 % / +36,8 %, Qwen3.6 Q3_K_S +9,6 % / +9,6 % mit den Vorgaben von 0.2.2.
+- **Vorgabe `ggml_abbild`:** Tensoren im Arbeitsspeicher (Experten, `per_layer_token_embd`) werden beim Laden kopiert, wenn danach 16 GB frei bleiben (`ggml_abbild_reserve_gb`), sonst aus der Datei abgebildet und vorher einmal gelesen; Grund im Ladestand (`abbild_grund`). Vorher war das Abbild die Vorgabe: bei leerem Dateicache las die erste Runde die Experten erst von der Platte (Qwen4 +2,7 % / +0,6 % statt +36 %).
+- Tests: neue Testdateien `test_uds7modell_qwen4exp.py` und `test_uds7modell_ggml_teilung.py`.
+
 ## 0.2.1 – Vorschau
 
 - **Bauart Qwen3.5 dicht** (`qwen3_5`, GGUF `qwen35`) im eigenen Python-Rechenweg: dichte Modelle der Reihe Qwen3.5/3.8 (etwa

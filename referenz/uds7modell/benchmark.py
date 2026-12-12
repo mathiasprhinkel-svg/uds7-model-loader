@@ -35,7 +35,7 @@ import numpy as np
 
 from uds7modell import __version__, nativ
 from uds7modell import ablage as A
-from uds7modell.fehler import TabellenFehler, Uds7ModellFehler
+from uds7modell.fehler import TabellenFehler
 
 SCHEMA = "uds7modell.benchmark/1"
 PROMPTS_VORGABE = ("Erkläre in drei Sätzen, was ein Mixture-of-Experts-Sprachmodell ist.",
@@ -517,9 +517,7 @@ def logits_vergleich(ordner: Path | str, quelle: Path | str, ids: list[int], *, 
     del g
     karte_freigeben(geraet)
     q = lader.quell_gewichte(quelle, geraet)
-    modul = bauarten.holen(q.quelle.familie)
-    if modul is None:
-        raise Uds7ModellFehler(f"Bauart {q.quelle.familie!r} ohne Lader")
+    modul = bauarten.python_lader(q.quelle.familie)
     kern_exp = experten_rechnen in ("kern", "buendel")
     kern = kern_exp or dicht_rechnen == "kern"
     karte = nativ.QuantKarte(torch.device(geraet).index or 0) if kern else None

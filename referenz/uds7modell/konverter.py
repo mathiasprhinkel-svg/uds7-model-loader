@@ -158,6 +158,10 @@ def _zaehlung(quelle: Any, namen: Sequence[str], experten: dict[int, dict[str, A
     """Parameter aus den Tensorformen gezählt (nie geschätzt): gesamt (alle abgelegten Tensoren), davon Experten; gerechnet
     (Tensoren, die die Bauart rechnet, mit allen Experten) und aktiv je Token (gerechnete übrige + top-k je Schicht). Bild- und
     MTP-Tensoren zählen nur zu `parameter` und `parameter_nur_abgelegt` (Kopfprobe 09.12.2026: sonst aktiv 4,75 statt 3,45 Mrd.)."""
+    if modul is not None and hasattr(modul, "zaehlung") and namen:
+        # Bauart mit eigener Zählung (qwen4exp: Experten als ganze Tensoren, PLE-Tabelle, nextn-Schicht)
+        konf = quelle.konfiguration if quelle.art == "gguf" else text_konfiguration(quelle.konfiguration)
+        return dict(modul.zaehlung(konf, {n: quelle.tensoren[n].form for n in namen}))
     rest = sum(math.prod(quelle.tensoren[n].form) for n in namen)
     je = {s: 3 * v["breite"] * v["d"] for s, v in experten.items()}
     exp = sum(je[s] * v["n"] for s, v in experten.items())
@@ -672,7 +676,8 @@ def _aus_quelle(quelle: Any, ziel: Path, *, t0: float, name: str | None, lizenz:
                 "quelle": {"art": quelle.art, "pfad": str(quelle.pfad), **{k: herkunft[k] for k in (
                     "repo", "revision", "lizenz", "pruefsummen", "liste_sha256", "geprueft_gegen_liste", "dateien")}},
                 "lizenz": herkunft["lizenz"], "teil": teil,
-                "bauart": {"familie": familie, "lader": modul is not None,
+                "bauart": {"familie": familie, "lader": modul is not None and hasattr(modul, "Modell"),
+                           "rechenwege": list(bauarten.rechenwege(modul)),
                            "konfiguration": quelle.konfiguration if quelle.art == "gguf" else None},
                 "begleit": begleit, "archive": archive, "tensoren": eintraege,
                 "experten": {"regel": ("gguf_getrennt" if any("gate" in v for v in experten.values()) else "gate_up_fused")
