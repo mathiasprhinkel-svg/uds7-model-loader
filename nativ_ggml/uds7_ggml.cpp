@@ -31,6 +31,8 @@
 //     eine BF16-Quelle aus k Teilarchiven (wie S), die Teile nacheinander gelesen und wie U nativ umgeformt (eigene Funktionen
 //     v_zeile_lesen, v_quelle_lesen); enthält Fassung 17. Dazu u7g_karte_kennung(n, puffer, groesse): PCI-Bus-ID der n-ten GPU;
 //     u7g_op_offload_setzen(an) vor dem Kontext: op_offload (-1 Vorgabe, 0 aus, 1 an)
+//   Fassung 19 (Medienmodelle): eigene Rechengraphen auf ggml für Bild-/Audiomodelle in
+//     uds7_medien.cpp, Gewichte direkt aus UDS7 (u7g_whisper_laden/_kodieren/_dekodieren/_freigeben); kein llama.cpp-Modell
 #include <memory>
 #include <algorithm>
 #include <atomic>
@@ -1570,7 +1572,7 @@ U7G_EXPORT const char * u7g_fehler() {
     return g_fehler.c_str();
 }
 
-U7G_EXPORT int u7g_fassung() { return 18; }
+U7G_EXPORT int u7g_fassung() { return 19; }
 
 // Gegenprobe der Umformung (Fassung 15): dieselbe Funktion wie beim Laden; 0 = gut, -1 Umformung ungültig, -2 Größen
 U7G_EXPORT int u7g_umformen(const char * umformung, int64_t zeile, const uint8_t * quelle, uint64_t quelle_bytes, uint8_t * ziel,
@@ -2243,3 +2245,14 @@ U7G_EXPORT const float * u7g_logits(int64_t kontext) {
     auto * k = reinterpret_cast<Kontext *>(kontext);
     return L.get_logits_ith(k->ctx, -1);
 }
+
+// --- Fassung 19: interne Schnittstelle für die eigenen Rechengraphen der Medienmodelle (uds7_medien.cpp) ---------------------------
+#include "uds7_intern.h"
+
+void * u7g_intern_sym(const char * name) { return g_offen ? L.sym(name) : nullptr; }
+void * u7g_intern_leser_neu() { return new Leser(); }
+void u7g_intern_leser_frei(void * leser) { delete static_cast<Leser *>(leser); }
+int u7g_intern_lesen(void * leser, const std::string & archiv, const std::string & mitglied, uint8_t * ziel, size_t n, std::string & grund) {
+    return static_cast<Leser *>(leser)->lesen(archiv, mitglied, ziel, n, grund);
+}
+void u7g_intern_fehler(const std::string & text) { fehler_setzen(text); }

@@ -68,6 +68,9 @@ ZUSATZ = "uds7"
 #: Ollama-ähnlicher Name, Kleinbuchstaben, optional :Etikett; der Stamm endet auf `-uds7`
 NAME_MUSTER = re.compile(r"^[a-z0-9][a-z0-9._-]{0,95}(?::[a-z0-9_][a-z0-9._-]{0,30})?$")
 KENNZEICHEN = "externes Modell im UDS7-Format: Werte bitgleich zur Quelle (BF16, verlustfrei gepackt), Herkunft und Lizenz im Manifest"
+#: Bild- und Audiomodelle: Werte in den dtypes der Quelle (BF16, F16, F32 …), nicht nur BF16
+KENNZEICHEN_MEDIEN = ("externes Bild- oder Audiomodell im UDS7-Format: Werte bitgleich zur Quelle (dtypes der Quelle, verlustfrei "
+                      "gepackt), Herkunft und Lizenz im Manifest")
 KENNZEICHEN_GGUF = ("externes Modell im UDS7-Format: GGUF-Blöcke bitgleich zur GGUF-Quelle (quantisiert, verlustfrei gepackt, im Lader "
                     "entpackt), Herkunft und Lizenz im Manifest")
 

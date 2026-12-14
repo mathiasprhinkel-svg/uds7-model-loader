@@ -50,7 +50,7 @@ KOPF_ARCHIV = "ggml-kopf.uds7"
 KOPF_INFO = "ggml_kopf.json"
 HOST_NAMEN = {"win32": "uds7_ggml.dll", "darwin": "libuds7_ggml.dylib"}
 HOST_SONST = "libuds7_ggml.so"
-HOST_FASSUNG = 18
+HOST_FASSUNG = 19
 #: erste Host-Fassung mit Plan-Zeile S (Tensor aus Teilarchiven, Repository 0.2); bis dahin lehnt `plan` ein geteiltes Modell ab
 HOST_FASSUNG_TEILE = 16
 #: erste Host-Fassung mit Plan-Zeile V (BF16-Quelle aus Teilarchiven, nativ umgeformt; „alles muss nativ sein
@@ -1048,7 +1048,8 @@ def karte_link(lib: Any, karte: int) -> dict[str, Any]:
     kennung = puffer.value.decode("ascii", "replace")
     try:
         r = subprocess.run(["nvidia-smi", "-i", kennung, "--query-gpu=pcie.link.gen.max,pcie.link.width.current,pcie.link.width.max",
-                            "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=20, check=False)
+                            "--format=csv,noheader,nounits"], capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=20, check=False)
         gen, breite, breite_max = (int(x) for x in r.stdout.strip().splitlines()[0].split(","))
     except (OSError, subprocess.SubprocessError, ValueError, IndexError) as f:
         return {"kennung": kennung, "gbs": None, "grund": f"nvidia-smi ohne Linkwerte ({type(f).__name__})"}

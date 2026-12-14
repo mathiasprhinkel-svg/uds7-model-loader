@@ -91,6 +91,8 @@ _SIGNATUREN: dict[str, tuple[Any, list[Any]]] = {
     "udisco_uds7_chunks_anzahl": (c.c_int64, [c.c_int64, c.c_int64]),
     "udisco_uds7_chunks_groesse": (c.c_int64, [c.c_int64, c.c_int64, c.c_int64]),
     "udisco_uds7_chunks_mitglied_lesen": (c.c_int, [c.c_int64, c.c_int64, _P, c.c_size_t, _U64P]),
+    # 14.12.2026 (Zweig uds7modell/ladezeit-warm): viele Mitglieder in einem Aufruf, Chunks aller Mitglieder gemeinsam verteilt
+    "udisco_uds7_chunks_mitglieder_lesen": (c.c_int, [c.c_uint64, _P, _P, _P, _P, c.c_uint32, _U64P, _U64P]),
     "udisco_uds7_chunks_gespeichert_info": (c.c_int, [c.c_int64, c.c_int64, c.c_int64, _U64P]),
     "udisco_uds7_chunks_lesen": (c.c_int, [c.c_int64, c.c_int64, c.c_int64, _P, c.c_size_t, _U64P]),
     "udisco_uds7_chunks_schliessen": (None, [c.c_int64]),

@@ -81,7 +81,7 @@ def _gen_argumente(p: argparse.ArgumentParser) -> None:
 
 
 def parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="uds7modell", description="Konverter und Lader für Sprachmodelle im UDS7-Format (BF16 verlustfrei, "
+    p = argparse.ArgumentParser(prog="uds7modell", description="Konverter und Lader für Sprach-, Bild- und Audiomodelle im UDS7-Format (BF16 verlustfrei, "
                                 "gchunk Lesezeit/BXF2). Systemanforderung: UDiSCo-Werkzeug von https://threadcore.de/udisco/")
     p.add_argument("--version", action="version", version=f"uds7modell {__version__}")
     p.add_argument("--bibliothek", help="Pfad der nativen Bibliothek (udisco_uds7.dll / libudisco_uds7.so)")
@@ -156,6 +156,26 @@ def parser() -> argparse.ArgumentParser:
     lg.add_argument("--prompt", action="append", help="mehrfach; Vorgabe: zwei feste Prompts")
     lg.add_argument("--num-ctx", type=int, default=2048)
     lg.add_argument("--tempo", action="append", metavar="SCHLÜSSEL=WERT")
+    mi = u.add_parser("medien-info", help="Bild-/Audiomodell: Familie, Art, Komponenten (Tensoren, Bytes), Zählung")
+    mi.add_argument("ordner", nargs="?")
+    mi.add_argument("--bauarten", action="store_true", help="statt eines Modells die bekannten Bild-/Audiobauarten listen")
+    mg = u.add_parser("medien-gegenprobe", help="Bild-/Audiomodell aus Quelle und aus UDS7 rechnen (diffusers/transformers), Ausgabe "
+                                                "bitgenau verglichen, Ladezeiten gemessen (Exitcode 0 nur bei PASS)")
+    mg.add_argument("ordner")
+    mg.add_argument("--quelle", required=True, help="die safetensors-Quelle (Datei oder Ordner)")
+    mg.add_argument("--seed", type=int, default=0)
+    mg.add_argument("--groesse", type=int, default=16, help="Kantenlänge der Latenten, Tokenzahl bzw. Latentlänge")
+    mg.add_argument("--faeden", type=int, default=4)
+    mx = u.add_parser("medien-ggml-gegenprobe", help="Whisper aus UDS7 über den eigenen ggml-Rechenweg (Host Fassung 19) gegen transformers "
+                                                     "float32: Kodierer, Logits, gierige Folge (Exitcode 0 nur bei PASS aller Gewichtsarten)")
+    mx.add_argument("ordner")
+    mx.add_argument("--gewichte", action="append", choices=["f16", "f32"], help="mehrfach; Vorgabe beide")
+    mx.add_argument("--seed", type=int, default=0)
+    mx.add_argument("--groesse", type=int, default=4, help="Tokenzahl des festen Dekodiererschritts")
+    mx.add_argument("--faeden", type=int, default=4)
+    mx.add_argument("--max-neu", type=int, default=24, help="höchstens so viele Token gierig")
+    mx.add_argument("--host", help="Pfad des Hosts (sonst UDS7_GGML_HOST)")
+    mx.add_argument("--llama", help="Ordner von llama.cpp/ggml (sonst UDS7_GGML_LLAMA)")
     lv = u.add_parser("logits-vergleich", help="Probe gegen Bezug aus logits-lauf: PASS, OFFEN oder HALT, je Prompt auch GLEICHSTAND "
                                                        "(Exitcode 0 nur bei PASS)")
     lv.add_argument("bezug")
@@ -204,6 +224,29 @@ def main(argv: list[str] | None = None) -> int:
             except (OSError, ValueError, nativ.NativFehler) as f:
                 aus["beleg"] = f"nicht lesbar: {f}"
             _drucken(aus, a.json)
+        elif a.befehl == "medien-info":
+            from uds7modell import bauarten, medien
+
+            if a.bauarten:
+                _drucken({b.FAMILIE: b.beschreibung() for b in bauarten.medien.FAMILIEN}, a.json)
+            elif not a.ordner:
+                print("medien-info: ORDNER oder --bauarten angeben", file=sys.stderr)
+                return 2
+            else:
+                _drucken(medien.info(a.ordner), a.json)
+        elif a.befehl == "medien-gegenprobe":
+            from uds7modell import medien
+
+            erg = medien.gegenprobe(a.ordner, a.quelle, seed=a.seed, groesse=a.groesse, faeden=a.faeden)
+            _drucken(erg, a.json)
+            return 0 if erg["urteil"] == "PASS" else 1
+        elif a.befehl == "medien-ggml-gegenprobe":
+            from uds7modell import medien_ggml
+
+            erg = medien_ggml.gegenprobe_whisper(a.ordner, gewichte=a.gewichte or medien_ggml.GEWICHTE, seed=a.seed, groesse=a.groesse,
+                                                 faeden=a.faeden, max_neu=a.max_neu, host=a.host, llama=a.llama)
+            _drucken(erg, a.json)
+            return 0 if all(v["urteil"] == "PASS" for v in erg["je_gewichte"].values()) else 1
         elif a.befehl == "pruefen":
             from uds7modell import konverter
 

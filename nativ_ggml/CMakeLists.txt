@@ -15,7 +15,7 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_VISIBILITY_PRESET hidden)
 
-add_library(uds7_ggml SHARED uds7_ggml.cpp)
+add_library(uds7_ggml SHARED uds7_ggml.cpp uds7_medien.cpp)
 target_include_directories(uds7_ggml PRIVATE "${LLAMA_CPP_QUELLE}/include" "${LLAMA_CPP_QUELLE}/ggml/include")
 # LLAMA_SHARED/GGML_SHARED ohne _BUILD: die Kopfdateien deklarieren dllimport; der Host benutzt aber nur Typen und decltype,
 # alle Funktionen kommen über GetProcAddress/dlsym.

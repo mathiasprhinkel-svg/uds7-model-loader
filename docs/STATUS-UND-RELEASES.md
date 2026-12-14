@@ -1,22 +1,22 @@
 # Stand und Fassungen
 
-Fassung **0.2.3 (Vorschau)**; vorher veröffentlicht **0.2.2**, **0.2.1**, **0.2.0** und **0.1.0** (je Vorschau), Lizenz Apache-2.0.
+Fassung **0.2.4 (Vorschau)**; vorher veröffentlicht **0.2.3**, **0.2.2**, **0.2.1**, **0.2.0** und **0.1.0** (je Vorschau), Lizenz Apache-2.0.
 
 ## Prüfung dieses Repository-Stands
 
-Frischer Export, eigene Python-Umgebung (Python 3.13, Windows 11; numpy, torch, tokenizers, jinja2, psutil und pytest aus einer
-vorhandenen lokalen Umgebung, ohne Download), nur die native Bibliothek des veröffentlichten UDiSCo-Werkzeugs **1.43.5**; Karte
-gesperrt (`CUDA_VISIBLE_DEVICES=-1`):
+Frischer Export von 0.2.4 (14.12.2026), eigene Python-Umgebung (Python 3.13.15, Windows 11; numpy, torch, tokenizers, jinja2, psutil
+und pytest aus einer vorhandenen lokalen Umgebung, ohne Download), nur die native Bibliothek des veröffentlichten UDiSCo-Werkzeugs
+**1.43.5**; Karte gesperrt (`CUDA_VISIBLE_DEVICES=-1`, `ZENITH_TEST_OHNE_KARTE=1`):
 
 | Prüfung | Ergebnis |
 |---|---|
-| `pytest tests` | 221 bestanden, 62 übersprungen, 0 rot |
+| `pytest tests -n 4` | 271 bestanden, 66 übersprungen, 0 rot |
 | übersprungen, Grund | Kartenbibliothek `udisco_karte` fehlt im Werkzeug 1.43.5 (Quant-Kern, dichter Kern, MoE-Bündel, Expertentabelle, Kartenweg cuda); Karte gesperrt; Host-Tests ohne `UDS7_GGML_HOST`/`UDS7_GGML_LLAMA` bzw. ohne echtes Modell |
-| Wheel und sdist | gebaut aus diesem Stand; Wheel in eine frische Umgebung installiert, `uds7modell --help` und `uds7modell bibliothek` (findet 1.43.5) laufen |
+| Wheel und sdist | gebaut aus diesem Stand (`setuptools.build_meta`, ohne Download); Wheel ohne Netz in eine frische Umgebung installiert (`pip install --no-index --no-deps`), `import uds7modell` meldet 0.2.4, `uds7modell --help` und `uds7modell bibliothek` (findet 1.43.5) laufen |
 | Rechenweg ggml auf der CPU mit dem installierten Wheel | Host `uds7_ggml` Fassung 16 (aus dieser Quelle gebaut), llama.cpp b13146 mit Patchsatz ohne Karten-Backend; Qwen3.5-2B aus UDS7: `logits-lauf --geraet cpu --gguf` – Logits der ersten 32 Schritte zweier Prompts bitgleich zur Rechnung aus der GGUF-Datei (max_abs 0), Token gleich (geprüft am Stand vor der Schichtteilung mit Host Fassung 16; mit Host Fassung 17 und dem installierten Wheel 0.2.2 wiederholt: Qwen3.5-2B Logits der ersten 32 Schritte beider Prompts bitgleich, max_abs 0) |
 | `gguf-export` mit dem installierten Wheel | Qwen4-35B-A3B (912 Tensoren, 36.078.191.648 B) aus dem Release-Anhang zurückgeschrieben, SHA-256 gleich der Quelle |
 | Qwen4-35B-A3B (Q4_K_M) mit dem installierten Wheel auf der CPU | Release-Anhang `model-qwen4-35b-a3b-q4km-uds7`: `uds7modell info` nennt den Rechenweg `ggml`; `pruefen --quelle` bitgleich; `logits-lauf --geraet cpu --gguf` – Token und argmax der ersten 4 Schritte zweier Prompts gleich der Rechnung aus der GGUF-Datei, Logits nicht bitgleich (größte Abweichung 1,67 bzw. 2,11; llama.cpp packt Q4_K aus der Datei für die CPU um, `CPU_REPACK`); der eigene Python-Rechenweg lehnt das Modell mit Grund ab (geprüft am Stand vor der Schichtteilung mit Host Fassung 16; Konverter, Ablage und `pruefen`/`gguf-export` sind seitdem unverändert, die Rechnung auf der CPU mit Host Fassung 17 ist noch nicht wiederholt) |
-| Patchsatz | unverändert gegenüber 0.2.2 (nur der Host `uds7_ggml.cpp` ist neu: Fassung 18 mit Planzeile `V`, `u7g_karte_kennung`, `u7g_op_offload_setzen`); wie seit 0.1.0: alle drei Patches greifen mit `git apply --check` auf das unveränderte Quellarchiv b13146 (SHA-256 siehe [../nativ_ggml/README.md](../nativ_ggml/README.md)) |
+| Patchsatz | unverändert gegenüber 0.2.2 (neu ist nur der Host: in 0.2.3 Fassung 18 mit Planzeile `V`, `u7g_karte_kennung`, `u7g_op_offload_setzen`; in 0.2.4 Fassung 19 mit `uds7_medien.cpp` für die Rechengraphen der Medienmodelle); wie seit 0.1.0: alle drei Patches greifen mit `git apply --check` auf das unveränderte Quellarchiv b13146 (SHA-256 siehe [../nativ_ggml/README.md](../nativ_ggml/README.md)) |
 
 ## Belegt (Messläufe Dezember 2026, Windows, NVIDIA GeForce RTX 5060 Ti 16 GB)
 
@@ -71,6 +71,7 @@ gesperrt (`CUDA_VISIBLE_DEVICES=-1`):
 
 | Fassung | Inhalt |
 |---|---|
+| 0.2.4 | Vorschau: Geschwindigkeit mit VRAM- und RAM-Spitze je Weg, neu gemessen (BF16 ohne MTP langsamer als Ollama, ausdrücklich genannt); Bauarten Qwen3-MoE und Qwen2 über den Rechenweg ggml; Bild- und Audiomodelle ablegen; Whisper über einen eigenen Rechengraphen (Host Fassung 19) |
 | 0.2.3 | Vorschau: BF16 nativ über ggml ohne Vorlage-GGUF (Kopf aus den Begleitdateien, samt MTP-Schicht), Host Fassung 18; MTP-Spekulation auch für MoE (Entwurfslänge je Architektur); Vorgaben Fäden, Expertencache nach Kartenbus, `op_offload`, Vorlauf; Erzeugungsrate zählt das Ende-Token wie Ollama |
 | 0.2.2 | Vorschau: Bauart Qwen4 (`qwen4_moe`, GGUF `qwen4exp`) über den Rechenweg ggml, Rechenwege je Bauart im Manifest; Schichtteilung dichter Modelle (Host Fassung 17), Rechenweg ggml, MTP (dichte Modelle) und Fäden als Vorgabe; Geschwindigkeit als Tabelle |
 | 0.2.1 | Vorschau: Bauart dichtes Qwen3.5/3.8 (etwa Qwen3.8-27B) im eigenen Python-Rechenweg, Q4_K entpackbar, Zählung aktiver Parameter bei dichten Modellen |

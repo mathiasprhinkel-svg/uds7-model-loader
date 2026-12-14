@@ -615,7 +615,8 @@ def _aus_quelle(quelle: Any, ziel: Path, *, t0: float, name: str | None, lizenz:
     q_res, z_res = quelle.pfad.resolve(), ziel.resolve()
     if z_res == q_res or q_res in z_res.parents:
         raise Uds7ModellFehler(f"Ziel {ziel} liegt in der Quelle -- die Quelle wird nie verändert")
-    name = A.name_mit_zusatz(name or (quelle.pfad.stem if quelle.art == "gguf" else quelle.pfad.name))
+    name = A.name_mit_zusatz(name or (quelle.pfad.stem if quelle.art == "gguf" or getattr(quelle, "einzeldatei", False)
+                                      else quelle.pfad.name))
     familie = quelle.familie
     modul = bauarten.holen(familie)
     experten = modul.experten_regel(quelle.konfiguration, quelle.tensoren) if modul is not None else {}
@@ -640,7 +641,7 @@ def _aus_quelle(quelle: Any, ziel: Path, *, t0: float, name: str | None, lizenz:
     gebraucht = {quelle.tensoren[n].datei for n in kern_namen} | {quelle.tensoren[v[r]].datei for v in experten.values()
                                                                     for r in REGEL_ROLLEN if r in v}
     if quelle.art == "safetensors":
-        gebraucht |= set(quelle.begleit)
+        gebraucht |= set(quelle.begleit) - set(getattr(quelle, "begleit_erzeugt", ()))
     herkunft = herkunft_pruefen(quelle, gebraucht, pruefsummen=pruefsummen, repo=repo, revision=revision, lizenz=lizenz,
                                 merker=merker)
     begleit_quelle = dict(quelle.begleit)
@@ -668,8 +669,10 @@ def _aus_quelle(quelle: Any, ziel: Path, *, t0: float, name: str | None, lizenz:
     exp_dtypes = {quelle.tensoren[v[r]].dtype for v in experten.values() for r in REGEL_ROLLEN if r in v}
     alle_dtypes = {quelle.tensoren[n].dtype for n in kern_namen} | exp_dtypes
     blockquant = sorted(d for d in alle_dtypes if quanten.ist_quantisiert(d))
+    medien = bauarten.ist_medien(modul)
     manifest = {"schema": A.SCHEMA, "name": name, "format": A.FORMAT, "profil": A.PROFIL,
-                "kennzeichen": A.KENNZEICHEN_GGUF if blockquant else A.KENNZEICHEN, "erzeugt": _jetzt(),
+                "kennzeichen": A.KENNZEICHEN_GGUF if blockquant else (A.KENNZEICHEN_MEDIEN if medien else A.KENNZEICHEN),
+                "erzeugt": _jetzt(),
                 "quantisierung": "BF16" if alle_dtypes <= {"BF16"} else (
                     f"GGUF-Blöcke {', '.join(blockquant)} (unverändert)" if blockquant else "gemischt"),
                 "dtypes": sorted(alle_dtypes), "begleit_pruefung": begleit_pruefung,
@@ -677,7 +680,8 @@ def _aus_quelle(quelle: Any, ziel: Path, *, t0: float, name: str | None, lizenz:
                     "repo", "revision", "lizenz", "pruefsummen", "liste_sha256", "geprueft_gegen_liste", "dateien")}},
                 "lizenz": herkunft["lizenz"], "teil": teil,
                 "bauart": {"familie": familie, "lader": modul is not None and hasattr(modul, "Modell"),
-                           "rechenwege": list(bauarten.rechenwege(modul)),
+                           "rechenwege": list(bauarten.rechenwege(modul)), "art": bauarten.art(modul),
+                           "medien": modul.beschreibung() if medien else None,
                            "konfiguration": quelle.konfiguration if quelle.art == "gguf" else None},
                 "begleit": begleit, "archive": archive, "tensoren": eintraege,
                 "experten": {"regel": ("gguf_getrennt" if any("gate" in v for v in experten.values()) else "gate_up_fused")

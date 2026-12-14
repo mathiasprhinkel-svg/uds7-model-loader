@@ -8,10 +8,11 @@ geschrieben und gelesen (ctypes auf die exportierten Funktionen).
 | Modul | Aufgabe |
 |---|---|
 | `nativ` | Bibliothek suchen und Mindestfassung prüfen. Schreiber `udisco_uds7_pack_write` (gchunk, Codec `auto-lesezeit`), chunkweiser Leser auf dem Speicherabbild (SHA-256 je Chunk und Datei in der Bibliothek), Kartenweg (`udisco_bxf2_karte_bedarf/_sammeln/_nachbildung/_pruefsumme`), Prüfakte (`udisco_pruefakte_erstellen`) |
-| `quellen` | eigener safetensors-Leser (JSON-Kopf geprüft, Werte als Speicherabbild) und eigener GGUF-Kopfleser (Fassung 2 und 3); quantisierte GGUF-Typen werden abgelehnt; kein Code aus dem Download wird ausgeführt |
+| `quellen` | eigener safetensors-Leser (JSON-Kopf geprüft, Werte als Speicherabbild; Ordner oder einzelne Datei) und eigener GGUF-Kopfleser (Fassung 2 und 3); quantisierte GGUF-Typen nur mit `quantisiert`; kein Code aus dem Download wird ausgeführt (kein Pickle: `.pt`/`.pth`/`.ckpt` werden nicht gelesen) |
 | `konverter` | Herkunft prüfen (SHA-256 je Datei, optional gegen `<quelle>.pruefsummen.json`), Experten je Schicht und übrige Tensoren packen, Manifest zuletzt, Rundreise gegen die Quelle, Prüfakte je Archiv, Beleg |
 | `ablage` | Format `uds7modell/2` (und `/1`) lesen: Manifest, Begleitdateien, Tensoren mit SHA-256-Prüfung, Expertenablage je Schicht |
 | `bauarten` | Register Familie → Rechenmodul. `qwen3_5_moe`/`qwen35moe` (Qwen3.5/3.6-MoE, Sprachteil): Gated DeltaNet, Gated Attention, MoE mit geteiltem Experten; `qwen3_5`/`qwen35` (Qwen3.5/3.8 dicht): derselbe Mischer mit dichtem SwiGLU-MLP; eigene Fassung des Moduls |
+| `medien` | Bild- und Audiomodelle: Zustand aus UDS7 (modular je Komponente; je Mitglied nativ parallel in einen vorab belegten Puffer, Integrität über die SHA-256 der Bibliothek), Übersicht, Gegenprobe gegen die Quelle über diffusers/transformers |
 | `lader` | Laden (Bauart, Tempo, Grenzen), Pager mit zwei LRU-Stufen (Karte, RAM) und Zählern, Tokenizer und Chat-Vorlage der Quelle, Erzeugen mit Zustand, Ollama-Optionen |
 | `benchmark` | mehrachsige Messung mit Vergleich über eine Ollama-Schnittstelle, JSON-Protokoll und Markdown |
 | `cli` | Befehlszeile `uds7modell` |
@@ -184,6 +185,40 @@ bleibt die Ablage; eine GGUF-Datei entsteht nicht, auch nicht als Zwischenschrit
 Fremder Quelltext liegt nicht im Modul: llama.cpp (MIT) wird extern gebaut bzw. als Release bezogen; die Patches liegen unter
 `nativ_ggml/patches/` (siehe THIRD-PARTY-NOTICES).
 
+## Bild- und Audiomodelle
+
+ Der Konverter nimmt Bild- und Audiomodelle an, die keine Sprachbauart sind: einzelne safetensors-Dateien (ComfyUI-Ablage, ohne config.json und Tokenizer; Begleitdateien des Ordners gehen dann nicht mit, dort liegen fremde Modelle), safetensors-Ordner mit config.json ohne `model_type` (diffusers) und GGUF ohne `tokenizer.ggml.tokens` (mmproj, Diffusions-GGUF, TTS-GGUF). Die Familie erkennt `bauarten.medien.erkennen` an `general.architecture` (wenn eine Familie sie nennt und die Namen passen) oder an Präfixen, die alle vorkommen müssen; ohne Treffer bleibt es beim Fehler „config.json fehlt“ bzw. „Tokenizer fehlt“. Eine Sprachbauart hat immer Vorrang.
+
+| Familie | Art | erkannt an | gemessen an (13.12.2026) |
+|---|---|---|---|
+| `sd1_ldm` | bild | `model.diffusion_model.` + `first_stage_model.` + `cond_stage_model.` | nur Probe; die lokale `v1-5-pruned.safetensors` ist abgeschnitten (Kopf zeigt hinter das Dateiende), abgelehnt |
+| `vae_kl` | bild | `encoder.down_blocks.` + `decoder.up_blocks.` | Z-Image-Turbo-VAE, FLUX.2-klein-VAE |
+| `vae_wan` | bild | `encoder.downsamples.` + `decoder.upsamples.` | Qwen-Image-2.1-VAE |
+| `clip_text` | bild | `text_model.encoder.layers.` + `text_model.embeddings.` (oder ohne `text_model.`) | CLIP-L |
+| `clip_vision` | bild | GGUF `clip`, `v.blk.` + `v.patch_embd.` | mmproj-F16 von Qwen3.6-35B-A3B |
+| `qwen_image` | bild | GGUF `qwen_image21`, `transformer_blocks.` + `img_in.` + `time_text_embed.` | Qwen-Image-2.1 Q8_0 |
+| `birefnet` | bild | `bb.layers.` + `decoder.decoder_block1.` | BiRefNet |
+| `phonon` | audio | `flow_lm.` + `mimi.` | phonon-40m-de (safetensors-Ordner und GGUF Q8_0) |
+| `oobleck_vae` | audio | `encoder.block.` + `decoder.block.` + `encoder.snake1.` | ACE-Step-1.5-VAE |
+| `whisper` | audio | `model.encoder.conv1.` + `model.decoder.embed_tokens.` bzw. `encoder.conv1.` + `decoder.token_embedding.` | echtes Modell (whisper-large-v3-turbo, HF-Namen); whisper.cpp-Namen nur Probe |
+
+Eine Medienbauart (`MedienBauart`) liefert Prüfung der Namen, keine Expertenablage und die Zählung je Komponente; sie hat keinen Antwort-Rechenweg des Laders (`RECHENWEGE` leer, `python_lader` lehnt mit Grund ab); einen eigenen ggml-Graphen nennt `eigener_weg` (bisher nur `whisper`). `medien.zustand` gibt den Zustand für das Rechenprogramm des Modells (diffusers, transformers, ComfyUI, ptts), wahlweise nur eine Komponente. `medien.gegenprobe` belegt die Gleichheit im Rechenprogramm: VAE dekodieren (diffusers) und CLIP-Text (transformers) aus Quelle und UDS7, Ausgabe bitgenau.
+
+Rechenweg ggml direkt aus UDS7 für Bild- und Audiomodelle: eigene Rechengraphen im Host
+`uds7_ggml` ab Fassung 19 (`nativ_ggml/uds7_medien.cpp`), kein whisper.cpp und kein stable-diffusion.cpp. Der Host bindet die
+ggml-Funktionen über dieselbe Laufzeitbindung wie den Sprachweg (`u7g_oeffnen`, `uds7_intern.h`), legt die Gewichte in einem
+Backend-Puffer der CPU an und liest jedes Mitglied über die UDiSCo-Bibliothek direkt hinein (F16 bleibt F16 oder wird mit
+`ggml_fp16_to_fp32_row` nach float32 gewandelt; Normen, Biases, Positionen und Faltungskerne immer float32). Der Plan kommt aus Python
+(`medien_ggml.whisper_plan`): Zeile `K` mit den Kopfzahlen aus config.json, je Tensor eine Zeile `W` (Name, dtype, Form in
+ggml-Reihenfolge, Bytes, Teile mit Archiv, Mitglied und Bytes). Gebaut für Whisper (`medien_ggml.WhisperGgml`): Kodierer (conv1, conv2
+mit Schritt 2, je GELU, Positionen, Pre-LN-Schichten, End-LayerNorm; K/V der Kreuzaufmerksamkeit aller Dekodiererschichten werden
+dabei vorgerechnet und bleiben im Gewichtspuffer) und Dekodierer (ganze Folge ab Stelle 0 mit kausaler Maske, Logits über die
+gebundene Token-Einbettung). Merkmale rechnet Python (`medien_ggml.log_mel`, numpy, wie `WhisperFeatureExtractor`). Der Graph wird je
+Aufruf neu gebaut, Rechenpuffer über `ggml_gallocr`. Mtmd (mmproj) liest weiter nur aus einem Dateipfad; die übrigen Familien sind
+offen (Plan in STATUS-UND-RELEASES.md). Nativ fehlt außerdem ein eigener Zustandsleser (C++) für den Python-Zustand; das Lesen selbst
+ist nativ (UDiSCo-Bibliothek). Laden schneller als die Quelle: kalt bei 4 von 5 gemessenen Modellen erreicht, warm nicht (Zahlen in
+STATUS-UND-RELEASES.md).
+
 ## Bauart Qwen3.5-MoE
 
 | Teil | Rechnung |
@@ -223,6 +258,26 @@ je Token nachgeschlagenen PLE-Werte (`(ple.ngram_size - 1) * ple.heads_per_ngram
 `embedding_length_per_layer_input`, wie `ple_n_heads` in llama.cpp). Die Einbettung `token_embd` zählt wie bei den übrigen
 Bauarten ganz. Den Tokenizer nimmt der Rechenweg ggml aus den GGUF-Metadaten (`GgufTokenizer`), die Chat-Vorlage aus
 `quelle/gguf_metadaten.json` -- ein Herstellerordner ist nicht nötig.
+
+## Bauarten Qwen3-MoE (`qwen3_moe`, GGUF `qwen3moe`) und Qwen2/2.5 (`qwen2`), nur Rechenweg ggml
+
+Die älteren Qwen-Familien aus Ollama (qwen3:30b-a3b und qwen3-coder:30b-a3b als `qwen3moe`; qwen2.5-coder:14b/1.5b/0.5b als `qwen2`)
+rechnen wie Qwen4 nur über den Rechenweg ggml: llama.cpp b13146 bringt beide Bauarten mit (`src/models/qwen3moe.cpp`: Aufmerksamkeit
+mit q/k-Norm, Experten ohne geteilten Experten; `src/models/qwen2.cpp`: Bias in q/k/v, dichtes SwiGLU-MLP, ohne `output.weight` Kopf
+aus der Einbettung). Die Bausteine des eigenen Python-Wegs (Gated DeltaNet, Normen 1 + w, M-RoPE von qwen35) passen dazu nicht; die
+Bauarten tragen daher `RECHENWEGE = ("ggml")` und kein `Modell` (Ablehnung mit Grund über `bauarten.python_lader`).
+
+Das Gemeinsame steht in `bauarten/nur_ggml.py`: nur GGUF-Quellen (safetensors haben keine Abbildung auf die GGUF-Namen); die
+Tensoren `blk.<s>.*` müssen genau die Schichten 0 .. `block_count` − 1 belegen; Experten bleiben ganze Tensoren in den
+Tensorarchiven (keine Expertenablage, `experten_regel` leer). Die MoE-Bauart verlangt je Schicht `ffn_{gate,up,down}_exps` und den
+Router `ffn_gate_inp` mit `expert_count` Experten in der ersten Achse und 0 < `expert_used_count` ≤ `expert_count`; die dichte
+Bauart lehnt Experten-, Router- und Shared-Expert-Tensoren ab (MoE-Kopf in dichter Bauart). Gezählt wird aus den Tensorformen:
+dicht aktiv = gesamt, MoE aktiv = alles außer Experten + `expert_used_count` von `expert_count` Experten je Schicht; nichts wird
+nur abgelegt. Den Tokenizer nimmt der Rechenweg ggml aus den GGUF-Metadaten (`GgufTokenizer`).
+
+`qwen3vl` (Ollama qwen3-vl:8b) hat keine Bauart: der Blob trägt den Bildteil (459 Tensoren `v.*`) im selben Kopf, und
+`rope.dimension_sections`, das llama.cpp b13146 für `qwen3vl` verlangt (`get_key_or_arr(LLM_KV_ROPE_DIMENSION_SECTIONS, …, 4,
+true)`), fehlt in den Metadaten; der Wert steht nur in der config.json des Herstellers, die lokal nicht vorliegt.
 
 ## GGUF-Blöcke
 

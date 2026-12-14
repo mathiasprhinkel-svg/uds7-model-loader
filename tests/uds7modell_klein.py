@@ -74,7 +74,8 @@ def safetensors_schreiben(pfad: Path, tensoren: dict[str, torch.Tensor]) -> None
     for n in sorted(tensoren):
         t = tensoren[n].contiguous()
         roh = t.view(torch.int16).numpy().tobytes() if t.dtype == torch.bfloat16 else t.numpy().tobytes()
-        kopf[n] = {"dtype": "BF16" if t.dtype == torch.bfloat16 else "F32", "shape": list(t.shape), "data_offsets": [lage, lage + len(roh)]}
+        dtype = {torch.bfloat16: "BF16", torch.float16: "F16", torch.int64: "I64"}.get(t.dtype, "F32")
+        kopf[n] = {"dtype": dtype, "shape": list(t.shape), "data_offsets": [lage, lage + len(roh)]}
         teile.append(roh)
         lage += len(roh)
     k = json.dumps(kopf, separators=(",", ":")).encode("utf-8")
@@ -167,11 +168,13 @@ def _gguf_wert(w: Any) -> tuple[int, bytes]:
 
 
 def gguf_schreiben(pfad: Path | str, tensoren: dict[str, tuple], *, arch: str = "llama", lizenz: str | None = None,
-                   tokens: tuple[str, ...] | list[str] = ("a", "b", "c"), metadaten: dict[str, Any] | None = None) -> Path:
+                   tokens: tuple[str, ...] | list[str] | None = ("a", "b", "c"), metadaten: dict[str, Any] | None = None) -> Path:
     """Kleine GGUF-Datei (Fassung 3): `tensoren` Name -> (numpy-Feld, ggml-Typ) oder (Rohbytes, ggml-Typ, Form der Werte) für
     Blocktypen; Metadaten Architektur, Tokenliste, Lizenz und `metadaten` (int, float, str, Listen)."""
-    kv = [("general.architecture", 8, _gguf_text(arch)), ("general.alignment", 4, struct.pack("<I", 32)),
-          ("tokenizer.ggml.tokens", 9, struct.pack("<IQ", 8, len(tokens)) + b"".join(_gguf_text(x) for x in tokens))]
+    kv = [("general.architecture", 8, _gguf_text(arch))] if arch else []
+    kv.append(("general.alignment", 4, struct.pack("<I", 32)))
+    if tokens is not None:   # None: ohne Tokenizer (Bild-/Audiomodelle wie mmproj)
+        kv.append(("tokenizer.ggml.tokens", 9, struct.pack("<IQ", 8, len(tokens)) + b"".join(_gguf_text(x) for x in tokens)))
     if lizenz:
         kv.append(("general.license", 8, _gguf_text(lizenz)))
     for k, w in (metadaten or {}).items():

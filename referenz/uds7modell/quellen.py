@@ -33,6 +33,8 @@ GGUF_TYPEN = {0: "F32", 1: "F16", 30: "BF16", 24: "I8", 25: "I16", 26: "I32", 27
 GGUF_METADATEN = "gguf_metadaten.json"
 #: Rohbytes des GGUF-Kopfs als Begleitdatei (ab uds7modell 0.9.0): der Rechenweg ggml baut daraus das Modell typgetreu
 GGUF_KOPF = "gguf_kopf.bin"
+#: `__metadata__` einer safetensors-Quelle als erzeugte Begleitdatei
+ST_METADATEN = "safetensors_metadaten.json"
 
 
 
@@ -56,6 +58,21 @@ def _datei_lesen(pfad: Path, grenze: int) -> bytes:
 def text_konfiguration(cfg: dict[str, Any]) -> dict[str, Any]:
     tc = cfg.get("text_config")
     return tc if isinstance(tc, dict) else cfg
+
+
+def _medien_erkennen(namen: Any, metadaten: dict[str, Any] | None) -> Any:
+    """Medienbauart an Namen und Metadaten (spät importiert: das Bauart-Register zieht torch nach)."""
+    from uds7modell.bauarten import medien
+
+    return medien.erkennen(list(namen), metadaten)
+
+
+def _sprachbauart(familie: str | None) -> bool:
+    """Familie mit Eintrag im Bauart-Register, der keine Medienbauart ist."""
+    from uds7modell import bauarten
+
+    modul = bauarten.holen(familie)
+    return modul is not None and not bauarten.ist_medien(modul)
 
 
 def familie_aus_konfiguration(cfg: dict[str, Any]) -> str | None:
@@ -89,6 +106,9 @@ class SafetensorsDatei:
         rest = groesse - self.daten_ab
         self.tensoren: dict[str, dict[str, Any]] = {}
         bereiche = []
+        md = meta.get("__metadata__")
+        #: `__metadata__` des Kopfs (Text -> Text), etwa `modelspec.architecture` bei Bildmodellen; leer ohne
+        self.metadaten: dict[str, str] = {str(k): str(v) for k, v in md.items()} if isinstance(md, dict) else {}
         for name, e in meta.items():
             if name == "__metadata__":
                 continue
@@ -128,17 +148,32 @@ class SafetensorsDatei:
 
 
 class SafetensorsQuelle:
-    """Ein safetensors-Ordner (mit `model.safetensors.index.json` oder einzelnen `*.safetensors`)."""
+    """Ein safetensors-Ordner (mit `model.safetensors.index.json` oder einzelnen `*.safetensors`) oder eine einzelne safetensors-Datei.
+
+    Sprachmodelle brauchen config.json und einen Tokenizer. Bild- und Audiomodelle kommen oft ohne beides, auch als
+    einzelne Datei (ComfyUI-Ablage): ohne config.json, ohne `model_type` oder ohne Tokenizer wird die Familie an den Tensornamen
+    erkannt (`bauarten.medien.erkennen`); trifft keine Medienbauart, bleibt es beim Fehler wie bisher. Eine einzelne Datei nimmt keine
+    Begleitdateien aus ihrem Ordner mit (dort liegen oft fremde Modelle); ihr `__metadata__` geht als erzeugte Begleitdatei
+    `safetensors_metadaten.json` mit (`begleit_erzeugt`, keine Quelldatei, nicht in der Herkunftsprüfung)."""
 
     art = "safetensors"
 
     def __init__(self, ordner: Path | str) -> None:
         self.pfad = self.ordner = Path(ordner)
-        if not self.ordner.is_dir():
+        einzeln = self.pfad.is_file() and self.pfad.suffix.lower() == ".safetensors"
+        if einzeln:
+            if self.pfad.is_symlink():
+                raise QuellFehler(f"Quelle {self.pfad} ist keine gewöhnliche Datei")
+            self.ordner = self.pfad.parent
+        elif not self.ordner.is_dir():
             raise QuellFehler(f"Quelle {self.ordner} ist kein Ordner")
+        self.einzeldatei = einzeln
+        self.begleit_erzeugt: set[str] = set()
         index = self.ordner / "model.safetensors.index.json"
         karte: dict[str, str] | None = None
-        if index.is_file():
+        if einzeln:
+            dateien = [self.pfad.name]
+        elif index.is_file():
             try:
                 karte = json.loads(_datei_lesen(index, 64 << 20).decode("utf-8")).get("weight_map")
             except (UnicodeDecodeError, json.JSONDecodeError, AttributeError) as f:
@@ -164,23 +199,40 @@ class SafetensorsQuelle:
         if karte is not None and set(karte) != set(self.tensoren):
             raise QuellFehler(f"Index nennt Tensoren, die in keiner Datei stehen: {sorted(set(karte) - set(self.tensoren))[:3]}")
         self.begleit: dict[str, bytes] = {}
-        for b in BEGLEITDATEIEN:
+        for b in BEGLEITDATEIEN if not einzeln else ():
             p = self.ordner / b
             if p.is_file() and not p.is_symlink():
                 self.begleit[b] = _datei_lesen(p, BEGLEIT_GRENZE)
+        self.metadaten: dict[str, Any] = {}
+        st_md: dict[str, Any] = {}
+        for d in dateien:
+            for k, v in self._dateien[d].metadaten.items():
+                st_md.setdefault(k, v)
+        self.konfiguration: dict[str, Any] = {}
+        if "config.json" in self.begleit:
+            try:
+                self.konfiguration = json.loads(self.begleit["config.json"].decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as f:
+                raise QuellFehler(f"config.json kein JSON: {f}") from None
+            if not isinstance(self.konfiguration, dict):
+                raise QuellFehler("config.json kein Objekt")
+        tokenizer = ("tokenizer.json" in self.begleit or {"vocab.json", "merges.txt"} <= set(self.begleit)
+                     or "tokenizer.model" in self.begleit)
+        self.familie = familie_aus_konfiguration(self.konfiguration)
+        medien = _medien_erkennen(self.tensoren, st_md) if (
+            "config.json" not in self.begleit or not tokenizer or not _sprachbauart(self.familie)) else None
+        if medien is not None and (self.familie is None or not _sprachbauart(self.familie)):
+            self.familie = medien.FAMILIE
+            self.metadaten = st_md
+            if st_md:
+                self.begleit[ST_METADATEN] = json.dumps({"dateien": {d: self._dateien[d].metadaten for d in dateien}},
+                                                        ensure_ascii=False, sort_keys=True).encode("utf-8")
+                self.begleit_erzeugt.add(ST_METADATEN)
+            return
         if "config.json" not in self.begleit:
             raise QuellFehler(f"{self.ordner}: config.json fehlt (Bauart unbekannt)")
-        try:
-            self.konfiguration = json.loads(self.begleit["config.json"].decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as f:
-            raise QuellFehler(f"config.json kein JSON: {f}") from None
-        if not isinstance(self.konfiguration, dict):
-            raise QuellFehler("config.json kein Objekt")
-        if not ("tokenizer.json" in self.begleit or {"vocab.json", "merges.txt"} <= set(self.begleit)
-                or "tokenizer.model" in self.begleit):
+        if not tokenizer:
             raise QuellFehler(f"{self.ordner}: Tokenizer fehlt (tokenizer.json, vocab.json + merges.txt oder tokenizer.model)")
-        self.familie = familie_aus_konfiguration(self.konfiguration)
-        self.metadaten: dict[str, Any] = {}
 
     def datei_pfad(self, datei: str) -> Path:
         return self.ordner / datei
@@ -313,13 +365,18 @@ class GgufQuelle:
                 raise QuellFehler(f"Tensor {name} doppelt")
             self.tensoren[name] = TensorEintrag(name, dtype, tuple(int(x) for x in reversed(ne)), self.pfad.name, n)
             self._versatz[name] = ab + versatz
+        arch = md.get("general.architecture")
+        self.familie = str(arch) if isinstance(arch, str) and arch else None
         if not isinstance(md.get("tokenizer.ggml.tokens"), list):
-            raise QuellFehler(f"{self.pfad.name}: Tokenizer fehlt (tokenizer.ggml.tokens)")
+            # Bild-/Audiomodelle (mmproj, Diffusions-GGUF, TTS) haben keinen Tokenizer: erkannt an Architektur oder Tensornamen
+            medien = None if _sprachbauart(self.familie) else _medien_erkennen(self.tensoren, md)
+            if medien is None:
+                raise QuellFehler(f"{self.pfad.name}: Tokenizer fehlt (tokenizer.ggml.tokens)")
+            self.familie = medien.FAMILIE
+        self.begleit_erzeugt = {GGUF_METADATEN, GGUF_KOPF}
         self.begleit = {GGUF_METADATEN: json.dumps({"version": self.version, "metadaten": md}, ensure_ascii=False).encode("utf-8"),
                         GGUF_KOPF: kopf}
         self.konfiguration = {k: v for k, v in md.items() if not (isinstance(v, list) and len(v) > 64)}
-        arch = md.get("general.architecture")
-        self.familie = str(arch) if isinstance(arch, str) and arch else None
         self._abbild: np.memmap | None = None
 
     def datei_pfad(self, datei: str) -> Path:
@@ -367,14 +424,26 @@ def _ist_gguf(p: Path) -> bool:
 
 
 def oeffnen(pfad: Path | str, *, quantisiert: bool = False) -> SafetensorsQuelle | GgufQuelle:
-    """safetensors-Ordner oder GGUF-Datei (Endung .gguf oder Kopf 'GGUF', etwa ein Ollama-Blob); `quantisiert` nur für GGUF."""
+    """safetensors-Ordner, einzelne safetensors-Datei (Bild-/Audiomodelle) oder GGUF-Datei (Endung .gguf oder Kopf 'GGUF', etwa ein
+    Ollama-Blob); `quantisiert` nur für GGUF."""
     p = Path(pfad)
     if p.is_file() and not p.is_symlink() and _ist_gguf(p):
         return GgufQuelle(p, quantisiert=quantisiert)
-    if p.is_dir():
+    if p.is_dir() or (p.is_file() and p.suffix.lower() == ".safetensors"):
         return SafetensorsQuelle(p)
-    raise QuellFehler(f"Quelle {p}: weder safetensors-Ordner noch .gguf-Datei")
+    raise QuellFehler(f"Quelle {p}: weder safetensors-Ordner, safetensors-Datei noch .gguf-Datei")
 
 
-__all__ = ["BEGLEITDATEIEN", "DTYPES", "GgufQuelle", "QuellFehler", "SafetensorsDatei", "SafetensorsQuelle", "TensorEintrag",
-           "familie_aus_konfiguration", "oeffnen", "text_konfiguration"]
+__all__ = [
+    "BEGLEITDATEIEN",
+    "DTYPES",
+    "ST_METADATEN",
+    "GgufQuelle",
+    "QuellFehler",
+    "SafetensorsDatei",
+    "SafetensorsQuelle",
+    "TensorEintrag",
+    "familie_aus_konfiguration",
+    "oeffnen",
+    "text_konfiguration",
+]

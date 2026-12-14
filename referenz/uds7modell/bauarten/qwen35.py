@@ -1,6 +1,6 @@
-"""Bauart `qwen3_5` (Qwen3.5/3.8 dicht, Sprachteil; GGUF `general.architecture` qwen35),.
+"""Bauart `qwen3_5` (Qwen3.5/3.8 dicht, Sprachteil; GGUF `general.architecture` qwen35).
 
-'qwen3.8 und andere qwen versionen muss loader und converter auch annehmen'. Gleicher Mischer wie
+Damit nehmen Lader und Konverter neben Qwen3.5/3.6-MoE auch die dichten Qwen-Modelle (Qwen3.5, Qwen3.8) an. Gleicher Mischer wie
 `qwen3_5_moe` (Gated DeltaNet und Gated Attention nach `layer_types`, Normen 1 + w), aber je Schicht ein dichtes SwiGLU-MLP
 (`mlp.gate_proj`, `mlp.up_proj`, `mlp.down_proj`; GGUF `ffn_gate`, `ffn_up`, `ffn_down`) statt Router und Experten. Keine
 Expertenablage, kein Pager: alle Tensoren liegen in den Tensorarchiven.

@@ -1,7 +1,5 @@
 """Bauart `qwen4exp` (Qwen4-35B-A3B aus Ollama, Repository 0.2.2): Registrierung, nur Rechenweg ggml, Zählung aus den Tensorformen
-(Experten als ganze Tensoren, PLE-Tabelle, nextn-Schicht), Konvertieren, Prüfen und Rückweg GGUF an einer kleinen Probe.
-
-: 'qwen4 bauart muss mit ins repo'."""
+(Experten als ganze Tensoren, PLE-Tabelle, nextn-Schicht), Konvertieren, Prüfen und Rückweg GGUF an einer kleinen Probe."""
 from __future__ import annotations
 
 import hashlib
@@ -69,7 +67,7 @@ def test_registriert_nur_rechenweg_ggml() -> None:
     with pytest.raises(BauartFehler, match="nur über den Rechenweg ggml"):
         bauarten.python_lader("qwen4exp")
     with pytest.raises(BauartFehler, match="ohne Lader"):
-        bauarten.python_lader("qwen3moe")
+        bauarten.python_lader("gemma3")
     assert bauarten.python_lader("qwen35moe") is bauarten.holen("qwen35moe")
 
 

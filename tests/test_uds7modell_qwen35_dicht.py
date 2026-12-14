@@ -1,7 +1,5 @@
 """Bauart `qwen3_5` dicht (GGUF qwen35; qwen3.8:27b, qwen3.5:2b/4b/9b): Registrierung, Rechnung gegen transformers,
-GGUF wie llama.cpp (V-Köpfe umgeordnet, Normen 1 + w, nextn-Schicht am Ende, gebundene Einbettung), Konvertieren, Laden, Zählung.
-
-'qwen3.8 und andere qwen versionen muss loader und converter auch annehmen'."""
+GGUF wie llama.cpp (V-Köpfe umgeordnet, Normen 1 + w, nextn-Schicht am Ende, gebundene Einbettung), Konvertieren, Laden, Zählung."""
 from __future__ import annotations
 
 import json

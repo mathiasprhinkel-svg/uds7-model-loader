@@ -1,5 +1,20 @@
 # Änderungen
 
+## 0.2.4 – Vorschau
+
+- **Geschwindigkeit mit Speicherbedarf:** die Tabelle im README nennt je Modell und Weg die VRAM-Spitze und die RAM-Spitze
+  (Arbeitssatz) von Lader und Ollama, je Reihenfolge ein Wert; neu gemessen am 14.12.2026 auf Karte 0 (Q3_K_S +23,9 % / +22,2 %,
+  Qwen4 +68,2 % / +67,3 %, Qwen3.8-27B +86,5 % / +83,5 %, BF16 +17,4 % / +19,6 %). Die Variante BF16 ohne MTP-Spekulation
+  (`ggml_mtp=aus`) ist dabei langsamer als Ollama (98,0 % / 96,6 %) und steht ausdrücklich unter der Tabelle.
+- **Bauarten Qwen3-MoE und Qwen2** (`qwen3moe`, `qwen2`): konvertieren, `pruefen --quelle` und `gguf-export`; rechnen nur über den
+  Rechenweg ggml (auf der CPU geprüft, Token gleich in 9 von 10 Prompts, der zehnte ein Gleichstand). Tempo gegen Ollama auf der
+  Karte ist für diese Bauarten nicht gemessen.
+- **Bild- und Audiomodelle ablegen:** 10 Familien (etwa VAE, CLIP, Qwen-Image, BiRefNet, Whisper) aus safetensors oder GGUF nach
+  UDS7, bitgleiche Rundreise; `medien-info`, `medien-gegenprobe`. Lesen aller Mitglieder in einem Bibliotheksaufruf (warmer Start
+  schneller, mit älterer UDiSCo-Bibliothek der bisherige Weg).
+- **Whisper über einen eigenen Rechengraphen auf ggml** direkt aus UDS7 (Host `uds7_ggml` Fassung 19, ohne whisper.cpp):
+  `medien-ggml-gegenprobe`; gegen transformers float32 argmax und gierige Folge gleich. Der Sprach-Rechenweg ist unverändert.
+
 ## 0.2.3 – Vorschau
 
 - **BF16 nativ über ggml:** Modelle aus einer BF16-Quelle (safetensors) rechnen über den Rechenweg ggml ohne Vorlage-GGUF. Den

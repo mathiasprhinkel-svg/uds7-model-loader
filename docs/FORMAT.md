@@ -58,11 +58,11 @@ Herkunftsprüfung sowie `belege.uds7` sind zstd-gepackt.
 |---|---|
 | `name`, `format` (`uds7-gchunk-bxf2`), `profil`, `kennzeichen`, `erzeugt` | Kennung |
 | `quantisierung` | `BF16`, wenn alle Tensoren BF16 sind, aus einer quantisierten GGUF `GGUF-Blöcke <Typen> (unverändert)`, sonst `gemischt`; `dtypes` nennt die vorkommenden (auch die der Experten) |
-| `quelle` | `art` (safetensors/gguf), `pfad`, `repo`, `revision`, `lizenz`, `pruefsummen` (Liste und ihre SHA-256), `geprueft_gegen_liste`, `dateien` (Bytes und SHA-256 je benutzter Quelldatei) |
+| `quelle` | `art` (safetensors/gguf; safetensors auch als einzelne Datei eines Bild-/Audiomodells), `pfad`, `repo`, `revision`, `lizenz`, `pruefsummen` (Liste und ihre SHA-256), `geprueft_gegen_liste`, `dateien` (Bytes und SHA-256 je benutzter Quelldatei) |
 | `lizenz` | Lizenz der Quelle (Pflicht) |
 | `teil` | `null` oder Ausschnitt `{schichten, vollstaendig: false, grund}` – ein Teil ist nicht ladbar |
-| `bauart` | `familie`, `lader` (die Bauart hat einen eigenen Python-Rechenweg), `rechenwege` (ab 0.10.2, etwa `["ggml"]` bei qwen4exp, `["python", "ggml"]` sonst, leer ohne Bauart), bei GGUF `konfiguration` (Metadaten ohne lange Listen) |
-| `begleit` | Begleitdatei → Mitglied, Bytes, SHA-256 |
+| `bauart` | `familie`, `lader` (die Bauart hat einen eigenen Python-Rechenweg), `rechenwege` (ab 0.10.2, etwa `["ggml"]` bei qwen4exp, `["python", "ggml"]` sonst, leer ohne Bauart), bei GGUF `konfiguration` (Metadaten ohne lange Listen); `art` (`sprache`, `bild`, `audio`, `null` ohne Bauart) und bei Bild-/Audiobauarten `medien` (Titel, Merkmale, Komponenten, Grund für den offenen Rechenweg ggml) |
+| `begleit` | Begleitdatei → Mitglied, Bytes, SHA-256; bei Bild-/Audiomodellen aus safetensors zusätzlich die erzeugte `safetensors_metadaten.json` (`__metadata__` je Quelldatei, keine Quelldatei, nicht unter `quelle.dateien`) |
 | `archive` | Archiv → Bytes, SHA-256 der Datei, Rohbytes, Quote, Lese- und Packzeit |
 | `tensoren` | je Tensor `name`, `dtype`, `form`, `bytes`, `sha256` der Rohbytes (des ganzen Tensors), `archiv`, `mitglied`, `quelle` (Datei und ihre SHA-256); geteilt statt `archiv` und `mitglied` die Liste `teile` mit je `archiv`, `mitglied`, `versatz`, `bytes`, `sha256` des Teils; bei get_rows- und Expertentensoren `ablage` (Urteil) |
 | `max_datei` | (Schema 2) `grenze` in Bytes, `teil_rohbytes`, `geteilt` (Namen der geteilten Tensoren) |
@@ -88,6 +88,10 @@ IQ4_XS (23; 256, 136), Q4_K (12; 256, 144); F32 und F16 wie in safetensors. Q2_K
 werden ebenfalls unverändert abgelegt, aber nicht entpackt (nur Rechenweg ggml). Tensoren und Experten tragen den Blocktyp als `dtype` und liegen als die
 unveränderten Blöcke der GGUF vor; `bytes` und `sha256` gelten für die Blöcke. Entpackt wird erst im Lader (`uds7modell.quanten`,
 bitgleich zu ggml), umgerechnet nach der GGUF-Abbildung der Bauart. Kennzeichen `KENNZEICHEN_GGUF`.
+
+## Bild- und Audiomodelle
+
+Dasselbe Format ohne Änderung: alle Tensoren in den Tensorarchiven (keine Expertenablage), in den dtypes der Quelle (BF16, F16, F32, I64 …; GGUF-Blöcke wie oben). Kennzeichen `KENNZEICHEN_MEDIEN`. `zaehlung` nennt zusätzlich `komponenten` (Parameter je Komponente der Bauart, etwa `kodierer`/`dekodierer` einer VAE, `unet`/`vae`/`text_kodierer` einer Stable-Diffusion-Gesamtdatei); `nur_abgelegt` (EMA-Kopie, Rauschplan) zählt nicht zu `parameter_gerechnet`. Bauarten und Erkennung: [ARCHITEKTUR.md](ARCHITEKTUR.md#bild--und-audiomodelle).
 
 ## Beleg `konvertierung.json` (Schema `uds7modell.konvertierung/1`)
 

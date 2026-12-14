@@ -17,3 +17,15 @@ modell.close()
 ```
 
 Lauffähig belegt ist dieser Weg durch die Tests in `tests/test_uds7modell_modul.py` (Probemodell, CPU).
+
+## Beispiel Bild- und Audiomodelle (ab 0.10.4)
+
+```python
+from uds7modell import konverter, medien
+
+beleg = konverter.konvertieren("whisper.safetensors", "modelle/whisper-uds7")
+print(medien.info("modelle/whisper-uds7")["familie"])
+zustand = medien.zustand("modelle/whisper-uds7")  # Tensoren je Name, Integrität über die Bibliothek
+```
+
+Belegt durch `tests/test_uds7modell_medien.py` (kleine Probemodelle je Familie, CPU); Befehlszeile `uds7modell medien-info` und `uds7modell medien-gegenprobe`.

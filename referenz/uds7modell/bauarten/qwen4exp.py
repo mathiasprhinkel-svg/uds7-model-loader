@@ -1,6 +1,6 @@
 """Bauart `qwen4exp` (Qwen4-35B-A3B; GGUF `general.architecture` qwen4exp, config.json `qwen4_moe`), Repository 0.2.2.
 
-: 'qwen4 bauart muss mit ins repo'. Qwen4 rechnet nur über den Rechenweg ggml (llama.cpp
+Qwen4 ist seit Repository 0.2.2 als Bauart eingetragen. Qwen4 rechnet nur über den Rechenweg ggml (llama.cpp
 b13146, `src/models/qwen4exp.cpp`, mit dem Patchsatz in `nativ_ggml/patches`); einen eigenen Python-Rechenweg gibt es für diese
 Bauart nicht (`RECHENWEGE`, kein `Modell`). Der Eintrag liefert dem Konverter, was er braucht:
 
