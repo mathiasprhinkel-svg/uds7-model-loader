@@ -55,6 +55,9 @@ def _faelle() -> list[tuple[str, list[int], object]]:
         (f"f32,zeilen:0:{v}:1", [NK * NVK], lambda b: _reorder_v_heads(_f32(b)[:, None], 0, NK, NVK, 1)[:, 0]),
         (f"f32,negexp,zeilen:0:{v}:1", [NK * NVK], lambda b: _reorder_v_heads(-np.exp(_f32(b))[:, None], 0, NK, NVK, 1)[:, 0]),
         ("f32,plus1", [32], lambda b: _f32(b) + np.float32(1)),
+        ("f32,plus1,plus1", [17], lambda b: (_f32(b) + np.float32(1)) + np.float32(1)),
+        (f"f32,plus1,zeilen:0:{v}:1", [NK * NVK, 5],
+         lambda b: _reorder_v_heads(_f32(b).reshape(-1, 5) + np.float32(1), 0, NK, NVK, 1)),
         ("f32", [3, 16], lambda b: _f32(b).reshape(3, 16)),
     ]
 

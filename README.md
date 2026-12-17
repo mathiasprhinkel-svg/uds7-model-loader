@@ -4,15 +4,49 @@
 
 ## Geschwindigkeit
 
-**Schneller als Ollama auf derselben Karte, in jeder gemessenen Zeile.** Gemessene Modelle, Rechenweg ggml aus UDS7 gegen dasselbe Modell über Ollama, dazu der Speicherbedarf beider Wege:
+### Qwen4 mit Ringpuffer · 17.12.2026
 
-| Modell (Quantisierung) | UDS7-Lader Token/s | Ollama Token/s (Fassung) | Vorteil | VRAM-Spitze UDS7 MiB | VRAM-Spitze Ollama MiB | RAM-Spitze UDS7 MiB | RAM-Spitze Ollama MiB | Karte | Datum | Fassung des Laders |
-|---|---|---|---|---|---|---|---|---|---|---|
-| Qwen3.6-35B-A3B (UD-Q3_K_S)³ | 103,93 / 102,66 | 83,87 / 84,00 (Ollama 0.40.21) | +23,9 % / +22,2 % | 15568 / 15568 | 15491 / 15101 | 2947 / 2948 | 3039 / 3039 | RTX 5060 Ti 16 GB (Karte 0) | 14.12.2026 | 0.2.4 |
-| Qwen4-35B-A3B (Q4_K_M)² | 82,77 / 83,10 | 49,20 / 49,68 (Ollama 0.40.21) | +68,2 % / +67,3 % | 16019 / 15984 | 15736 / 15340 | 25066 / 25066 | 10003 / 10002 | RTX 5060 Ti 16 GB (Karte 0) | 14.12.2026 | 0.2.4 |
-| Qwen3.8-27B (Q4_K_M, dicht)¹ | 37,24 / 37,17 | 19,97 / 20,26 (Ollama 0.40.21) | +86,5 % / +83,5 % | 15960 / 15960 | 15361 / 14963 | 3961 / 3961 | 5569 / 5568 | RTX 5060 Ti 16 GB (Karte 0) | 14.12.2026 | 0.2.4 |
-| Qwen3.6-35B-A3B (BF16)⁴ | 23,28 / 23,51 | 19,83 / 19,66 (Ollama 0.40.21) | +17,4 % / +19,6 % | 15890 / 15890 | 14861 / 14467 | 56778 / 56777 | 54482 / 54482 | RTX 5060 Ti 16 GB (Karte 0, PCIe 5.0 ×8) | 14.12.2026 | 0.2.4 |
-| Qwen3.6-35B-A3B (BF16)⁴ | 27,52 / 27,08 | 21,93 / 21,24 (Ollama 0.40.21) | +25,5 % / +27,5 % | 15272 / 15272 | 14243 / 13850 | 56884 / 56809 | 54482 / 54581 | RTX 5060 Ti 16 GB (Karte 1, PCIe 4.0 ×4) | 12.12.2026 | 0.2.3 |
+**Qwen4-35B-A3B · Q4_K_M** erreichte mit dem optionalen Ringpuffer 76,73 bis 82,88 Token/s.
+Der höchste gemessene Arbeitssatz lag bei **2414 MiB**. Die private Speicherbelegung erreichte
+19588 MiB. Beide Werte beschreiben unterschiedliche Messgrößen unter Windows.
+
+| Ringpuffer | Token/s | RAM MiB | VRAM MiB | Privat MiB |
+|---|---:|---:|---:|---:|
+| Automatisch | 76,73–82,88 | 2413–2414 | 15528–15577 | 19580–19587 |
+| Explizit | 78,61–82,66 | 2413–2414 | 15543–15575 | 19583–19588 |
+
+Je drei Läufe mit sechs Antworten auf Karte 0 (RTX 5060 Ti 16 GB), Entwicklungsstand 0.2.5.dev0
+(`5282a27`). Die Spannen zeigen Minimum und Maximum. [Einstellungen und Speicher](#weniger-arbeitsspeicher-für-qwen4).
+Ollama wurde in dieser Reihe nicht mitgemessen.
+
+### Direkter Vergleich mit Ollama 0.40.21
+
+Die folgenden Paare zeigen die damaligen Standardwege. Die Qwen4-Zeile vom 14.12.2026
+verwendet noch die vollständige Kopie im RAM. Die Prozentwerte gelten nur für diese A/B-Läufe.
+
+| Modell | Weg | Token/s | RAM MiB | VRAM MiB |
+|---|---|---:|---:|---:|
+| **Qwen3.6-35B-A3B** | UDS7 | 103,93 / 102,66 | 2947 / 2948 | 15568 / 15568 |
+| UD-Q3_K_S³ | Ollama | 83,87 / 84,00 | 3039 / 3039 | 15491 / 15101 |
+| **Qwen4-35B-A3B** | UDS7 | 82,77 / 83,10 | 25066 / 25066 | 16019 / 15984 |
+| Q4_K_M² | Ollama | 49,20 / 49,68 | 10003 / 10002 | 15736 / 15340 |
+| **Qwen3.8-27B** | UDS7 | 37,24 / 37,17 | 3961 / 3961 | 15960 / 15960 |
+| Q4_K_M¹ | Ollama | 19,97 / 20,26 | 5569 / 5568 | 15361 / 14963 |
+| **Qwen3.6-35B-A3B** | UDS7 | 23,28 / 23,51 | 56778 / 56777 | 15890 / 15890 |
+| BF16⁴ | Ollama | 19,83 / 19,66 | 54482 / 54482 | 14861 / 14467 |
+| **Qwen3.6-35B-A3B** | UDS7 | 27,52 / 27,08 | 56884 / 56809 | 15272 / 15272 |
+| BF16⁴ · GPU 1 | Ollama | 21,93 / 21,24 | 54482 / 54581 | 14243 / 13850 |
+
+**Vorsprung je Reihenfolge** auf der RTX 5060 Ti 16 GB
+
+- Qwen3.6 UD-Q3_K_S **+23,9 % / +22,2 %**
+- Qwen4 Q4_K_M **+68,2 % / +67,3 %**
+- Qwen3.8 Q4_K_M **+86,5 % / +83,5 %**
+- Qwen3.6 BF16 **+17,4 % / +19,6 %** auf Karte 0 und **+25,5 % / +27,5 %** auf Karte 1
+
+Karte 0 (PCIe 5.0 ×8) am 14.12.2026 mit dem Sprachpfad von 0.2.4.
+Die letzte Paarung (Karte 1, PCIe 4.0 ×4) stammt vom 12.12.2026 mit 0.2.3.
+RAM und VRAM sind Spitzenwerte in MiB.
 
 **Langsamer als Ollama: BF16 ohne MTP-Spekulation.** Nicht die Vorgabe, aber zum Vergleich gemessen: Qwen3.6-35B-A3B BF16 mit
 `--tempo ggml_mtp=aus` (Weg gegen Weg, beide ohne Spekulation) erreicht auf Karte 0 am 14.12.2026 unter derselben Fremdlast
@@ -21,14 +55,14 @@
 vorn: Karte 0 22,74 / 22,07 gegen 22,50 / 21,88 Token/s (+1,1 % / +0,9 %). Wer bitgenaue Läufe ohne Spekulation braucht, ist bei
 BF16 also etwa gleich schnell wie Ollama, nicht schneller.
 
-Je Zelle zwei Werte: A/B in beiden Reihenfolgen (erst UDS7, dann Ollama; dann Ollama, danach UDS7), Mittel aller 6 Antworten (3
+Im direkten Vergleich stehen je Zelle zwei Werte für A/B in beiden Reihenfolgen (erst UDS7, dann Ollama; dann Ollama, danach UDS7), Mittel aller 6 Antworten (3
 Fragen, je 2 Wiederholungen) als Summe der erzeugten Token durch Summe der Erzeugungszeit. Zählweise in jeder Zeile wie Ollama: das
 erzeugte Ende-Token zählt mit (`eval_count`; seit 0.2.3 auch beim Lader, `tokens_erzeugt`). Bedingungen: gleiche Karte, gleiche
 Fragen und Einstellungen (Temperatur 0, höchstens 128 Token je Antwort, Kontext 4096), Vorgaben des Laders (nur Host und llama.cpp
 angegeben), Ollama über einen eigenen `ollama serve` nur auf dieser Karte.
 Speicher je Weg und Reihenfolge: VRAM-Spitze = belegter Kartenspeicher insgesamt (mit 879–934 MiB, die vor dem Lauf schon
 belegt waren), beim Lader über Laden und Antworten, bei Ollama während der Antworten; RAM-Spitze = höchster Arbeitssatz des
-Lader-Prozesses bzw. des `llama-server` von Ollama (Windows `peak_wset`). Mehr Arbeitsspeicher beim Lader (Qwen4) kommt aus der
+Lader-Prozesses bzw. des `llama-server` von Ollama (Windows `peak_wset`). Der höhere Arbeitssatz des alten Qwen4-Laufs ergibt sich aus der
 Kopie der Experten beim Laden (Fußnote ²).
 Die Zeilen vom 14.12.2026 sind mit dem Stand vor 0.2.4 gemessen (Host `uds7_ggml` Fassung 18); der Sprach-Rechenweg von 0.2.4 ist
 derselbe, Host Fassung 19 bringt nur die Rechengraphen der Medienmodelle dazu.
@@ -40,7 +74,7 @@ Schichten, gemessen mit 0.2.2, ohne Ende-Token gezählt) waren beide gleichauf: 
 Vorsprung kommt aus der MTP-Vorgabe. Spekulation kann an Gleichständen (Top-1 und Top-2 fast gleich) andere Token wählen als der
 Lauf ohne Spekulation; `--tempo ggml_mtp=aus` schaltet sie für bitgenaue Läufe ab.
 
-² Seit 0.2.3 rechnet Qwen4 mit der eigenen MTP-Schicht (Spekulation, Entwurfslänge 1; mit 3 waren einzelne Antworten langsamer als
+² Messung vom 14.12.2026 ohne Ringpuffer. Seit 0.2.3 rechnet Qwen4 mit der eigenen MTP-Schicht (Spekulation, Entwurfslänge 1; mit 3 waren einzelne Antworten langsamer als
 ohne), Ollama `qwen4:35b-a3b` ebenfalls mit MTP. Experten von 13 Schichten im Arbeitsspeicher (automatisch gewählt); diese Experten
 und `per_layer_token_embd` (20,5 GB) kopiert der Lader beim Laden, weil danach mehr als 16 GB frei bleiben (Laden 45,3–67,6 s). Erste
 Runde (3 Antworten) 82,17 / 81,50, zweite 83,38 / 84,76 Token/s.
@@ -106,11 +140,11 @@ sind getrennt zu betrachten. Das Laden einschließlich Vorwärmen dauerte 15,4 b
 17,0 Sekunden. Die Messung verwendete sechs gebundene CPU-Kerne, MTP mit einem
 Entwurfstoken, Kontext 4096 und sechs Antworten mit bis zu 128 Token je Lauf.
 
-Die ältere Tabelle unten nennt für Qwen4 noch 25.066 MiB Arbeitssatz auf dem
-Standardweg. In der neuen Reihe gab es keinen parallelen Vergleich mit dem
-Standardweg oder Ollama unter identischer Kernbindung. Die Zahlen erlauben
-daher keine Aussage über einen Geschwindigkeitsvorteil des Ringpuffers gegenüber
-Ollama. Bei vier der sechs Eingaben stimmten die Texte mit der Vorversion überein.
+Am 17.12.2026 wurden die Ringvorgaben einmal automatisch und einmal explizit gewählt,
+jeweils in drei Läufen. Die [Tabelle](#geschwindigkeit) zeigt die Spannen. Die 25066 MiB
+vom 14.12.2026 betreffen ausschließlich den früher gemessenen Kopierweg. Die Last war
+unterschiedlich. Ein direkter Tempovorteil des Ringpuffers gegenüber Ollama ist damit offen.
+Beim Vergleich der Reihe vom 15.12.2026 mit der Vorversion stimmten vier von sechs Texten überein.
 
 ## Systemanforderungen
 

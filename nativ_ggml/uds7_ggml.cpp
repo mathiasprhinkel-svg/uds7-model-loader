@@ -373,6 +373,7 @@ static bool umformen(const Umformung & u, int64_t zeile, const uint8_t * quelle,
                      std::string & grund) {
     if (zeile < 1 || quelle_bytes % 2 || (quelle_bytes / 2) % uint64_t(zeile)) { grund = "Quelle passt nicht zur Zeilenlänge"; return false; }
     const int64_t n = int64_t(quelle_bytes / 2), zeilen = n / zeile;
+    if (u.f32 && uint64_t(n) > UINT64_MAX / 4) { grund = "Zielgröße zu groß"; return false; }
     const uint64_t soll = uint64_t(n) * (u.f32 ? 4 : 2);
     if (soll != ziel_bytes) { grund = "Ziel " + std::to_string(ziel_bytes) + " Bytes statt " + std::to_string(soll); return false; }
     // Umordnung als Quellindex je Zielposition (Zeilen und Spalten getrennt, mehrere Schritte nacheinander zusammengesetzt)
@@ -381,28 +382,60 @@ static bool umformen(const Umformung & u, int64_t zeile, const uint8_t * quelle,
         if (s.art != 'z' && s.art != 's') continue;
         const int64_t laenge = s.art == 'z' ? zeilen : zeile;
         const int64_t start = s.art == 'z' ? s.start : 0;
-        if (start + s.nk * s.nvk * s.hd > laenge) { grund = "Umordnung über " + std::to_string(laenge) + " hinaus"; return false; }
+        if (start < 0 || start > laenge || s.nk < 1 || s.nvk < 1 || s.hd < 1 ||
+            s.nk > (laenge - start) / s.nvk / s.hd) { grund = "Umordnung über " + std::to_string(laenge) + " hinaus"; return false; }
         std::vector<int64_t> & idx = s.art == 'z' ? zi : si;
         if (idx.empty()) { idx.resize(size_t(laenge)); for (int64_t i = 0; i < laenge; ++i) idx[size_t(i)] = i; }
         std::vector<int64_t> neu(idx);
         for (int64_t i = start; i < start + s.nk * s.nvk * s.hd; ++i) neu[size_t(i)] = idx[size_t(v_quelle(i, start, s.nk, s.nvk, s.hd))];
         idx.swap(neu);
     }
-    const auto * q = reinterpret_cast<const uint16_t *>(quelle);
+    // Zusammenhängende BF16-Zeilen behalten ihr Bitmuster, auch bei Zeilentausch.
+    if (!u.f32 && si.empty()) {
+        if (!n) return true;
+        if (zi.empty()) {
+            std::memcpy(ziel, quelle, size_t(quelle_bytes));
+        } else {
+            const size_t breite = size_t(zeile) * 2;
+            for (size_t r = 0; r < zi.size(); ++r)
+                std::memcpy(ziel + r * breite, quelle + size_t(zi[r]) * breite, breite);
+        }
+        return true;
+    }
+    // Reihenfolge und Wiederholungen der Rechenschritte bleiben erhalten.
+    std::vector<char> rechnung;
+    for (const auto & s : u.schritte)
+        if (s.art == 'p' || s.art == 'e') rechnung.push_back(s.art);
     for (int64_t r = 0; r < zeilen; ++r) {
         const int64_t rq = zi.empty() ? r : zi[size_t(r)];
-        for (int64_t c = 0; c < zeile; ++c) {
-            const uint16_t b = q[rq * zeile + (si.empty() ? c : si[size_t(c)])];
+        const auto * ein = quelle + size_t(rq * zeile) * 2;
+        auto * aus = ziel + size_t(r * zeile) * (u.f32 ? 4 : 2);
+        if (u.f32 && si.empty() && (rechnung.empty() || (rechnung.size() == 1 && rechnung.front() == 'p'))) {
+            auto erweitern = [&](auto plus) {
+                for (size_t c = 0; c < size_t(zeile); ++c) {
+                    uint16_t b;
+                    std::memcpy(&b, ein + 2 * c, 2);
+                    const float f = plus(bf16_f32(b));
+                    std::memcpy(aus + 4 * c, &f, 4);
+                }
+            };
+            if (rechnung.empty()) erweitern([](float f) { return f; });
+            else erweitern([](float f) { return f + 1.0f; });
+            continue;
+        }
+        for (size_t c = 0; c < size_t(zeile); ++c) {
+            uint16_t b;
+            std::memcpy(&b, ein + 2 * (si.empty() ? c : size_t(si[c])), 2);
             if (!u.f32) {
-                std::memcpy(ziel + 2 * (r * zeile + c), &b, 2);
+                std::memcpy(aus + 2 * c, &b, 2);
                 continue;
             }
             float f = bf16_f32(b);
-            for (const auto & s : u.schritte) {
-                if (s.art == 'p') f = f + 1.0f;
-                else if (s.art == 'e') f = -std::exp(f);
+            for (char art : rechnung) {
+                if (art == 'p') f = f + 1.0f;
+                else f = -std::exp(f);
             }
-            std::memcpy(ziel + 4 * (r * zeile + c), &f, 4);
+            std::memcpy(aus + 4 * c, &f, 4);
         }
     }
     return true;
@@ -1537,7 +1570,7 @@ static bool zeit_spur_cb(struct ggml_tensor * t, bool ask, void * nutzer) {
         z.bytes_dst = uint64_t(L.nbytes(t));
         for (int i = 0; i < 4; ++i) z.ne_src0[i] = t->src[0] ? t->src[0]->ne[i] : 0;
         z.ids_n = (t->op == GGML_OP_MUL_MAT_ID && t->src[2]) ? t->src[2]->ne[0] * t->src[2]->ne[1] : 0;
-        std::snprintf(z.name, sizeof(z.name), "%s", t->name);
+        std::snprintf(z.name, sizeof(z.name), "%.*s", int(sizeof(z.name) - 1), t->name);
         std::snprintf(z.op_desc, sizeof(z.op_desc), "%s", L.op_desc ? L.op_desc(t) : "?");
         k->zeit.push_back(z);
         k->seg_offen = false;
