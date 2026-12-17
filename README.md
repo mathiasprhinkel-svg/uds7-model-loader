@@ -23,16 +23,17 @@ vom Entwicklungsstand 0.2.5.dev0 (`5282a27`) überein. RAM bezeichnet den Arbeit
 Privat die private Speicherbelegung. VRAM wurde extern abgetastet. [Einstellungen und Speicher](#weniger-arbeitsspeicher-für-qwen4).
 Ollama wurde in dieser Reihe nicht mitgemessen.
 
-### Direkter Vergleich mit Ollama 0.40.21
+### UDS7 und Ollama 0.40.21
 
-Die folgenden Paare zeigen die damaligen Standardwege. Die Qwen4-Zeile vom 14.12.2026
-verwendet noch die vollständige Kopie im RAM. Die Prozentwerte gelten nur für diese A/B-Läufe.
+**Qwen4 ist separat gemessen.** Die UDS7-Zeile zeigt die Spannen für 0.2.5rc1 vom
+17.12.2026 (Privat 19583–19586 MiB). Die Ollama-Werte stammen vom 14.12.2026.
+Für dieses Modell steht ein neuer direkter Vergleich aus.
 
 | Modell | Weg | Token/s | RAM MiB | VRAM MiB |
 |---|---|---:|---:|---:|
 | **Qwen3.6-35B-A3B** | UDS7 | 103,93 / 102,66 | 2947 / 2948 | 15568 / 15568 |
 | UD-Q3_K_S³ | Ollama | 83,87 / 84,00 | 3039 / 3039 | 15491 / 15101 |
-| **Qwen4-35B-A3B** | UDS7 | 82,77 / 83,10 | 25066 / 25066 | 16019 / 15984 |
+| **Qwen4-35B-A3B** | UDS7 | 77,99–81,26 | 2413–2414 | 15542–15545 |
 | Q4_K_M² | Ollama | 49,20 / 49,68 | 10003 / 10002 | 15736 / 15340 |
 | **Qwen3.8-27B** | UDS7 | 37,24 / 37,17 | 3961 / 3961 | 15960 / 15960 |
 | Q4_K_M¹ | Ollama | 19,97 / 20,26 | 5569 / 5568 | 15361 / 14963 |
@@ -44,11 +45,10 @@ verwendet noch die vollständige Kopie im RAM. Die Prozentwerte gelten nur für 
 **Vorsprung je Reihenfolge** auf der RTX 5060 Ti 16 GB
 
 - Qwen3.6 UD-Q3_K_S **+23,9 % / +22,2 %**
-- Qwen4 Q4_K_M **+68,2 % / +67,3 %**
 - Qwen3.8 Q4_K_M **+86,5 % / +83,5 %**
 - Qwen3.6 BF16 **+17,4 % / +19,6 %** auf Karte 0 und **+25,5 % / +27,5 %** auf Karte 1
 
-Karte 0 (PCIe 5.0 ×8) am 14.12.2026 mit dem Sprachpfad von 0.2.4.
+Die direkten Vergleiche auf Karte 0 (PCIe 5.0 ×8) liefen am 14.12.2026 mit dem Sprachpfad von 0.2.4.
 Die letzte Paarung (Karte 1, PCIe 4.0 ×4) stammt vom 12.12.2026 mit 0.2.3.
 RAM und VRAM sind Spitzenwerte in MiB.
 
@@ -66,8 +66,7 @@ Fragen und Einstellungen (Temperatur 0, höchstens 128 Token je Antwort, Kontext
 angegeben), Ollama über einen eigenen `ollama serve` nur auf dieser Karte.
 Speicher je Weg und Reihenfolge: VRAM-Spitze = belegter Kartenspeicher insgesamt (mit 879–934 MiB, die vor dem Lauf schon
 belegt waren), beim Lader über Laden und Antworten, bei Ollama während der Antworten; RAM-Spitze = höchster Arbeitssatz des
-Lader-Prozesses bzw. des `llama-server` von Ollama (Windows `peak_wset`). Der höhere Arbeitssatz des alten Qwen4-Laufs ergibt sich aus der
-Kopie der Experten beim Laden (Fußnote ²).
+Lader-Prozesses bzw. des `llama-server` von Ollama (Windows `peak_wset`).
 Die Zeilen vom 14.12.2026 sind mit dem Stand vor 0.2.4 gemessen (Host `uds7_ggml` Fassung 18); der Sprach-Rechenweg von 0.2.4 ist
 derselbe, Host Fassung 19 bringt nur die Rechengraphen der Medienmodelle dazu.
 Einzelmessungen, keine Zusagen für andere Systeme; weitere Werte unter [Belegte Messwerte](#belegte-messwerte).
@@ -78,10 +77,9 @@ Schichten, gemessen mit 0.2.2, ohne Ende-Token gezählt) waren beide gleichauf: 
 Vorsprung kommt aus der MTP-Vorgabe. Spekulation kann an Gleichständen (Top-1 und Top-2 fast gleich) andere Token wählen als der
 Lauf ohne Spekulation; `--tempo ggml_mtp=aus` schaltet sie für bitgenaue Läufe ab.
 
-² Messung vom 14.12.2026 ohne Ringpuffer. Seit 0.2.3 rechnet Qwen4 mit der eigenen MTP-Schicht (Spekulation, Entwurfslänge 1; mit 3 waren einzelne Antworten langsamer als
-ohne), Ollama `qwen4:35b-a3b` ebenfalls mit MTP. Experten von 13 Schichten im Arbeitsspeicher (automatisch gewählt); diese Experten
-und `per_layer_token_embd` (20,5 GB) kopiert der Lader beim Laden, weil danach mehr als 16 GB frei bleiben (Laden 45,3–67,6 s). Erste
-Runde (3 Antworten) 82,17 / 81,50, zweite 83,38 / 84,76 Token/s.
+² Ollama `qwen4:35b-a3b` lief mit MTP. Die aktuellen UDS7-Werte stehen oben unter
+[Qwen4 mit Ringpuffer](#geschwindigkeit). Der frühere Kopierweg ist unter
+[Belegte Messwerte](#belegte-messwerte) dokumentiert.
 
 ³ Das Modell liegt ganz auf der Karte (nichts im Arbeitsspeicher); es trägt keine MTP-Schicht, beide rechnen ohne Spekulation.
 Erste Runde 103,49 / 101,30, zweite 104,39 / 104,06 Token/s. Gemessen mit dem GGUF-Kopf `ggml-kopf.uds7`, der seit 12.12.2026 im
