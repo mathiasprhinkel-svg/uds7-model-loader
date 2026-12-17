@@ -2,27 +2,6 @@
 
 **Entwicklungsstand 0.2.5.dev0** · [Letzte veröffentlichte Vorschau 0.2.4](https://github.com/mathiasprhinkel-svg/uds7-model-loader/releases/tag/v0.2.4). Schnittstellen, Ablageformat und Befehle können sich bis 1.0 noch ändern.
 
-## Weniger Arbeitsspeicher für Qwen4
-
-Der optionale Ringpuffer für MoE-Experten verwendet das Archiv als Speicherabbild.
-Mit `ggml_moe_cache=frei` und `ggml_moe_quelle=ring` gelten für das Vorwärmen
-512 Token und für die Cache-Reserve 1024 MiB, sofern diese Werte nicht eigens
-gesetzt sind. Explizite Werte einschließlich 0 bleiben erhalten.
-
-Am 15.12.2026 lief Qwen4-35B-A3B Q4_K_M unter Windows auf einer RTX 5060 Ti mit
-16 GB. Drei Läufe mit diesen Einstellungen ergaben 82,92, 80,84 und 79,62 Token/s
-(jeweils erzeugte Token geteilt durch Erzeugungszeit). Der Arbeitssatz erreichte
-2.413 bis 2.416 MiB, die private Speicherbelegung bis zu 19.584 MiB. Diese Größen
-sind getrennt zu betrachten. Das Laden einschließlich Vorwärmen dauerte 15,4 bis
-17,0 Sekunden. Die Messung verwendete sechs gebundene CPU-Kerne, MTP mit einem
-Entwurfstoken, Kontext 4096 und sechs Antworten mit bis zu 128 Token je Lauf.
-
-Die ältere Tabelle unten nennt für Qwen4 noch 25.066 MiB Arbeitssatz auf dem
-Standardweg. In der neuen Reihe gab es keinen parallelen Vergleich mit dem
-Standardweg oder Ollama unter identischer Kernbindung. Die Zahlen erlauben
-daher keine Aussage über einen Geschwindigkeitsvorteil des Ringpuffers gegenüber
-Ollama. Bei vier der sechs Eingaben stimmten die Texte mit der Vorversion überein.
-
 ## Geschwindigkeit
 
 **Schneller als Ollama auf derselben Karte, in jeder gemessenen Zeile.** Gemessene Modelle, Rechenweg ggml aus UDS7 gegen dasselbe Modell über Ollama, dazu der Speicherbedarf beider Wege:
@@ -111,6 +90,27 @@ Archiven:
   Modell über die Ollama-Schnittstelle.
 
 Modelle im UDS7-Format tragen den Zusatz `uds7` im Namen, etwa `qwen3.6-35b-a3b-bf16-uds7`.
+
+## Weniger Arbeitsspeicher für Qwen4
+
+Der optionale Ringpuffer für MoE-Experten verwendet das Archiv als Speicherabbild.
+Mit `ggml_moe_cache=frei` und `ggml_moe_quelle=ring` gelten für das Vorwärmen
+512 Token und für die Cache-Reserve 1024 MiB, sofern diese Werte nicht eigens
+gesetzt sind. Explizite Werte einschließlich 0 bleiben erhalten.
+
+Am 15.12.2026 lief Qwen4-35B-A3B Q4_K_M unter Windows auf einer RTX 5060 Ti mit
+16 GB. Drei Läufe mit diesen Einstellungen ergaben 82,92, 80,84 und 79,62 Token/s
+(jeweils erzeugte Token geteilt durch Erzeugungszeit). Der Arbeitssatz erreichte
+2.413 bis 2.416 MiB, die private Speicherbelegung bis zu 19.584 MiB. Diese Größen
+sind getrennt zu betrachten. Das Laden einschließlich Vorwärmen dauerte 15,4 bis
+17,0 Sekunden. Die Messung verwendete sechs gebundene CPU-Kerne, MTP mit einem
+Entwurfstoken, Kontext 4096 und sechs Antworten mit bis zu 128 Token je Lauf.
+
+Die ältere Tabelle unten nennt für Qwen4 noch 25.066 MiB Arbeitssatz auf dem
+Standardweg. In der neuen Reihe gab es keinen parallelen Vergleich mit dem
+Standardweg oder Ollama unter identischer Kernbindung. Die Zahlen erlauben
+daher keine Aussage über einen Geschwindigkeitsvorteil des Ringpuffers gegenüber
+Ollama. Bei vier der sechs Eingaben stimmten die Texte mit der Vorversion überein.
 
 ## Systemanforderungen
 
