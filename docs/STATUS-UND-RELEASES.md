@@ -7,9 +7,11 @@ Release-Kandidat **0.2.5rc1**. Die jüngste veröffentlichte Fassung ist **0.2.4
 Die native BF16-Umformung wurde am 17.12.2026 mit dem Export vor der Paketumstellung getestet.
 Windows mit ausgeblendeten GPUs meldete 367 bestandene und 65 übersprungene Tests.
 Unter Ubuntu in WSL ohne PyTorch waren es 167 bestandene und 8 übersprungene Tests.
-Die Testauswahl hängt von den installierten Bibliotheken ab. Ein vollständiger GPU-Vergleich
-mit dem Release-Kandidaten steht aus. Die [Ringmessungen](../README.md#geschwindigkeit)
-stammen vom Entwicklungsstand 5282a27.
+Die Testauswahl hängt von den installierten Bibliotheken ab. Der [Qwen4-Test auf CUDA](../README.md#geschwindigkeit) mit dem installierten Wheel
+und dem Host aus dem Quellpaket ergab am 17.12.2026 in drei Läufen 77,99 bis 81,26 Token/s.
+Die Ladezeiten lagen zwischen 15,082 und 20,841 Sekunden. Für die Textprüfung dienten drei
+Prompts mit je zwei Wiederholungen vom Entwicklungsstand 5282a27 als Referenz.
+Ein erneuter direkter Vergleich mit Ollama und ein Linux-GPU-Lauf stehen aus.
 
 ## Prüfung der Vorschau 0.2.4
 

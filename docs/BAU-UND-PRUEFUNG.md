@@ -32,7 +32,9 @@ set CUDA_VISIBLE_DEVICES=-1
 .venv\Scripts\python -m pytest tests -q
 ```
 
-## Linux (UNVERIFIED)
+## Linux
+
+Für 0.2.5rc1 sind der Host-Bau und Tests ohne PyTorch unter Ubuntu in WSL belegt. Ein Linux-GPU-Lauf steht aus.
 
 ```text
 python3 -m venv .venv

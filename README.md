@@ -6,17 +6,21 @@
 
 ### Qwen4 mit Ringpuffer · 17.12.2026
 
-**Qwen4-35B-A3B · Q4_K_M** erreichte mit dem optionalen Ringpuffer 76,73 bis 82,88 Token/s.
-Der höchste gemessene Arbeitssatz lag bei **2414 MiB**. Die private Speicherbelegung erreichte
-19588 MiB. Beide Werte beschreiben unterschiedliche Messgrößen unter Windows.
+**Qwen4-35B-A3B · Q4_K_M** auf einer RTX 5060 Ti (16 GB) unter Windows.
+Die ersten beiden Zeilen zeigen den Entwicklungsstand. Die dritte Zeile zeigt den
+Release-Kandidaten mit explizitem Ringpuffer und MTP.
 
 | Ringpuffer | Token/s | RAM MiB | VRAM MiB | Privat MiB |
 |---|---:|---:|---:|---:|
 | Automatisch | 76,73–82,88 | 2413–2414 | 15528–15577 | 19580–19587 |
 | Explizit | 78,61–82,66 | 2413–2414 | 15543–15575 | 19583–19588 |
+| 0.2.5rc1 | 77,99–81,26 | 2413–2414 | 15542–15545 | 19583–19586 |
 
-Je drei Läufe mit sechs Antworten auf Karte 0 (RTX 5060 Ti 16 GB), Entwicklungsstand 0.2.5.dev0
-(`5282a27`). Die Spannen zeigen Minimum und Maximum. [Einstellungen und Speicher](#weniger-arbeitsspeicher-für-qwen4).
+Je drei Läufe mit sechs Antworten auf Karte 0. Die Spannen zeigen Minimum und Maximum.
+Bei 0.2.5rc1 lag der Median bei **80,89 Token/s** (520 erzeugte Token je Lauf geteilt durch
+die Summe der Erzeugungszeiten). Alle 18 Antworttexte stimmten mit dem Referenzlauf
+vom Entwicklungsstand 0.2.5.dev0 (`5282a27`) überein. RAM bezeichnet den Arbeitssatz,
+Privat die private Speicherbelegung. VRAM wurde extern abgetastet. [Einstellungen und Speicher](#weniger-arbeitsspeicher-für-qwen4).
 Ollama wurde in dieser Reihe nicht mitgemessen.
 
 ### Direkter Vergleich mit Ollama 0.40.21
@@ -246,8 +250,8 @@ Seiten.
 - **Schnell ist nur der Rechenweg ggml.** Der eigene Python-Rechenweg ist deutlich langsamer. BF16-Modelle rechnen seit 0.2.3
   nativ über den Rechenweg ggml; ihre Experten liegen auf 16 GB großteils im Arbeitsspeicher, der Vorsprung vor Ollama kommt dort
   aus der MTP-Spekulation (ohne Spekulation nur knapp vorn, siehe oben).
-- **Linux:** der Code ist plattformneutral geschrieben, Tests und Messungen sind aber nur unter Windows gelaufen; Linux ist
-  **UNVERIFIED** (auch der Bau von llama.cpp und des Hosts unter Linux).
+- **Linux:** Host aus dem Quellpaket unter Ubuntu in WSL gebaut. Die Tests ohne PyTorch
+  ergaben 167 bestandene und 8 übersprungene Fälle. Modellbetrieb mit llama.cpp unter Linux bleibt **UNVERIFIED**.
 - Der Rechenweg ggml ist mit **CUDA** unter Windows gemessen; die CPU nur mit einem kleinen Modell geprüft; **Vulkan** auf einer Karte
   ist nicht ausgeführt.
 - Bauarten des eigenen Python-Rechenwegs nur **Qwen3.5/3.6-MoE** und **dichtes Qwen3.5/3.8**; **Qwen4** (`qwen4exp`) rechnet nur
