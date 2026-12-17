@@ -1,14 +1,25 @@
 # Installation und Prüfung
 
 Das Paket ist Python (`referenz/uds7modell`). Die UDS7-Bibliothek kommt fertig aus dem UDiSCo-Werkzeug
-([threadcore.de/udisco](https://threadcore.de/udisco/)). Nativ gebaut wird nur der Host des Rechenwegs ggml
+([threadcore.de/udisco](https://threadcore.de/udisco/)). Für die Inferenz benötigt der ggml-Rechenweg seinen nativen Host
 ([../nativ_ggml/README.md](../nativ_ggml/README.md)).
+
+Der Zusatz `torch` in den folgenden Testinstallationen aktiviert auch die Tests mit PyTorch. Für ggml kann er entfallen.
+
+Der optionale Expertencache-Simulator lässt sich separat mit CMake bauen.
+
+```text
+cmake -S nativ_expertencache -B build-cache -DCMAKE_BUILD_TYPE=Release
+cmake --build build-cache --config Release
+```
+
+Für die nativen Vergleichstests muss `UDS7_EXPERTENCACHE_LIB` auf die erzeugte DLL oder SO zeigen.
 
 ## Windows
 
 ```text
 py -3.13 -m venv .venv
-.venv\Scripts\python -m pip install .[pruefen,chat,messen]
+.venv\Scripts\python -m pip install ".[pruefen,chat,messen,torch]"
 set UDISCO_LIB=%LOCALAPPDATA%\udisco\uds7\udisco_uds7.dll
 set CUDA_VISIBLE_DEVICES=-1
 .venv\Scripts\python -m pytest tests -q
@@ -18,7 +29,7 @@ set CUDA_VISIBLE_DEVICES=-1
 
 ```text
 python3 -m venv .venv
-.venv/bin/python -m pip install .[pruefen,chat,messen]
+.venv/bin/python -m pip install ".[pruefen,chat,messen,torch]"
 export UDISCO_LIB=$HOME/udisco-uds7/libudisco_uds7.so
 CUDA_VISIBLE_DEVICES=-1 .venv/bin/python -m pytest tests -q
 ```
@@ -40,7 +51,7 @@ Qwen3.5-MoE, Byte-BPE-Tokenizer, Chat-Vorlage, README mit Lizenzkopf); es wird n
 | `test_uds7modell_ggml_teilung.py` | Schichtteilung dichter Modelle (Bedarf von K/V-Cache und Zuständen, Wahl der Schichten, Fehler, wenn nichts passt), Vorgaben Rechenweg, MTP und Fäden |
 | `test_uds7modell_quant_kern.py`, `test_uds7modell_dicht_kern.py`, `test_uds7modell_moe_buendel.py`, `test_uds7modell_expertentabelle.py` | Kernwege des eigenen Rechenwegs: Nachbildung auf der CPU; Kartenteile nur mit der Kartenbibliothek `udisco_karte` und einer CUDA-Karte |
 | `test_uds7modell_speicher.py` | Speicherzählung aus der GGUF-Tensortabelle |
-| `test_uds7modell_ggml.py`, `test_uds7modell_moe_cache.py`, `test_uds7modell_ablage_roh.py`, `test_uds7modell_experten_ablage.py`, `test_uds7modell_ggml_mtp_eigen.py`, `test_uds7modell_benchmark_basen.py`, `test_uds7modell_zeitmessung.py` | Rechenweg ggml: Kopf, Plan, Tabellenprüfung, Platzierung, Fehlerwege, Zeitmessung und Konverterregeln auf der CPU; Host-Teile nur mit `UDS7_GGML_HOST` und `UDS7_GGML_LLAMA` |
+| `test_uds7modell_ggml.py`, `test_uds7modell_moe_cache.py`, `test_uds7modell_moe_vorwaermen.py`, `test_uds7modell_ablage_roh.py`, `test_uds7modell_experten_ablage.py`, `test_uds7modell_ggml_mtp_eigen.py`, `test_uds7modell_benchmark_basen.py`, `test_uds7modell_zeitmessung.py` | Rechenweg ggml: Kopf, Plan, Tabellenprüfung, Platzierung, Fehlerwege, Zeitmessung und Konverterregeln auf der CPU; Host-Teile nur mit `UDS7_GGML_HOST` und `UDS7_GGML_LLAMA` |
 | `test_uds7modell_teile.py` | Teilarchive: Dateigrenze, Teilung an Expertengrenzen, Ausrichtung, Format `uds7modell/2`, Lesen von `uds7modell/1`, beschädigter und fehlender Teil, Plan-Zeile `S` |
 | `test_uds7modell_ggml_hf.py` | BF16-Quelle über den Rechenweg ggml: Namen, Typen und Umformungen gegen eine unabhängige Fassung, Ablehnungen |
 | `test_uds7modell_ggml_geraet.py` | Gerätewahl `cuda`, `vulkan`, `cpu` und die Prüfung des llama.cpp-Ordners |

@@ -561,3 +561,25 @@ def test_benchmark_mehrachsig_mit_ollama_attrappe(modell: tuple[Path, dict], que
     assert benchmark.LEERER_DENKBLOCK == "<think>" + chr(10) * 2 + "</think>" + chr(10) * 2
     md = Path(p["dateien"]["markdown"]).read_text(encoding="utf-8")
     assert "| attrappe:q4 | gguf (Q4_K_M) | 21.00 |" in md and "## Nachladeverkehr (Pager)" in md and "bitgleich True" in md
+
+
+def test_pager_mehrere_ziele_und_doppelte_experten(modell, monkeypatch):
+    with A.Uds7Modell(modell[0]) as m:
+        p = lader.ExpertenPager(m, ram_experten=2, karte_experten=2, lese_faeden=1)
+        try:
+            cpu = p.holen(0, [1, 1, 1])[1]
+            assert p.zaehler["experten_gelesen"] == 1
+            echt = KARTE_DA and torch.cuda.device_count() >= 2
+            if not echt:
+                from types import SimpleNamespace
+                monkeypatch.setattr(torch.Tensor, "to", lambda self, ziel, **kw: SimpleNamespace(device=ziel))
+                monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
+            for nr in (0, 1, 0):
+                werte = p.holen(0, [1], f"cuda:{nr}")[1]
+                assert all(t.device == torch.device("cuda", nr) for t in werte)
+                if echt:
+                    assert all(torch.equal(t.cpu(), u) for t, u in zip(werte, cpu, strict=True))
+            assert p.holen(0, [1], "cuda")[1][0].device.index == torch.cuda.current_device()
+            assert p.zaehler["karte_geladen"] == p.zaehler["karte_treffer"] == 2
+        finally:
+            p.close()

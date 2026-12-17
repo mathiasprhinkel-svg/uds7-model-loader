@@ -877,9 +877,8 @@ class GgmlModell:
     def erzeugen(self, ids: Sequence[int], *, optionen: dict[str, Any], teilstueck: Callable[[str], None] | None = None,
                  logit_schritte: int = 0) -> dict[str, Any]:
         """Wie `lader.erzeugen`: Prefill einmal, dann je Token ein Schritt; gierig bei temperature <= 0 (argmax im Host), sonst
-        Ziehung wie `lader.naechstes` auf den Logits. `logit_schritte`: Logits der ersten k Schritte mitliefern (Gegenprobe)."""
-        import torch
-
+        Ziehung wie `lader.naechstes` auf den Logits, ohne torch (`lader.naechstes_np`, numpy PCG64 mit `seed`). `logit_schritte`:
+        Logits der ersten k Schritte mitliefern (Gegenprobe)."""
         from uds7modell import lader
 
         num_ctx = int(optionen.get("num_ctx") or lader.NUM_CTX_VORGABE)
@@ -910,8 +909,7 @@ class GgmlModell:
                     "mtp": {k: sp[k] for k in ("entworfen", "angenommen", "pruefschritte", "annahme_je_schritt", "entwurf_je_schritt")}
                     | {"annahmequote": round(sp["angenommen"] / sp["entworfen"], 4) if sp["entworfen"] else None,
                        "token_je_pruefschritt": round(len(aus) / sp["pruefschritte"], 4) if sp["pruefschritte"] else None}}
-        gen = torch.Generator()
-        gen.manual_seed(int(optionen["seed"]) if optionen.get("seed") is not None else int.from_bytes(os.urandom(8), "little") >> 1)
+        rng = None if gierig else lader.zieher(optionen)
         gesammelt: list[np.ndarray] = []
 
         def waehlen(argmax: int) -> int:
@@ -920,7 +918,7 @@ class GgmlModell:
                 if len(gesammelt) < logit_schritte:
                     gesammelt.append(z)
                 if not gierig:
-                    return lader.naechstes(torch.from_numpy(z), optionen, gen)
+                    return lader.naechstes_np(z, optionen, rng)
             return argmax
 
         t0 = time.perf_counter()
@@ -1104,6 +1102,64 @@ def vorlauf_token(tempo: dict[str, Any]) -> int:
     return max(0, int(w))
 
 
+#: Vorwärmen des Expertencaches nach dem Laden (Tempo ggml_moe_vorwaermen, beim Ringpuffer standardmäßig 512): Token eines
+#: gemischten Texts einzeln über den Schrittweg, denn nur der Decodeweg füllt den Cache -- nach dem Vorlauf-Prefill stehen die Zähler
+#: klein/gross auf 0 (qwen4 Q4_K_M, Ring mit MTP, Karte 0, 15.12.2026, Beleg reihe2/b-mtp-diag.json). Anlass: der erste Durchgang
+#: einer Frage traf dort mit Quote 0,89 (4.075 Fehlgriffe, 7,23 GiB nachgeladen), der zweite mit 0,98 (800 Fehlgriffe).
+MOE_VORWAERM_TEXT = (
+    "Erkläre kurz, wie ein Mixture-of-Experts-Modell arbeitet: Ein Router wählt je Token wenige Experten aus, die übrigen bleiben "
+    "ungenutzt. Die Rechnung ist dadurch billig, der Speicherbedarf aber hoch. Antworte sachlich, in ganzen Sätzen und auf Deutsch.\n"
+    "Write a short summary of the following report in English. The team measured throughput, latency and memory use on two "
+    "graphics cards and compared the results with the previous release.\n"
+    "```python\ndef fibonacci(n: int) -> int:\n    a, b = 0, 1\n    for _ in range(n):\n        a, b = b, a + b\n    return a\n\n"
+    "print([fibonacci(i) for i in range(10)])\n```\n"
+    "17 * 23 = 391; 2^10 = 1024; sqrt(144) = 12; 3.14159 * 2 = 6.28318; 15 % 4 = 3.\n"
+    "- Punkt eins: Daten laden\n- Punkt zwei: prüfen\n- Punkt drei: speichern\n"
+    '{"name": "Probe", "werte": [1, 2, 3], "aktiv": true, "zeit": "2026-12-15T19:45:00+01:00"}\n'
+    "Bonjour, comment allez-vous ? Hola, ¿qué tal? Ciao, come stai?\n")
+
+
+def moe_vorwaermen_token(tempo: dict[str, Any]) -> int:
+    """Token des Vorwärmens: Tempo ggml_moe_vorwaermen (None, False, "aus" oder 0 aus; sonst eine ganze Zahl ab 1), sonst
+    Uds7ModellFehler."""
+    w = tempo.get("ggml_moe_vorwaermen")
+    if w is None or w is False:
+        return 0
+    if isinstance(w, str):
+        s = w.strip().lower()
+        if s in ("aus", "nein", "0", ""):
+            return 0
+        if s.isdecimal():
+            return int(s)
+    elif isinstance(w, int) and not isinstance(w, bool) and w >= 0:
+        return int(w)
+    raise Uds7ModellFehler(f"ggml_moe_vorwaermen {w!r}: 'aus' oder eine ganze Zahl ab 1")
+
+
+def moe_vorwaermen(gm: Any, n: int, n_ctx: int, cache_an: bool) -> dict[str, Any]:
+    """Expertencache vorwärmen: höchstens n Token (und n_ctx − 1) aus `MOE_VORWAERM_TEXT` -- das erste als Prefill (leert den Kontext),
+    die übrigen je einzeln über `schritt`. Liefert den Ladestand-Eintrag `moe_vorwaermen` mit Token, Zeit (getrennt vom übrigen Laden)
+    und den Cachezählern vor und nach dem Vorwärmen. Ohne Vorgabe oder ohne Expertencache geschieht nichts (Grund im Eintrag). Die
+    nächste Antwort leert den Kontext wieder (u7g_prefill bzw. u7s_erzeugen), das Vorwärmen ändert also keine Antwort."""
+    if n <= 0:
+        return {"token": 0, "s": 0.0, "grund": "aus (Vorgabe)"}
+    if not cache_an:
+        return {"token": 0, "s": 0.0, "grund": "aus: ohne Expertencache"}
+    grundlage = [int(t) for t in gm.tok.kodieren(MOE_VORWAERM_TEXT)]
+    if not grundlage:
+        return {"token": 0, "s": 0.0, "grund": "aus: Vorwärmtext ergibt keine Token"}
+    ziel = max(1, min(int(n), int(n_ctx) - 1))
+    ids = (grundlage * (1 + ziel // len(grundlage)))[:ziel]
+    vorher = gm.moe_cache_zaehler()
+    t0 = time.perf_counter()
+    gm.prefill(ids[:1])
+    for t in ids[1:]:
+        gm.schritt(t)
+    s = time.perf_counter() - t0
+    return {"token": len(ids), "s": round(s, 3), "grund": "vorgegeben", "text_token": len(grundlage),
+            "zaehler_vorher": vorher, "zaehler_nachher": gm.moe_cache_zaehler()}
+
+
 def moe_cache_vorgabe(tempo: dict[str, Any]) -> tuple[int, int]:
     """(mib, reserve_mib) für `u7g_moe_cache_setzen` aus der Vorgabe: None/0/"aus" aus, "frei" (oder -1) nach freiem
     Kartenspeicher, sonst feste Größe in MiB."""
@@ -1119,6 +1175,27 @@ def moe_cache_vorgabe(tempo: dict[str, Any]) -> tuple[int, int]:
     if isinstance(w, bool) or not isinstance(w, int) or w < 0:
         raise Uds7ModellFehler(f"ggml_moe_cache {w!r}: None, \"frei\" oder MiB > 0")
     return int(w), reserve
+
+
+#: Vorgaben des Ringwegs (ggml_moe_quelle "ring"): Vorwärmen des Expertencaches mit 512 Token und Cache-Reserve
+#: 1024 MiB statt `MOE_CACHE_RESERVE_MIB`, nur wo die Vorgabe den Wert offen lässt (None); ein gesetzter Wert, auch "aus" oder 0, bleibt.
+#: Der Vorgabeweg (ohne "ring") bleibt unverändert. Gemessen Reihe 4 (qwen4 Q4_K_M, Ring mit MTP n 1, Karte 0, an 6 Kerne gebunden, je
+#: 3 Läufe, Kennzahl A = Summe Token / Summe Erzeugungszeit): mit beiden 81,13 Token/s (Spanne 3,30), Ring ohne beides 65,80 (Spanne
+#: 4,93), privat höchstens 19.584 MiB; Gleichstand mit dem Vorgabeweg UNVERIFIED (Bezug 14.12. ungebunden 82,93).
+RING_VORGABEN: dict[str, int] = {"ggml_moe_vorwaermen": 512, "ggml_moe_cache_reserve_mib": 1024}
+RING_VORGABE_GRUND = "Vorgabe des Ringwegs (Reihe 4, 15.12.2026)"
+
+
+def ring_vorgaben(tempo: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """(Tempo, Vermerk): mit ggml_moe_quelle "ring" die offenen (None) Werte aus `RING_VORGABEN` gesetzt, sonst das Tempo unverändert
+    und ein leerer Vermerk. Das übergebene Tempo bleibt unberührt. Vermerk je Wert aus `RING_VORGABEN`: {"wert", "grund"} mit Grund
+    `RING_VORGABE_GRUND` (aus der Vorgabe gesetzt) oder "vorgegeben" (vom Aufrufer gesetzt)."""
+    if tempo.get("ggml_moe_quelle") != "ring":
+        return tempo, {}
+    offen = {k: v for k, v in RING_VORGABEN.items() if tempo.get(k) is None}
+    vermerk = {k: {"wert": offen[k], "grund": RING_VORGABE_GRUND} if k in offen else {"wert": tempo.get(k), "grund": "vorgegeben"}
+               for k in RING_VORGABEN}
+    return ({**tempo, **offen} if offen else tempo), vermerk
 
 
 def schichten_mit_exps(namen: Iterable[str]) -> list[int]:
@@ -1455,6 +1532,9 @@ def laden(ordner: Path | str, *, geraet: Any = "cpu", tempo: dict[str, Any]) -> 
     ram_phasen = [ram_probe("vor_laden")]
     geraet = str(geraet)
     art, nr = geraet_lesen(geraet)
+    tempo_ein = tempo
+    tempo, ring_vermerk = ring_vorgaben(tempo)   # Ringweg: Vorwärmen und Cache-Reserve als Vorgabe (Reihe 4), Ladestand ring_vorgaben
+    n_vorwaermen = moe_vorwaermen_token(tempo)   # vor dem Öffnen prüfen: ein falscher Wert lädt nichts
     karte = nr or 0
     lib = host(tempo.get("ggml_host"), tempo.get("ggml_ordner"))
     backend_pruefen(art, lib._llama)
@@ -1616,7 +1696,8 @@ def laden(ordner: Path | str, *, geraet: Any = "cpu", tempo: dict[str, Any]) -> 
             lib.u7g_modell_freigeben(handle)
         modell.close()
         raise
-    stand = {"vorgabe": tempo, "rechenweg": "ggml", "geraet": geraet, "n_ctx": n_ctx, "cpu_moe": int(cpu_moe), "karte_frei_vorher": k[karte][0] if k else None,
+    stand = {"vorgabe": tempo_ein, "ring_vorgaben": ring_vermerk, "rechenweg": "ggml", "geraet": geraet, "n_ctx": n_ctx, "cpu_moe": int(cpu_moe),
+             "karte_frei_vorher": k[karte][0] if k else None,
              "gpu_schichten": int(gpu_schichten), "kontext_bedarf_bytes": int(kontext_b), "faeden": faeden, "mtp_grund": mtp_grund,
              "mtp_n_grund": n_mtp_grund,
              "op_offload": {"wert": offload, "grund": offload_grund},
@@ -1649,6 +1730,11 @@ def laden(ordner: Path | str, *, geraet: Any = "cpu", tempo: dict[str, Any]) -> 
         stand["vorlauf"] = {"token": len(ids), "s": round(time.perf_counter() - t_vor, 3)}
     else:
         stand["vorlauf"] = {"token": 0, "s": 0.0}
+    try:
+        stand["moe_vorwaermen"] = moe_vorwaermen(gm, n_vorwaermen, n_ctx, bool(cache_mib))
+    except BaseException:
+        gm.close()
+        raise
     return gm
 
 
@@ -1663,8 +1749,11 @@ __all__ = [
     "KV_BYTES",
     "MOE_CACHE_RESERVE_MIB",
     "MOE_QUELLEN",
+    "MOE_VORWAERM_TEXT",
     "MOE_SCHALTER",
     "RESERVE_GB",
+    "RING_VORGABEN",
+    "RING_VORGABE_GRUND",
     "SCHEMA_KOPF",
     "GgmlModell",
     "GgufTokenizer",
@@ -1693,6 +1782,8 @@ __all__ = [
     "moe_cache_vorgabe",
     "moe_cache_zaehler_lesen",
     "moe_quelle",
+    "moe_vorwaermen",
+    "moe_vorwaermen_token",
     "mtp_schicht_eigen",
     "mtp_n_vorgabe",
     "mtp_vorgabe",
@@ -1701,6 +1792,7 @@ __all__ = [
     "plan",
     "ram_probe",
     "reserve_gb",
+    "ring_vorgaben",
     "schichten_mit_exps",
     "tabelle_pruefen",
     "vorlauf_token",

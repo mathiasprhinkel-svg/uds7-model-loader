@@ -1,6 +1,6 @@
 # Stand und Fassungen
 
-Fassung **0.2.4 (Vorschau)**; vorher veröffentlicht **0.2.3**, **0.2.2**, **0.2.1**, **0.2.0** und **0.1.0** (je Vorschau), Lizenz Apache-2.0.
+Entwicklungsstand **0.2.5.dev0**. Die jüngste veröffentlichte Fassung ist **0.2.4 (Vorschau)**; vorher veröffentlicht **0.2.3**, **0.2.2**, **0.2.1**, **0.2.0** und **0.1.0** (je Vorschau), Lizenz Apache-2.0.
 
 ## Prüfung dieses Repository-Stands
 

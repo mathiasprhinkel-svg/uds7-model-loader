@@ -17,13 +17,15 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any
 
-import torch
-import torch.nn.functional as F
-
 from uds7modell.bauarten import qwen35moe as _moe
 from uds7modell.bauarten.qwen35moe import KOPF_BLOCK, MISCHER_TENSOREN, PRAEFIXE, Aufmerksamkeit, DeltaNet, linear, norm_null, praefix
 from uds7modell.bauarten.qwen35moe import gguf_umrechnen_bloecke as _bloecke
 from uds7modell.fehler import BauartFehler
+from uds7modell.torch_spaet import spaet
+
+#: torch erst beim ersten Gebrauch: der Konverter und der Rechenweg ggml brauchen von dieser Bauart nur Namen, Abbildung und Zählung
+torch = spaet(globals(), "torch")
+F = spaet(globals(), "F", "torch.nn.functional")
 
 FAMILIE = "qwen3_5"
 GGUF_FAMILIE = "qwen35"
@@ -148,11 +150,11 @@ class Modell:
 
     familie = FAMILIE
 
-    def __init__(self, gewichte: Any, *, geraet: Any = "cpu", rechnen: Any = torch.float32) -> None:
+    def __init__(self, gewichte: Any, *, geraet: Any = "cpu", rechnen: Any = None) -> None:
         self.g = gewichte
         self.geraet = torch.device(geraet)
         self.dicht = getattr(gewichte, "dicht_linear", None)
-        self.rechnen = rechnen
+        self.rechnen = torch.float32 if rechnen is None else rechnen
         tc = _tc(gewichte.konfiguration)
         try:
             self.arten = [str(a) for a in tc["layer_types"]]

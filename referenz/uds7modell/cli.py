@@ -181,6 +181,22 @@ def parser() -> argparse.ArgumentParser:
     lv.add_argument("bezug")
     lv.add_argument("probe")
     lv.add_argument("--toleranz", type=float, help="höchstes rel_max (max_abs / größtes |Logit| des Bezugs); ohne: nur bitgleich ist PASS")
+    ec = u.add_parser("expertencache", help="Expertencache der Karte auf Routing-Spuren simulieren: Verdrängung, Cachegröße, "
+                                            "Vorabladen, Zeitlinie gegen die Busbandbreite (ohne Karte)")
+    ec.add_argument("spuren", help="Ordner mit spur-NN-*.npz (Format m5-spuren)")
+    ec.add_argument("--folge", default="bf16_1", help="bf16_1 (Messung 11.12.2026) oder Spurnummern wie 1-5 oder 6,7,8,9")
+    ec.add_argument("--verfahren", default="classlru", choices=("classlru", "lru", "zerfall", "kontextgewicht", "belady"))
+    ec.add_argument("--slots", type=int, default=1562, help="Plätze des Caches (Experten)")
+    ec.add_argument("--halbwertszeit", type=float, help="Token (classlru, zerfall, kontextgewicht); Vorgabe 128")
+    ec.add_argument("--vorab", help="Vorabladen nach Router-Vorhersage der Tiefen, etwa 1 oder 1,2")
+    ec.add_argument("--fenster", type=int, default=0, help="Vorabladen der häufigsten Experten der letzten n Schritte (statt --vorab)")
+    ec.add_argument("-m", type=int, default=4, help="top-m je Tiefe bzw. Fenster")
+    ec.add_argument("--art", default="nutzung", choices=("nutzung", "kalt"))
+    ec.add_argument("--nativ", action="store_true", help="native Fassung (Bibliothek uds7_expertencache, classlru/lru)")
+    ec.add_argument("--nativ-bibliothek", help="Pfad von uds7_expertencache (sonst UDS7_EXPERTENCACHE_LIB); setzt --nativ")
+    ec.add_argument("--t0-ms", type=float, help="Rechenzeit je Token ohne Fehlgriff (Vorgabe Fit 12.12.2026: 27,8)")
+    ec.add_argument("--bus-gbs", type=float, help="Busbandbreite Host -> Karte (Vorgabe Karte 0 gepinnt 10.12.2026: 26,642)")
+    ec.add_argument("--aus", help="Ergebnis als JSON")
     return p
 
 
@@ -319,6 +335,30 @@ def main(argv: list[str] | None = None) -> int:
             v = gegenprobe.logits_vergleichen(a.bezug, a.probe, toleranz=a.toleranz)
             _drucken(v, a.json)
             return 0 if v["urteil"] == "PASS" else 1
+        elif a.befehl == "expertencache":
+            from pathlib import Path
+
+            from uds7modell import expertencache as ecm
+
+            vb = None
+            if a.vorab or a.fenster:
+                vb = ecm.Vorab(tuple(int(x) for x in a.vorab.split(",")) if a.vorab else (), a.m, a.art, a.fenster)
+            kw = {"halbwertszeit": a.halbwertszeit} if a.halbwertszeit is not None else {}
+            if a.t0_ms is not None:
+                kw["t0_s"] = a.t0_ms / 1e3
+            if a.bus_gbs is not None:
+                kw["bus_gbs"] = a.bus_gbs
+            erg = ecm.bewerten(a.spuren, a.folge, a.verfahren, a.slots, vorab=vb, nativ=(a.nativ_bibliothek or True) if (a.nativ or a.nativ_bibliothek) else None, **kw)
+            if a.aus:
+                ecm.bericht_schreiben(a.aus, erg)
+            kurz = {k: erg.get(k) for k in ("folge", "verfahren", "slots", "vorab", "parameter", "je_token_klein", "vorab_bilanz", "nativ")}
+            kurz["klein"] = {k: erg["klein"][k] for k in ("treffer", "fehlgriffe", "quote")}
+            kurz["gross"] = {k: erg["gross"][k] for k in ("treffer", "fehlgriffe", "quote")}
+            kurz["zeit"] = {k: (v if not isinstance(v, dict) else {x: v[x] for x in ("ms_je_token", "token_je_s") if x in v})
+                            for k, v in erg["zeit"].items()}
+            if a.aus:
+                kurz["aus"] = str(Path(a.aus))
+            _drucken(kurz, a.json)
         elif a.befehl == "speicher":
             from pathlib import Path
 

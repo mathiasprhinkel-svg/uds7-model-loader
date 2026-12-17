@@ -1,6 +1,6 @@
 # Architektur
 
-`uds7modell` ist ein eigenständiges Python-Paket unter `referenz/uds7modell`. Es braucht außer numpy und torch keine Python-Abhängigkeit und enthält keine UDiSCo-Quellen. UDS7 wird nur über die native Bibliothek des UDiSCo-Werkzeugs
+`uds7modell` ist ein eigenständiges Python-Paket unter `referenz/uds7modell`. Die Grundinstallation benötigt NumPy. PyTorch bleibt optional. Das Paket enthält keine UDiSCo-Quellen. UDS7 wird nur über die native Bibliothek des UDiSCo-Werkzeugs
 geschrieben und gelesen (ctypes auf die exportierten Funktionen).
 
 ## Bausteine
@@ -291,3 +291,8 @@ der GGUF; UDS7 und GGUF direkt ergeben bitgleiche Logits.
 
 Eigene Fassung. Die Rechnung folgt der veröffentlichten Bauart (transformers `modeling_qwen3_5_moe`, Apache-2.0, nur als
 Referenz im Test, kein übernommener Code). Der Zugriff auf UDS7 erfolgt über die Bibliothek des UDiSCo-Werkzeugs.
+
+
+## Zielgerät des Expertencaches
+
+Der Schlüssel enthält Schicht, Expertennummer und konkretes Zielgerät. Eine unbestimmte CUDA-Angabe wird vor dem Zugriff aufgelöst. Nach dem Fixieren einer Schicht verwirft der Pager ihre bisherigen Karteneinträge auf allen Geräten.

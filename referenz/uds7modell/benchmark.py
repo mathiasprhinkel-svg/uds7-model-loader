@@ -421,6 +421,7 @@ def messen(ordner: Path | str, *, aus: Path | str, quelle: Path | str | None = N
         g = lader.laden(ordner, geraet=geraet, tempo=tempo)
         proto["laden"] = {"s": round(time.perf_counter() - t0, 3), "ram_vorher_bytes": ram0, "ram_nachher_bytes": ram_jetzt(),
                           "tempo": g.tempo}
+        proto["laden"].update(ladeteile(proto["laden"]["s"], g.tempo))
         try:
             antworten = []
             verworfen: list[dict[str, Any]] = []
@@ -465,7 +466,9 @@ def messen(ordner: Path | str, *, aus: Path | str, quelle: Path | str | None = N
                                            experten_rechnen=str((tempo or {}).get("experten_rechnen", "torch")),
                                            dicht_rechnen=str((tempo or {}).get("dicht_rechnen", "torch")),
                                            dicht_als=str((tempo or {}).get("dicht_als", "entpackt")),
-                                           experten_tabelle=str((tempo or {}).get("experten_tabelle", "aus")))
+                                           experten_tabelle=str((tempo or {}).get("experten_tabelle", "aus")),
+                                           graph=str((tempo or {}).get("graph", "aus")), karte_experten=(tempo or {}).get("karte_experten"),
+                                           einbettung=str((tempo or {}).get("einbettung", "karte")))
     proto["vergleich"] = []
     if ollama:
         proto["karte_vor_vergleich"] = karte_freigeben(geraet)
@@ -484,7 +487,8 @@ def messen(ordner: Path | str, *, aus: Path | str, quelle: Path | str | None = N
 
 def logits_vergleich(ordner: Path | str, quelle: Path | str, ids: list[int], *, geraet: str = "cpu",
                      experten_rechnen: str = "torch", dicht_rechnen: str = "torch", dicht_als: str = "entpackt",
-                     experten_tabelle: str = "aus") -> dict[str, Any]:
+                     experten_tabelle: str = "aus", graph: str = "aus", karte_experten: int | None = None,
+                     einbettung: str = "karte") -> dict[str, Any]:
     """Logits jeder Stelle: UDS7-Modell gegen dieselbe Bauart direkt aus der Quelle (BF16-Ordner oder GGUF über deren Abbildung;
     nacheinander, nie beide zugleich), beide mit denselben Wegen für Experten und dichte Schichten -- einmal alle Stellen in einem
     Vorwärtsschritt, einmal `schrittweise` (je Token ein Schritt mit Zustand, der Weg des Erzeugens; nur dort rechnet der dichte Kern,
@@ -494,7 +498,10 @@ def logits_vergleich(ordner: Path | str, quelle: Path | str, ids: list[int], *, 
     float32 auf denselben Gewichten -- belegt gleich, nicht bitgleich (andere Summenfolge). `dicht_als` 'bloecke': dichte
     Gewichte auf beiden Seiten als GGUF-Blöcke; `gegen_float32` rechnet dann mit deren exakten float32-Werten. `experten_tabelle`
     'karte': die UDS7-Seite rechnet die festen Schichten über die Expertentabelle, die Quelle direkt über das Bündel --
-    dieselbe Summenfolge, schrittweise bitgleich erwartet; das Fehlerwort der Tabelle steht unter `tabelle_fehler`."""
+    dieselbe Summenfolge, schrittweise bitgleich erwartet; das Fehlerwort der Tabelle steht unter `tabelle_fehler`. `graph` 'karte'
+    (/e1, mit `karte_experten` für alle Schichten fest): `schrittweise` rechnet die UDS7-Seite ab der zweiten Stelle über
+    den CUDA-Graph (Aufmerksamkeit über ein Fenster mit Maske: belegt gleich, nicht bitgleich). `einbettung` gilt für die UDS7-Seite
+    ('rechner' = Einbettung als Blöcke im Arbeitsspeicher, dieselben Werte)."""
     import torch
 
     from uds7modell import bauarten, lader
@@ -503,12 +510,20 @@ def logits_vergleich(ordner: Path | str, quelle: Path | str, ids: list[int], *, 
         z = netz.neuer_zustand()
         return torch.cat([netz.vorwaerts([i], z).cpu() for i in ids])
 
-    g = lader.laden(ordner, geraet=geraet, tempo={"rechenweg": "eigen", "lese_faeden": 2, "experten_rechnen": experten_rechnen, "dicht_rechnen": dicht_rechnen,
-                                                  "dicht_als": dicht_als, "experten_tabelle": experten_tabelle})
+    def schritte_graph(netz: Any) -> Any:
+        z = netz.neuer_zustand()
+        erst = netz.vorwaerts([ids[0]], z).cpu()
+        gs = netz.graph_schritt(z, min(lader.NUM_CTX_VORGABE, -(-(len(ids) + 1) // lader.GRAPH_STELLEN) * lader.GRAPH_STELLEN))
+        return torch.cat([erst] + [gs(i).float().cpu() for i in ids[1:]])
+
+    g = lader.laden(ordner, geraet=geraet, tempo={"rechenweg": "eigen", "lese_faeden": 2, "experten_rechnen": experten_rechnen,
+                                                  "dicht_rechnen": dicht_rechnen, "dicht_als": dicht_als,
+                                                  "experten_tabelle": experten_tabelle, "graph": graph,
+                                                  "karte_experten": karte_experten, "einbettung": einbettung})
     try:
         with torch.no_grad():
             a = g.netz.vorwaerts(ids, alle=True).cpu()
-            a_s = schritte(g.netz)
+            a_s = schritte_graph(g.netz) if graph == "karte" else schritte(g.netz)
         pruefen = getattr(g.netz.g, "tabelle_pruefen", None)
         tabelle_fehler = pruefen() if pruefen is not None else 0
         tabelle = g.tempo.get("experten_tabelle")
@@ -546,7 +561,7 @@ def logits_vergleich(ordner: Path | str, quelle: Path | str, ids: list[int], *, 
     del netz
     karte_freigeben(geraet)
     aus = {"token": len(ids), "experten_rechnen": experten_rechnen, "dicht_rechnen": dicht_rechnen, "dicht_als": dicht_als,
-           "experten_tabelle": experten_tabelle, "tabelle_fehler": tabelle_fehler,
+           "experten_tabelle": experten_tabelle, "tabelle_fehler": tabelle_fehler, "graph": graph, "einbettung": einbettung,
            "tabelle_schichten": len(tabelle["schichten"]) if tabelle else 0,
            "bitgleich": bool(torch.equal(a, b)),
            "max_abs": float((a - b).abs().max()), "argmax_gleich": bool(torch.equal(a.argmax(-1), b.argmax(-1))),
@@ -572,6 +587,16 @@ def _z(w: Any) -> str:
     return "–" if w is None else str(w)
 
 
+def ladeteile(laden_s: float, stand: Any) -> dict[str, Any]:
+    """Vorwärmen des Expertencaches im Ladeteil getrennt (Ladestand `moe_vorwaermen` des Rechenwegs ggml): Sekunden des Vorwärmens
+    und des Ladens ohne sie; leer, wenn nicht vorgewärmt wurde."""
+    vw = stand.get("moe_vorwaermen") if isinstance(stand, dict) else None
+    if not isinstance(vw, dict) or not vw.get("token"):
+        return {}
+    s = float(vw.get("s") or 0.0)
+    return {"moe_vorwaermen_s": round(s, 3), "moe_vorwaermen_token": int(vw["token"]), "ohne_moe_vorwaermen_s": round(laden_s - s, 3)}
+
+
 def markdown(p: dict[str, Any]) -> str:
     """Markdown-Tabellen aus dem Protokoll."""
     m = p["modell"]
@@ -584,6 +609,9 @@ def markdown(p: dict[str, Any]) -> str:
               (f"- Ollama-Optionen: `{json.dumps(p.get('optionen_ollama') or {}, ensure_ascii=False)}` · Token/s des Vergleichs aus den "
                "Wiederholungen ab der zweiten (warm) und aus allen, für jede Zeile auf derselben Basis"),
               f"- Lader-Tempo: `{json.dumps(((p.get('laden') or {}).get('tempo') or {}).get('vorgabe') or {}, ensure_ascii=False)}`",
+              *([(f"- Laden {_z(p['laden']['s'])} s, davon Vorwärmen des Expertencaches {_z(p['laden']['moe_vorwaermen_s'])} s "
+                 f"({p['laden']['moe_vorwaermen_token']} Token), ohne Vorwärmen {_z(p['laden']['ohne_moe_vorwaermen_s'])} s")]
+                if (p.get("laden") or {}).get("moe_vorwaermen_s") is not None else []),
               (f"- Expertentabelle: {(p.get('tabelle') or {}).get('experten_tabelle', 'aus')} · verworfene Antworten "
                f"{(p.get('tabelle') or {}).get('verworfen', 0)} (Bits {(p.get('tabelle') or {}).get('bits_oder', 0)})"), "",
               "## Vergleich", "",
@@ -633,7 +661,8 @@ def markdown(p: dict[str, Any]) -> str:
         zeilen += ["", f"## Abweichung zur {art}-Quelle", "",
                    (f"Logits über {lg['token']} Stellen (Experten: {lg.get('experten_rechnen', 'torch')}, dichte Schichten: "
                     f"{lg.get('dicht_rechnen', 'torch')}, als {lg.get('dicht_als', 'entpackt')}, Expertentabelle "
-                    f"{lg.get('experten_tabelle', 'aus')} mit {lg.get('tabelle_schichten', 0)} Schichten): bitgleich {lg['bitgleich']}, "
+                    f"{lg.get('experten_tabelle', 'aus')} mit {lg.get('tabelle_schichten', 0)} Schichten, Graph "
+                    f"{lg.get('graph', 'aus')}): bitgleich {lg['bitgleich']}, "
                     f"größte Abweichung {lg['max_abs']}, argmax gleich {lg['argmax_gleich']}.")]
         sw = lg.get("schrittweise")
         if sw:
@@ -651,5 +680,5 @@ def markdown(p: dict[str, Any]) -> str:
     return "\n".join(zeilen)
 
 
-__all__ = ["PROMPTS_VORGABE", "SCHEMA", "KartenProbe", "Ollama", "abweichung", "lesezeit", "logits_vergleich", "markdown", "messen",
-           "ram_spitze", "tempo_basen"]
+__all__ = ["PROMPTS_VORGABE", "SCHEMA", "KartenProbe", "Ollama", "abweichung", "ladeteile", "lesezeit", "logits_vergleich", "markdown",
+           "messen", "ram_spitze", "tempo_basen"]

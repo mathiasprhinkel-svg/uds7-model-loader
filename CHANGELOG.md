@@ -1,5 +1,11 @@
 # Änderungen
 
+## 0.2.5.dev0 – Entwicklung
+
+- Der optionale Ringpuffer kann den Expertencache vorwärmen. Eigene Einstellungen haben Vorrang.
+- Der native ggml-Pfad lädt die GPU-Laufzeit unabhängig von einem vorherigen PyTorch-Import.
+- Neue Tests prüfen den Ringpuffer, den Expertencache, den Rechengraphen und den Betrieb ohne importiertes PyTorch.
+
 ## 0.2.4 – Vorschau
 
 - **Geschwindigkeit mit Speicherbedarf:** die Tabelle im README nennt je Modell und Weg die VRAM-Spitze und die RAM-Spitze

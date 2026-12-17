@@ -3,7 +3,9 @@
 uds7modell) und `tests` (uds7modell_klein) kommen vorn in sys.path, wie in tests/uds7modell_einbinden.py des Kerns."""
 from __future__ import annotations
 
+import importlib.util
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -16,6 +18,21 @@ for _p in (_MODUL / "referenz", _MODUL / "tests"):
 #: vor jedem Import von torch, die Kartentests überspringen dann (Marker mit_karte, KARTE_DA)
 if os.environ.get("ZENITH_TEST_OHNE_KARTE"):
     os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
+
+#: Ohne torch (etwa Linux ohne torch; Linux-Lauf 15.12.2026) werden Testdateien, die torch oder das Probemodell
+#: (`uds7modell_klein`, gebaut mit torch) importieren, nicht gesammelt; der Kopf des Laufs nennt sie mit Grund. Den Weg ohne torch
+#: prüft `test_uds7modell_ohne_torch.py`. `find_spec` importiert torch nicht (CUDA_VISIBLE_DEVICES oben bleibt wirksam).
+TORCH_DA = importlib.util.find_spec("torch") is not None
+_BRAUCHT_TORCH = re.compile(r"^(import torch|from torch|import uds7modell_klein|from uds7modell_klein)\b", re.MULTILINE)
+collect_ignore = [] if TORCH_DA else sorted(p.name for p in Path(__file__).parent.glob("test_*.py")
+                                            if _BRAUCHT_TORCH.search(p.read_text(encoding="utf-8")))
+
+
+def pytest_report_header(config: object) -> str | None:
+    if TORCH_DA:
+        return None
+    return (f"uds7modell ohne torch: {len(collect_ignore)} Testdateien nicht gesammelt (brauchen torch oder das Probemodell "
+            f"uds7modell_klein): {', '.join(collect_ignore)}")
 
 
 def pytest_configure(config: object) -> None:

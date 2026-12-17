@@ -52,12 +52,15 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-import torch
 
 from uds7modell import ablage as A
 from uds7modell import bauarten, nativ, quanten
-from uds7modell.fehler import BauartFehler, TabellenFehler, Uds7ModellFehler
+from uds7modell.fehler import BauartFehler, TabellenFehler, TorchFehlt, Uds7ModellFehler
 from uds7modell.quellen import DTYPES, oeffnen
+from uds7modell.torch_spaet import spaet, wirklich
+
+#: torch erst beim ersten Gebrauch (eigener Rechenweg, Kartenwege); der Rechenweg ggml läuft ohne torch (`torch_spaet`)
+torch = spaet(globals(), "torch")
 
 OPTIONEN = ("temperature", "top_p", "top_k", "num_predict", "num_ctx", "stop", "seed", "think", "raw")
 NUM_CTX_VORGABE = 4096
@@ -67,7 +70,7 @@ NUM_PREDICT_VORGABE = 512
 TEMPO_VORGABE: dict[str, Any] = {"ram_anteil": 0.4, "ram_hoechstens_gb": 24.0, "ram_reserve_gb": 16.0, "lese_faeden": 8,
                                  "karte_abstand_gb": 2.5, "karte_experten": None, "ram_experten": None, "kartenweg": "aus",
                                  "rechnen": "float32", "experten_rechnen": "torch", "dicht_rechnen": "torch", "dicht_als": "entpackt",
-                                 "experten_tabelle": "aus", "fest_schichten": None,
+                                 "experten_tabelle": "aus", "fest_schichten": None, "graph": "aus", "einbettung": "karte",
                                  "rechenweg": None, "ggml_ordner": None, "ggml_host": None, "ggml_kopf": None, "ggml_cpu_moe": None,
                                  "ggml_reserve_gb": None, "ggml_ctx": None, "ggml_batch": None, "ggml_faeden": None, "ggml_flash": -1, "ggml_kv": None,
                                  "ggml_mtp": None, "ggml_mtp_n": None, "ggml_mtp_ram": None, "ggml_spec": None,
@@ -76,7 +79,7 @@ TEMPO_VORGABE: dict[str, Any] = {"ram_anteil": 0.4, "ram_hoechstens_gb": 24.0, "
                                  "ggml_abbild": None, "ggml_abbild_reserve_gb": None,
                                  "ggml_moe_cache": None, "ggml_moe_cache_reserve_mib": None, "ggml_moe_quelle": None,
                                  "ggml_gpu_schichten": None, "ggml_op_offload": None,
-                                 "ggml_vorlauf": None}
+                                 "ggml_vorlauf": None, "ggml_moe_vorwaermen": None}
 #: ggml_mtp = Ordner eines UDS7-Modells nur mit der MTP-/NextN-Schicht (verlustfreie Spekulation, nur temperature 0), ggml_mtp_n =
 #: Entwurfslänge (Vorgabe ggml.MTP_N), ggml_mtp_ram = Experten der MTP-Schicht im RAM, ggml_spec = Pfad der Bibliothek uds7_spec
 #: ggml_mtp_breite = feste Stapelbreite jedes Prüfschritts (1 .. 1 + ggml_mtp_n; ggml rechnet je Breite mit anderen Kernen),
@@ -93,6 +96,11 @@ TEMPO_VORGABE: dict[str, Any] = {"ram_anteil": 0.4, "ram_hoechstens_gb": 24.0, "
 #:   aus, wenn Experten ohne Cache im RAM liegen und der Kartenbus unter ggml.MOE_CACHE_LINK_GBS bleibt, sonst Vorgabe von llama.cpp
 #: ggml_vorlauf = Token des Vorlaufs nach dem Laden (Prefill, baut den Graphen und berührt die Expertenseiten; Vorgabe
 #:   ggml.VORLAUF_TOKEN, "aus" ohne); Zeit im Ladestand vorlauf
+#: ggml_moe_vorwaermen = Token, mit denen der Expertencache nach dem Laden über den Schrittweg vorgewärmt wird (ggml.moe_vorwaermen,
+#:   gemischter Text ggml.MOE_VORWAERM_TEXT); Vorgabe None = aus, wirkt nur mit Expertencache; Zeit und Cachezähler getrennt im
+#:   Ladestand moe_vorwaermen. Mit ggml_moe_quelle "ring" setzt ggml.ring_vorgaben die offenen Werte
+#:   ggml_moe_vorwaermen 512 und ggml_moe_cache_reserve_mib 1024 (ggml.RING_VORGABEN, Reihe 4), Herkunft im
+#:   Ladestand ring_vorgaben; ein gesetzter Wert (auch "aus") bleibt
 #: ggml_moe_quelle = woher die Fehlgriffe kommen (Host ab Fassung 11, C2): "abbild" Datei-Abbild der roh abgelegten Expertentensoren,
 #:   an Ort und Stelle gepinnt; "gepinnt" Kopie in den gepinnten Host-Puffer (C1); "ring"/"ring_direkt" Abbild ohne Pinnen, Fehlgriffe über den Ring des upstream-Lesers
 #:   (C2b, Fassung 12); None = gepinnt (C2a verworfen: Arbeitssatz, ggml.moe_quelle)
@@ -117,6 +125,14 @@ DICHT_ALS = ("entpackt", "bloecke")
 #: Bündel liest Nummern und Gewichte des Routers selbst von der Karte und die Adressen aus der Expertentabelle -- kein Abgleich mit dem
 #: Rechner je Schicht (braucht experten_rechnen buendel und UDiSCo ab 1.42.8). Werte bitgleich zum Bündel.
 EXPERTEN_TABELLE = ("aus", "karte")
+#: aus = je Token `vorwaerts` (Python je Schicht); karte = der Erzeugungsschritt als CUDA-Graph über alle Schichten (/e1;
+#: braucht experten_tabelle karte mit allen Schichten fest und eine Bauart mit `graph_schritt`)
+GRAPH = ("aus", "karte")
+#: karte = die Einbettung liegt (als Blöcke oder entpackt) auf der Karte; rechner = die Einbettung als Blöcke bleibt im Arbeitsspeicher, je
+#: Token wird nur die Zeile entpackt und kopiert (wie llama.cpp; braucht dicht_als bloecke und einen eigenen Kopf lm_head)
+EINBETTUNG = ("karte", "rechner")
+#: Stellen des K/V-Puffers im Graph-Schritt: Bedarf der Antwort (Prompt + num_predict), aufgerundet auf dieses Vielfache, höchstens num_ctx
+GRAPH_STELLEN = 1024
 #: dichte Blöcke: höchstens so viele Kernstarts zu QUANT_Q_MAX Zeilen je Aufruf (Prefill darüber: entpacken und torch)
 BLOCK_STARTS_MAX = 8
 #: Experten je Kartenstart: begrenzt den Zwischenpuffer auf der Karte (Prefill fragt viele Experten einer Schicht zugleich an)
@@ -151,7 +167,7 @@ class ExpertenPager:
         self.lese_faeden = max(1, int(lese_faeden))
         self.kartenweg = kartenweg
         self._ram: OrderedDict[tuple[int, int], tuple[Any, Any, Any]] = OrderedDict()
-        self._karte: OrderedDict[tuple[int, int], tuple[Any, Any, Any]] = OrderedDict()
+        self._karte: OrderedDict[tuple[int, int, Any], tuple[Any, Any, Any]] = OrderedDict()
         #: Kartenweg cuda: gespeicherte Stücke je Experte (Bytes, Stücktabelle als uint8, Einheiten), Grenze in Bytes
         self._ram_gepackt: OrderedDict[tuple[int, int], tuple[np.ndarray, np.ndarray, int]] = OrderedDict()
         self.ram_gepackt_grenze = 0
@@ -186,7 +202,7 @@ class ExpertenPager:
             self._gespeichert[k] = self.modell.ablage(s).gespeichert(j)
         return self._gespeichert[k]
 
-    def _lru(self, cache: OrderedDict, grenze: int | None, k: tuple[int, int], w: Any, zaehler: str) -> None:
+    def _lru(self, cache: OrderedDict, grenze: int | None, k: tuple[Any, ...], w: Any, zaehler: str) -> None:
         if grenze == 0:
             return
         cache[k] = w
@@ -397,8 +413,10 @@ class ExpertenPager:
         gepackt = sum(self._gespeichert_von(s, j) for j in range(n))
         with self._sperre:
             self._fest[s] = (puffer, (roh[0], roh[1], roh[2]))   # type: ignore[assignment]
+            for key in list(self._karte):
+                if key[0] == s:
+                    del self._karte[key]
             for j in range(n):
-                self._karte.pop((s, j), None)
                 self._ram.pop((s, j), None)
             self.zaehler["experten_gelesen"] += n
             self.zaehler["bytes_gepackt"] += gepackt
@@ -418,18 +436,23 @@ class ExpertenPager:
     def holen(self, s: int, js: Sequence[int], geraet: Any = None) -> dict[int, tuple[Any, Any, Any]]:
         """gate, up, down der Experten `js` der Schicht s (bfloat16) auf `geraet`."""
         s = int(s)
-        js = [int(j) for j in js]
+        # Pro Aufruf nur einmal je Experte dekodieren und übertragen.
+        js = list(dict.fromkeys(int(j) for j in js))
         ziel = torch.device(geraet) if geraet is not None else torch.device("cpu")
+        if ziel.type == "cuda" and ziel.index is None:
+            ziel = torch.device("cuda", torch.cuda.current_device())
         fest = self._fest.get(s)
         if fest is not None:
             (pg, pu, pd), (bg, bu, bd) = fest
             ort = pg.device
-            if ziel == ort or (ziel.type == ort.type == "cuda" and ziel.index is None and ort.index == torch.cuda.current_device()):
+            if ziel == ort:
                 with self._sperre:
                     self.zaehler["anfragen"] += len(js)
                     self.zaehler["karte_treffer" if ort.type != "cpu" else "ram_treffer"] += len(js)
                 return {j: (pg[j, :bg], pu[j, :bu], pd[j, :bd]) for j in js}
         karte_an = ziel.type != "cpu" and self.karte_experten != 0
+        # Nur die unter der Sperre erhaltenen eigenen Treffer zählen.
+        treffer_karte: set[int] = set()
         aus: dict[int, tuple[Any, Any, Any]] = {}
         fehlt: list[int] = []
         t0 = time.perf_counter()
@@ -437,9 +460,11 @@ class ExpertenPager:
             self.zaehler["anfragen"] += len(js)
             for j in js:
                 k = (s, j)
-                if karte_an and k in self._karte:
-                    self._karte.move_to_end(k)
-                    aus[j] = self._karte[k]
+                kk = (s, j, ziel)
+                if karte_an and kk in self._karte:
+                    self._karte.move_to_end(kk)
+                    aus[j] = self._karte[kk]
+                    treffer_karte.add(j)
                     self.zaehler["karte_treffer"] += 1
                 elif k in self._ram:
                     self._ram.move_to_end(k)
@@ -475,8 +500,8 @@ class ExpertenPager:
                     aus[j] = w
         if ziel.type != "cpu":
             for j in js:
-                k = (s, j)
-                if karte_an and k in self._karte:
+                k = (s, j, ziel)
+                if j in treffer_karte:
                     continue
                 w = aus[j] if j in neu_auf_karte else tuple(t.to(ziel, non_blocking=True) for t in aus[j])
                 with self._sperre:
@@ -582,6 +607,25 @@ class Blockgewicht:
 
     def __repr__(self) -> str:
         return f"Blockgewicht({self.typ}, {tuple(self.shape)}, {self.roh.device})"
+
+
+class HostEinbettung(Blockgewicht):
+    """Einbettung als Blöcke im Arbeitsspeicher (Tempo einbettung rechner): `to(geraet)` lässt die Blöcke im Speicher,
+    `zeilen_entpacken(idx)` entpackt die Zeilen auf dem Rechner (dieselben Schritte wie auf der Karte, `quanten.entpacken_torch`) und
+    kopiert sie nach `ziel`. Spart den Kartenspeicher der Tabelle (Qwen3.6 Q6_K: 397 MiB); je Token eine Zeile."""
+
+    def __init__(self, typ: str, roh: Any, shape: Sequence[int], ziel: Any) -> None:
+        super().__init__(typ, roh, shape)
+        self.ziel = torch.device(ziel)
+
+    def to(self, ziel: Any) -> Any:
+        if isinstance(ziel, torch.dtype):
+            return super().to(ziel)
+        return self
+
+    def zeilen_entpacken(self, idx: Any) -> Any:
+        z = self.roh.index_select(0, idx.to(self.roh.device))
+        return quanten.entpacken_torch(self.typ, z, (int(z.shape[0]), int(self.shape[1])), ziel_dtype=torch.float32).to(self.ziel)
 
 
 class DichtRechner:
@@ -705,10 +749,10 @@ class GgufGewichte:
     (Blöcke unverändert, Umordnungen der Bauart auf Blockebene, `gguf_umrechnen_bloecke`), die Einbettung in jedem Typ mit Entpackung;
     passt die Umrechnung nicht auf Blöcke, wird wie bisher entpackt. `als_bloecke`: Name -> Bytes der so gelieferten Tensoren."""
 
-    def __init__(self, quelle: Any, pager: ExpertenPager | None = None, *, geraet: Any = "cpu", entpackt: Any = torch.float16) -> None:
+    def __init__(self, quelle: Any, pager: ExpertenPager | None = None, *, geraet: Any = "cpu", entpackt: Any = None) -> None:
         self.quelle, self.pager = quelle, pager
         self.geraet = torch.device(geraet)
-        self.entpackt = entpackt
+        self.entpackt = torch.float16 if entpackt is None else entpackt
         self.uds7 = hasattr(quelle, "manifest")
         md = (quelle.manifest.get("bauart") or {}).get("konfiguration") if self.uds7 else quelle.konfiguration
         familie = (quelle.manifest.get("bauart") or {}).get("familie") if self.uds7 else quelle.familie
@@ -738,6 +782,9 @@ class GgufGewichte:
         self.tabelle_fehler: Any = None
         self.bloecke_typen: set[str] | None = None
         self.als_bloecke: dict[str, int] = {}
+        #: Einbettung als Blöcke im Arbeitsspeicher (`HostEinbettung`, Tempo einbettung rechner); nur mit eigenem Kopf lm_head
+        self.einbettung_rechner = False
+        self.rechner_bytes = 0
 
     def _hat(self, g: str) -> bool:
         return self.quelle.hat(g) if self.uds7 else g in self.quelle.tensoren
@@ -762,11 +809,18 @@ class GgufGewichte:
                 or not (einbettung or d in self.bloecke_typen)):
             return None
         _, wb, bb = quanten.NACH_NAME[d]
-        roh = self._roh(g).to(self.geraet).reshape(int(form[0]), -1)
+        rechner = einbettung and self.einbettung_rechner and self.hat("lm_head.weight") and self.geraet.type == "cuda"
+        roh = self._roh(g).reshape(int(form[0]), -1)
+        if not rechner:
+            roh = roh.to(self.geraet)
         umordnen = getattr(self.modul, "gguf_umrechnen_bloecke", None)
         roh = roh.contiguous() if not umrechnung else (umordnen(umrechnung, roh, wb, bb, self.konfiguration) if umordnen else None)
         if roh is None:
             return None
+        if rechner:
+            w: Blockgewicht = HostEinbettung(d, roh, form, self.geraet)
+            self.rechner_bytes += w.nbytes
+            return w
         w = Blockgewicht(d, roh, form)
         self.als_bloecke[name] = w.nbytes
         return w
@@ -1148,6 +1202,47 @@ def naechstes(logits: Any, optionen: dict[str, Any], gen: Any) -> int:
     return int(torch.multinomial(p, 1, generator=gen))
 
 
+def zieher(optionen: dict[str, Any]) -> np.random.Generator:
+    """Zufallsquelle für `naechstes_np`: numpy PCG64 mit `seed` (gleicher seed, gleiche Folge auf jeder Plattform), sonst aus
+    os.urandom wie beim torch-Weg."""
+    return np.random.default_rng(int(optionen["seed"]) if optionen.get("seed") is not None
+                                 else int.from_bytes(os.urandom(8), "little") >> 1)
+
+
+def verteilung_np(logits: Any, optionen: dict[str, Any]) -> np.ndarray:
+    """Verteilung der Ziehung von `naechstes` ohne torch (float64, Summe 1) für temperature > 0: Logits / temperature, top_k
+    (Schwelle = k-größter Wert, gleiche Werte bleiben wie bei torch.topk), Softmax, top_p (ein Token bleibt, solange die Masse davor
+    top_p nicht übersteigt), neu normiert."""
+    temp = float(optionen.get("temperature", 0.8))
+    if temp <= 0:
+        raise Uds7ModellFehler(f"verteilung_np braucht temperature > 0 (temperature {temp}: gierig)")
+    z = np.asarray(logits, dtype=np.float32).reshape(-1).astype(np.float64) / temp
+    k = int(optionen.get("top_k") or 0)
+    if 0 < k < z.size:
+        z = np.where(z < np.partition(z, z.size - k)[z.size - k], -np.inf, z)
+    p = np.exp(z - z.max())
+    p /= p.sum()
+    top_p = float(optionen.get("top_p", 1.0) or 1.0)
+    if 0 < top_p < 1:
+        idx = np.argsort(-p, kind="stable")
+        werte = p[idx]
+        werte[np.cumsum(werte) - werte > top_p] = 0
+        p = np.zeros_like(p)
+        p[idx] = werte
+        p /= p.sum()
+    return p
+
+
+def naechstes_np(logits: Any, optionen: dict[str, Any], rng: np.random.Generator) -> int:
+    """Wie `naechstes`, ohne torch (Rechenweg ggml, 15.12.2026): temperature <= 0 gierig (erstes Maximum, wie torch.argmax), sonst
+    Ziehung aus `verteilung_np` über die Verteilungsfunktion mit `rng` (`zieher`). Die gezogenen Token weichen bei gleichem seed von
+    der torch-Ziehung ab (andere Zufallsfolge); die Verteilung ist dieselbe (Test gegen die torch-Rechnung)."""
+    if float(optionen.get("temperature", 0.8)) <= 0:
+        return int(np.argmax(np.asarray(logits, dtype=np.float32).reshape(-1)))
+    summe = np.cumsum(verteilung_np(logits, optionen))
+    return int(min(np.searchsorted(summe, rng.random() * summe[-1], side="right"), summe.size - 1))
+
+
 def erzeugen(netz: Any, tok: Tokenizer, ids: Sequence[int], *, optionen: dict[str, Any], ende: set[int],
              teilstueck: Callable[[str], None] | None = None, nach_prefill: Callable[[], None] | None = None) -> dict[str, Any]:
     """Antwort-Token nach `ids`: Prefill einmal, dann je Token ein Schritt mit Zustand; Ende an Ende-Token oder Stopptext ('stop')
@@ -1163,6 +1258,12 @@ def erzeugen(netz: Any, tok: Tokenizer, ids: Sequence[int], *, optionen: dict[st
     t0 = time.perf_counter()
     zustand = netz.neuer_zustand()
     logits = netz.vorwaerts(ids, zustand)
+    # Erzeugungsschritt als CUDA-Graph (/e1), wenn das Netz ihn eingeschaltet hat
+    schritt = None
+    if getattr(netz, "graph_an", False):
+        stellen = min(num_ctx, -(-(len(ids) + grenze + 1) // GRAPH_STELLEN) * GRAPH_STELLEN)
+        schritt = netz.graph_schritt(zustand, stellen)
+        zustand = None                                  # die Graph-Puffer halten den Zustand; den des Prefill freigeben
     t_prompt = time.perf_counter() - t0
     if nach_prefill is not None:
         nach_prefill()
@@ -1185,7 +1286,7 @@ def erzeugen(netz: Any, tok: Tokenizer, ids: Sequence[int], *, optionen: dict[st
             gemeldet = len(text)
         if len(aus) >= grenze:
             break
-        logits = netz.vorwaerts([t], zustand)
+        logits = schritt(t) if schritt is not None else netz.vorwaerts([t], zustand)
     if teilstueck is not None and len(text) > gemeldet:
         teilstueck(text[gemeldet:])
     dauer = time.perf_counter() - t0
@@ -1349,6 +1450,14 @@ def laden(ordner: Path | str, *, geraet: Any = "cpu", tempo: dict[str, Any] | No
     if t["experten_tabelle"] == "karte" and (t["experten_rechnen"] != "buendel" or t["kartenweg"] != "aus"):
         raise Uds7ModellFehler("experten_tabelle karte braucht experten_rechnen buendel und kartenweg aus (experten_rechnen "
                                f"{t['experten_rechnen']}, kartenweg {t['kartenweg']})")
+    if t["graph"] not in GRAPH:
+        raise Uds7ModellFehler(f"graph {t['graph']!r}: {' oder '.join(GRAPH)}")
+    if t["einbettung"] not in EINBETTUNG:
+        raise Uds7ModellFehler(f"einbettung {t['einbettung']!r}: {' oder '.join(EINBETTUNG)}")
+    if t["einbettung"] == "rechner" and t["dicht_als"] != "bloecke":
+        raise Uds7ModellFehler("einbettung rechner braucht dicht_als bloecke")
+    if t["graph"] == "karte" and t["experten_tabelle"] != "karte":
+        raise Uds7ModellFehler("graph karte braucht experten_tabelle karte (kein Abgleich mit dem Rechner im Schritt)")
     fest_max = t["fest_schichten"]
     if fest_max is not None and (isinstance(fest_max, bool) or not isinstance(fest_max, int) or fest_max < 0):
         raise Uds7ModellFehler(f"fest_schichten {fest_max!r}: None oder eine Zahl ab 0")
@@ -1365,6 +1474,10 @@ def laden(ordner: Path | str, *, geraet: Any = "cpu", tempo: dict[str, Any] | No
         g.tempo["rechenweg_grund"] = weg_grund
         g.tempo["rechenweg_wahl"] = wahl
         return g
+    try:
+        wirklich(torch)                             # lädt torch jetzt: der eigene Rechenweg rechnet damit
+    except TorchFehlt as f:
+        raise TorchFehlt(f"{f}; Rechenweg {weg} ({weg_grund})") from f
     modell = A.Uds7Modell(ordner)
     try:
         teil = modell.manifest.get("teil")
@@ -1414,6 +1527,7 @@ def laden(ordner: Path | str, *, geraet: Any = "cpu", tempo: dict[str, Any] | No
             gewichte: Any = GgufGewichte(modell, pager, geraet=geraet)
             if t["dicht_als"] == "bloecke":
                 gewichte.bloecke_typen = {d for d in nativ.QUANT_TYPEN if d not in ("F16", "BF16") and karte.typ_da(d)}
+                gewichte.einbettung_rechner = t["einbettung"] == "rechner"
             if kern_exp:
                 gewichte.quant_karte = karte
                 gewichte.buendel = t["experten_rechnen"] == "buendel"
@@ -1435,6 +1549,12 @@ def laden(ordner: Path | str, *, geraet: Any = "cpu", tempo: dict[str, Any] | No
                     fest.append(s)
                     pager.karte_experten -= int(abl.n)
             gewichte.tabelle_anlegen(fest)
+            if t["graph"] == "karte":
+                alle = list(modell.schichten_mit_experten())
+                if fest != alle or not hasattr(netz, "graph_schritt"):
+                    raise Uds7ModellFehler(f"graph karte braucht alle {len(alle)} Expertenschichten fest auf der Karte (fest: {len(fest)}; "
+                                           "karte_experten = Schichten x Experten) und eine Bauart mit graph_schritt")
+                netz.graph_an = True
         if t["kartenweg"] == "cuda":
             # dekodiert wird auf der Karte: die RAM-Stufe hält statt dekodierter Experten deren gespeicherte Stücke, im selben Betrag
             pager.ram_gepackt_grenze = int(pager.ram_experten or 0) * pager.experte_bytes
@@ -1456,7 +1576,7 @@ def laden(ordner: Path | str, *, geraet: Any = "cpu", tempo: dict[str, Any] | No
         stand["experten_tabelle"] = pager.fest_info()
     if getattr(gewichte, "bloecke_typen", None) is not None:
         stand["dicht_bloecke"] = {"typen": sorted(gewichte.bloecke_typen), "tensoren": len(gewichte.als_bloecke),
-                                  "bytes": int(sum(gewichte.als_bloecke.values()))}
+                                  "bytes": int(sum(gewichte.als_bloecke.values())), "einbettung_rechner_bytes": int(gewichte.rechner_bytes)}
     stand["rechenweg_wahl"] = wahl
     return GeladenesModell(modell, netz, pager, tok, stand, time.perf_counter() - t0)
 
@@ -1465,8 +1585,11 @@ __all__ = [
     "BLOCK_STARTS_MAX",
     "DICHT_ALS",
     "DICHT_RECHNEN",
+    "EINBETTUNG",
     "EXPERTEN_RECHNEN",
     "EXPERTEN_TABELLE",
+    "GRAPH",
+    "GRAPH_STELLEN",
     "OPTIONEN",
     "RECHENWEGE",
     "TEMPO_VORGABE",
@@ -1476,6 +1599,7 @@ __all__ = [
     "ExpertenPager",
     "GeladenesModell",
     "GgufGewichte",
+    "HostEinbettung",
     "QuellGewichte",
     "Tokenizer",
     "Uds7Gewichte",
@@ -1484,10 +1608,13 @@ __all__ = [
     "karte_grenze",
     "laden",
     "naechstes",
+    "naechstes_np",
     "prompt_bauen",
     "quell_gewichte",
     "ram_grenze",
     "rechenweg_waehlen",
     "stop_ids",
     "token_rate",
+    "verteilung_np",
+    "zieher",
 ]
