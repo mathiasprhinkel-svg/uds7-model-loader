@@ -1,6 +1,8 @@
 # Änderungen
 
-## 0.2.5.dev0 – Entwicklung
+## 0.2.5rc1 – Release-Kandidat
+
+- Das Quellpaket enthält jetzt beide nativen CMake-Projekte, die Patches für llama.cpp, Testhilfen und die Dokumentation.
 
 - Die Geschwindigkeitstabelle zeigt je Modell zwei Zeilen. Die Qwen4-Ringmessungen stehen getrennt vom historischen Ollama-Vergleich.
 - Der native Host ordnet BF16-Zeilen direkt um und prüft die Eingabegrößen.

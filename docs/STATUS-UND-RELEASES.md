@@ -1,8 +1,17 @@
 # Stand und Fassungen
 
-Entwicklungsstand **0.2.5.dev0**. Die jüngste veröffentlichte Fassung ist **0.2.4 (Vorschau)**; vorher veröffentlicht **0.2.3**, **0.2.2**, **0.2.1**, **0.2.0** und **0.1.0** (je Vorschau), Lizenz Apache-2.0.
+Release-Kandidat **0.2.5rc1**. Die jüngste veröffentlichte Fassung ist **0.2.4 (Vorschau)**; vorher veröffentlicht **0.2.3**, **0.2.2**, **0.2.1**, **0.2.0** und **0.1.0** (je Vorschau), Lizenz Apache-2.0.
 
-## Prüfung dieses Repository-Stands
+## Prüfstand für 0.2.5rc1
+
+Die native BF16-Umformung wurde am 17.12.2026 mit dem Export vor der Paketumstellung getestet.
+Windows mit ausgeblendeten GPUs meldete 367 bestandene und 65 übersprungene Tests.
+Unter Ubuntu in WSL ohne PyTorch waren es 167 bestandene und 8 übersprungene Tests.
+Die Testauswahl hängt von den installierten Bibliotheken ab. Ein vollständiger GPU-Vergleich
+mit dem Release-Kandidaten steht aus. Die [Ringmessungen](../README.md#geschwindigkeit)
+stammen vom Entwicklungsstand 5282a27.
+
+## Prüfung der Vorschau 0.2.4
 
 Frischer Export von 0.2.4 (14.12.2026), eigene Python-Umgebung (Python 3.13.15, Windows 11; numpy, torch, tokenizers, jinja2, psutil
 und pytest aus einer vorhandenen lokalen Umgebung, ohne Download), nur die native Bibliothek des veröffentlichten UDiSCo-Werkzeugs

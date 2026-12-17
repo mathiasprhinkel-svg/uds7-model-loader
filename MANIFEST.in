@@ -1,0 +1,6 @@
+include CHANGELOG.md
+recursive-include docs *.md
+include nativ_ggml/CMakeLists.txt nativ_ggml/*.cpp nativ_ggml/*.h nativ_ggml/README.md
+include nativ_ggml/patches/*.patch nativ_ggml/patches/README.md
+include nativ_expertencache/CMakeLists.txt nativ_expertencache/*.cpp
+include tests/*.py

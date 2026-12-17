@@ -1,5 +1,12 @@
 # Installation und Prüfung
 
+## Quellpaket und Wheel
+
+Im Stamm des Repositorys erzeugt `python -m build` mit installiertem Build-Frontend
+das Quellarchiv und daraus das Python-Wheel. Die CMake-Projekte `nativ_ggml` und
+`nativ_expertencache` samt Patches liegen im Quellarchiv. Das plattformunabhängige
+Wheel enthält Python-Code. Native Bibliotheken werden separat gebaut oder bereitgestellt.
+
 Das Paket ist Python (`referenz/uds7modell`). Die UDS7-Bibliothek kommt fertig aus dem UDiSCo-Werkzeug
 ([threadcore.de/udisco](https://threadcore.de/udisco/)). Für die Inferenz benötigt der ggml-Rechenweg seinen nativen Host
 ([../nativ_ggml/README.md](../nativ_ggml/README.md)).
