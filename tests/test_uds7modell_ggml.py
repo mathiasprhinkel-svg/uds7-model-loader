@@ -23,6 +23,41 @@ from uds7modell.fehler import QuellFehler, Uds7ModellFehler
 torch.set_num_threads(1)
 
 
+def test_cuda_vorladen_lokal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ggml, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.chdir(tmp_path)
+    vorher = os.environ.get("PATH")
+    dll = tmp_path / "ggml-cuda.dll"
+    geladen = []
+    backend = object()
+
+    def laden(name: str) -> object:
+        geladen.append(name)
+        return backend
+
+    monkeypatch.setattr(ggml, "c", SimpleNamespace(CDLL=laden))
+    assert ggml._cuda_vorladen(Path(".")) is None
+    dll.touch()
+    assert ggml._cuda_vorladen(Path(".")) is backend
+    assert geladen == [str(dll)]
+    assert os.environ.get("PATH") == vorher
+
+
+def test_cuda_vorladen_ohne_laufzeit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / "ggml-cuda.dll").touch()
+    versuche = []
+
+    def fehlt(name: str) -> None:
+        versuche.append(name)
+        raise OSError("keine CUDA-Laufzeit")
+
+    monkeypatch.setattr(ggml, "c", SimpleNamespace(CDLL=fehlt))
+    for system in ("linux", "win32"):
+        monkeypatch.setattr(ggml, "sys", SimpleNamespace(platform=system))
+        assert ggml._cuda_vorladen(tmp_path) is None
+    assert len(versuche) == 1
+
+
 def _bibliothek_da() -> str | None:
     try:
         nativ.bibliothek()
@@ -225,7 +260,7 @@ def test_host_oeffnen_und_fassung() -> None:
     prog = ("import json; from uds7modell import ggml; lib = ggml.host(); "
             "print(json.dumps([lib.u7g_fassung(), ggml.HOST_FASSUNG, isinstance(ggml.karten(lib), list)]))")
     r = subprocess.run([sys.executable, "-X", "utf8", "-c", prog], capture_output=True, text=True, encoding="utf-8", timeout=120, check=False,
-                       env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path), "CUDA_VISIBLE_DEVICES": ""})   # keine Karte ansprechen
+                       env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path), "CUDA_VISIBLE_DEVICES": "-1"})   # keine Karte ansprechen
     assert r.returncode == 0, r.stderr[-2000:]
     fassung, erwartet, karten_liste = json.loads(r.stdout.strip().splitlines()[-1])
     assert fassung == erwartet and karten_liste

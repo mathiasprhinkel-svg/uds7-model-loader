@@ -402,6 +402,20 @@ _HOST: dict[str, Any] = {}
 _HOST_SPERRE = threading.Lock()
 
 
+def _cuda_vorladen(ordner: Path) -> Any:
+    """Unter Windows die Abhängigkeiten des Backends im selben Ordner suchen, ohne PATH zu ändern."""
+    if sys.platform != "win32":
+        return None
+    dll = ordner.absolute() / "ggml-cuda.dll"
+    if not dll.is_file():
+        return None
+    try:
+        return c.CDLL(str(dll))
+    except OSError:
+        # Der Host kann weiterhin CPU oder Vulkan nutzen und prüft selbst die verfügbaren Karten.
+        return None
+
+
 def host(pfad: str | os.PathLike[str] | None = None, llama_ordner: str | os.PathLike[str] | None = None) -> Any:
     """Den Host laden und mit llama.cpp (Ordner) und der UDiSCo-Bibliothek öffnen (einmal je Prozess)."""
     with _HOST_SPERRE:
@@ -457,6 +471,7 @@ def host(pfad: str | os.PathLike[str] | None = None, llama_ordner: str | os.Path
             raise Uds7ModellFehler(f"Host {k}: Fassung {lib.u7g_fassung()} statt {HOST_FASSUNG}")
         lib.u7g_protokoll(int(os.environ.get("UDS7_GGML_PROTOKOLL", "1")))
         udisco = nativ.bibliothek()._uds7modell_pfad
+        lib._cuda_backend = _cuda_vorladen(Path(ordner))
         r = lib.u7g_oeffnen(str(Path(ordner)).encode("utf-8"), str(udisco).encode("utf-8"))
         if r != 0:
             raise Uds7ModellFehler(f"Host uds7_ggml: {lib.u7g_fehler().decode('utf-8', 'replace')} ({r})")
