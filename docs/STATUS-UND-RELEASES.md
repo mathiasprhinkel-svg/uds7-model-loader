@@ -13,6 +13,11 @@ Die Ladezeiten lagen zwischen 15,082 und 20,841 Sekunden. Für die Textprüfung 
 Prompts mit je zwei Wiederholungen vom Entwicklungsstand 5282a27 als Referenz.
 Ein erneuter direkter Vergleich mit Ollama und ein Linux-GPU-Lauf stehen aus.
 
+Am 19.12.2026 liefen die Tests dieses Repositorys (Stand 1e823e38) unter Windows mit der nativen Bibliothek des veröffentlichten
+UDiSCo-Werkzeugs **1.43.13** und gesperrter Karte: 353 bestanden, 79 übersprungen, 0 rot. Übersprungen sind Tests, die eine CUDA-Karte,
+die Kartenbibliothek `udisco_karte` (nicht im Werkzeug 1.43.13), den Host `uds7_ggml`, die Bibliothek
+`uds7_expertencache` oder ein echtes Modell brauchen.
+
 ## Prüfung der Vorschau 0.2.4
 
 Frischer Export von 0.2.4 (14.12.2026), eigene Python-Umgebung (Python 3.13.15, Windows 11; numpy, torch, tokenizers, jinja2, psutil
