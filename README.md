@@ -1,3 +1,5 @@
+![UDS7 Model Loader 0.3.0: Qwen4-35B-A3B Q4_K_M 86,32 Token/s (Median, RTX 5060 Ti), bis zu +86,5 % gegen Ollama (Qwen3.8-27B), rund 2.417 MiB RAM und 15.580 MiB VRAM](docs/titelbild.jpg)
+
 # uds7-model-loader
 
 **Release 0.3.0** · [Vorherige Fassung 0.2.4](https://github.com/mathiasprhinkel-svg/uds7-model-loader/releases/tag/v0.2.4). Schnittstellen, Ablageformat und Befehle können sich bis 1.0 noch ändern.
