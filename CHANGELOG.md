@@ -1,12 +1,22 @@
 # Änderungen
 
-## 0.2.5rc1 – Release-Kandidat
+## 0.3.0 – Vorschau
 
+Diese Fassung ist der Release-Kandidat 0.2.5rc1 mit unverändertem Programmcode; eine Fassung 0.2.5 erscheint nicht.
+
+- **PyTorch ist optional:** die Grundinstallation braucht nur NumPy; der Rechenweg ggml läuft ohne PyTorch. Der eigene
+  Python-Rechenweg und einige Gegenproben brauchen den Zusatz `uds7modell[torch]`.
+- **Expertencache-Simulator:** `uds7modell expertencache` spielt Expertenzugriffe gegen Verdrängungsregeln (ClassLRU wie
+  llama.cpp, LRU, Zerfall, Kontextgewicht, Belady als Grenze) mit Vorabladen; native Fassung als eigene Bibliothek
+  `nativ_expertencache/` (`uds7_expertencache.dll` / `libuds7_expertencache.so`), getrennt vom Inferenz-Host.
+- **Erzeugungsschritt als CUDA-Graph** im eigenen Rechenweg für Qwen3.5/3.6-MoE (`--tempo graph=karte`, nur mit
+  `experten_tabelle=karte`); `einbettung=rechner` hält die Einbettung im Arbeitsspeicher und spart Kartenspeicher.
+- **Ringpuffer für Qwen4:** mit `ggml_moe_quelle=ring` gelten Vorwärmen 512 und Cache-Reserve 1024 MiB als Vorgabe, wo nichts
+  gesetzt ist; der private Speicher sinkt gegenüber 0.2.4 etwa auf die Hälfte.
 - Das Quellpaket enthält jetzt beide nativen CMake-Projekte, die Patches für llama.cpp, Testhilfen und die Dokumentation.
-
-- Die Geschwindigkeitstabelle zeigt je Modell zwei Zeilen. Die Qwen4-Ringmessungen stehen getrennt vom historischen Ollama-Vergleich.
+- **Geschwindigkeit neu gemessen** am 19.12.2026 auf Karte 0 gegen Ollama 0.40.23, beide Reihenfolgen: Qwen4 Q4_K_M +78,0 % / +81,2 %, Qwen4 mit Ringpuffer +91,6 % / +59,5 % (Arbeitssatz 2414 / 2417 MiB statt 23101 / 23098 MiB), Qwen3.6 UD-Q3_K_S +17,3 % / +16,5 %, Qwen3.8-27B +86,5 % / +84,8 %, Qwen3.6 BF16 +26,7 % / +28,3 %; BF16 ohne MTP-Spekulation 104,8 % / 105,1 % von Ollama. Die Zeile für Karte 1 vom 12.12.2026 steht nur noch unter den belegten Messwerten.
 - Der native Host ordnet BF16-Zeilen direkt um und prüft die Eingabegrößen.
-- Der optionale Ringpuffer kann den Expertencache vorwärmen. Eigene Einstellungen haben Vorrang.
+- README: neuer Abschnitt „Bild und Audio (Vorschau)“ mit den belegten Ablage- und Whisper-Messungen und den offenen Rechenwegen.
 - Der native ggml-Pfad lädt die GPU-Laufzeit unabhängig von einem vorherigen PyTorch-Import.
 - Neue Tests prüfen den Ringpuffer, den Expertencache, den Rechengraphen und den Betrieb ohne importiertes PyTorch.
 

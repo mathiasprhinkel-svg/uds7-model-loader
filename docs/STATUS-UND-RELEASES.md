@@ -1,8 +1,17 @@
 # Stand und Fassungen
 
-Release-Kandidat **0.2.5rc1**. Die jüngste veröffentlichte Fassung ist **0.2.4 (Vorschau)**; vorher veröffentlicht **0.2.3**, **0.2.2**, **0.2.1**, **0.2.0** und **0.1.0** (je Vorschau), Lizenz Apache-2.0.
+Fassung **0.3.0 (Vorschau)**; sie ist der Release-Kandidat 0.2.5rc1 mit unverändertem Programmcode (eine Fassung 0.2.5 erscheint nicht); vorher veröffentlicht **0.2.4**, **0.2.3**, **0.2.2**, **0.2.1**, **0.2.0** und **0.1.0** (je Vorschau), Lizenz Apache-2.0.
 
-## Prüfstand für 0.2.5rc1
+## Prüfstand für 0.3.0
+
+Der Programmcode von 0.3.0 ist gegenüber dem Release-Kandidaten 0.2.5rc1 unverändert. Am 20.12.2026 wurden Wheel und Quellpaket
+aus diesem Stand gebaut (`setuptools.build_meta`, ohne Download). Das Wheel wurde ohne Netz in eine frische Umgebung installiert
+(Python 3.13.15, Windows 11; `pip install --no-index --no-deps`). `import uds7modell` meldet 0.3.0, `uds7modell --help` und
+`uds7modell bibliothek` (UDiSCo-Werkzeug 1.43.11) laufen. Mit ausgeblendeten GPUs (`CUDA_VISIBLE_DEVICES=-1`) ergab
+`pytest tests -n 4` gegen das installierte Wheel 353 bestandene und 79 übersprungene Tests, 0 rot. Übersprungen wurden die Tests
+für die Kartenbibliothek `udisco_karte`, für eine CUDA-Karte und für Host oder Modell, wenn diese nicht gesetzt waren.
+
+### Release-Kandidat 0.2.5rc1
 
 Die native BF16-Umformung wurde am 17.12.2026 mit dem Export vor der Paketumstellung getestet.
 Windows mit ausgeblendeten GPUs meldete 367 bestandene und 65 übersprungene Tests.
@@ -11,7 +20,7 @@ Die Testauswahl hängt von den installierten Bibliotheken ab. Der [Qwen4-Test au
 und dem Host aus dem Quellpaket ergab am 17.12.2026 in drei Läufen 77,99 bis 81,26 Token/s.
 Die Ladezeiten lagen zwischen 15,082 und 20,841 Sekunden. Für die Textprüfung dienten drei
 Prompts mit je zwei Wiederholungen vom Entwicklungsstand 5282a27 als Referenz.
-Ein erneuter direkter Vergleich mit Ollama und ein Linux-GPU-Lauf stehen aus.
+Der direkte Vergleich mit Ollama ist am 19.12.2026 gemessen (siehe [Geschwindigkeit](../README.md#geschwindigkeit)); ein Linux-GPU-Lauf steht aus.
 
 Am 19.12.2026 liefen die Tests dieses Repositorys (Stand 1e823e38) unter Windows mit der nativen Bibliothek des veröffentlichten
 UDiSCo-Werkzeugs **1.43.13** und gesperrter Karte: 353 bestanden, 79 übersprungen, 0 rot. Übersprungen sind Tests, die eine CUDA-Karte,
@@ -87,6 +96,7 @@ und pytest aus einer vorhandenen lokalen Umgebung, ohne Download), nur die nativ
 
 | Fassung | Inhalt |
 |---|---|
+| 0.3.0 | Vorschau (Release-Kandidat 0.2.5rc1): PyTorch optional (Zusatz `uds7modell[torch]`), Rechenweg ggml ohne PyTorch; Expertencache-Simulator als eigene native Bibliothek; Erzeugungsschritt als CUDA-Graph im eigenen Rechenweg; Ringpuffer für Qwen4 mit Vorwärmen und Cache-Reserve als Vorgabe (privater Speicher etwa halbiert); BF16-Zeilen im Host direkt umgeordnet; Quellpaket mit beiden nativen Projekten |
 | 0.2.4 | Vorschau: Geschwindigkeit mit VRAM- und RAM-Spitze je Weg, neu gemessen (BF16 ohne MTP langsamer als Ollama, ausdrücklich genannt); Bauarten Qwen3-MoE und Qwen2 über den Rechenweg ggml; Bild- und Audiomodelle ablegen; Whisper über einen eigenen Rechengraphen (Host Fassung 19) |
 | 0.2.3 | Vorschau: BF16 nativ über ggml ohne Vorlage-GGUF (Kopf aus den Begleitdateien, samt MTP-Schicht), Host Fassung 18; MTP-Spekulation auch für MoE (Entwurfslänge je Architektur); Vorgaben Fäden, Expertencache nach Kartenbus, `op_offload`, Vorlauf; Erzeugungsrate zählt das Ende-Token wie Ollama |
 | 0.2.2 | Vorschau: Bauart Qwen4 (`qwen4_moe`, GGUF `qwen4exp`) über den Rechenweg ggml, Rechenwege je Bauart im Manifest; Schichtteilung dichter Modelle (Host Fassung 17), Rechenweg ggml, MTP (dichte Modelle) und Fäden als Vorgabe; Geschwindigkeit als Tabelle |

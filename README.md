@@ -1,103 +1,79 @@
 # uds7-model-loader
 
-**Release-Kandidat 0.2.5rc1** · [Letzte veröffentlichte Vorschau 0.2.4](https://github.com/mathiasprhinkel-svg/uds7-model-loader/releases/tag/v0.2.4). Schnittstellen, Ablageformat und Befehle können sich bis 1.0 noch ändern.
+**Vorschau 0.3.0** · [Vorherige Vorschau 0.2.4](https://github.com/mathiasprhinkel-svg/uds7-model-loader/releases/tag/v0.2.4). Schnittstellen, Ablageformat und Befehle können sich bis 1.0 noch ändern.
 
 ## Geschwindigkeit
 
-### Qwen4 mit Ringpuffer · 17.12.2026
-
-**Qwen4-35B-A3B · Q4_K_M** auf einer RTX 5060 Ti (16 GB) unter Windows.
-Die ersten beiden Zeilen zeigen den Entwicklungsstand. Die dritte Zeile zeigt den
-Release-Kandidaten mit explizitem Ringpuffer und MTP.
-
-| Ringpuffer | Token/s | RAM MiB | VRAM MiB | Privat MiB |
-|---|---:|---:|---:|---:|
-| Automatisch | 76,73–82,88 | 2413–2414 | 15528–15577 | 19580–19587 |
-| Explizit | 78,61–82,66 | 2413–2414 | 15543–15575 | 19583–19588 |
-| 0.2.5rc1 | 77,99–81,26 | 2413–2414 | 15542–15545 | 19583–19586 |
-
-Je drei Läufe mit sechs Antworten auf Karte 0. Die Spannen zeigen Minimum und Maximum.
-Bei 0.2.5rc1 lag der Median bei **80,89 Token/s** (520 erzeugte Token je Lauf geteilt durch
-die Summe der Erzeugungszeiten). Alle 18 Antworttexte stimmten mit dem Referenzlauf
-vom Entwicklungsstand 0.2.5.dev0 (`5282a27`) überein. RAM bezeichnet den Arbeitssatz,
-Privat die private Speicherbelegung. VRAM wurde extern abgetastet. [Einstellungen und Speicher](#weniger-arbeitsspeicher-für-qwen4).
-Ollama wurde in dieser Reihe nicht mitgemessen.
-
-### UDS7 und Ollama 0.40.21
-
-**Qwen4 ist separat gemessen.** Die UDS7-Zeile zeigt die Spannen für 0.2.5rc1 vom
-17.12.2026 (Privat 19583–19586 MiB). Die Ollama-Werte stammen vom 14.12.2026.
-Für dieses Modell steht ein neuer direkter Vergleich aus.
+### UDS7 und Ollama 0.40.23 · 19.12.2026
 
 | Modell | Weg | Token/s | RAM MiB | VRAM MiB |
 |---|---|---:|---:|---:|
-| **Qwen3.6-35B-A3B** | UDS7 | 103,93 / 102,66 | 2947 / 2948 | 15568 / 15568 |
-| UD-Q3_K_S³ | Ollama | 83,87 / 84,00 | 3039 / 3039 | 15491 / 15101 |
-| **Qwen4-35B-A3B** | UDS7 | 77,99–81,26 | 2413–2414 | 15542–15545 |
-| Q4_K_M² | Ollama | 49,20 / 49,68 | 10003 / 10002 | 15736 / 15340 |
-| **Qwen3.8-27B** | UDS7 | 37,24 / 37,17 | 3961 / 3961 | 15960 / 15960 |
-| Q4_K_M¹ | Ollama | 19,97 / 20,26 | 5569 / 5568 | 15361 / 14963 |
-| **Qwen3.6-35B-A3B** | UDS7 | 23,28 / 23,51 | 56778 / 56777 | 15890 / 15890 |
-| BF16⁴ | Ollama | 19,83 / 19,66 | 54482 / 54482 | 14861 / 14467 |
-| **Qwen3.6-35B-A3B** | UDS7 | 27,52 / 27,08 | 56884 / 56809 | 15272 / 15272 |
-| BF16⁴ · GPU 1 | Ollama | 21,93 / 21,24 | 54482 / 54581 | 14243 / 13850 |
+| **Qwen4-35B-A3B** | UDS7 | 96,68 / 98,00 | 23101 / 23098 | 15850 / 15850 |
+| Q4_K_M² | Ollama | 54,30 / 54,08 | 10159 / 10158 | 15567 / 15171 |
+| **Qwen4-35B-A3B** | UDS7 | 85,92 / 86,72 | 2414 / 2417 | 15580 / 15580 |
+| Q4_K_M² · Ring | Ollama | 44,85 / 54,39 | 10244 / 10159 | 15579 / 15171 |
+| **Qwen3.6-35B-A3B** | UDS7 | 106,35 / 104,83 | 2946 / 2946 | 15434 / 15434 |
+| UD-Q3_K_S³ | Ollama | 90,70 / 90,01 | 3090 / 3069 | 15357 / 14967 |
+| **Qwen3.8-27B** | UDS7 | 40,53 / 40,42 | 3960 / 3961 | 15826 / 15826 |
+| Q4_K_M¹ | Ollama | 21,73 / 21,87 | 5649 / 5629 | 15229 / 14829 |
+| **Qwen3.6-35B-A3B** | UDS7 | 27,79 / 28,81 | 56783 / 56787 | 15830 / 15820 |
+| BF16⁴ | Ollama | 21,93 / 22,45 | 54502 / 54501 | 14807 / 14416 |
 
 **Vorsprung je Reihenfolge** auf der RTX 5060 Ti 16 GB
 
-- Qwen3.6 UD-Q3_K_S **+23,9 % / +22,2 %**
-- Qwen3.8 Q4_K_M **+86,5 % / +83,5 %**
-- Qwen3.6 BF16 **+17,4 % / +19,6 %** auf Karte 0 und **+25,5 % / +27,5 %** auf Karte 1
+- Qwen4 Q4_K_M **+78,0 % / +81,2 %**
+- Qwen4 Q4_K_M mit Ringpuffer **+91,6 % / +59,5 %**
+- Qwen3.6 UD-Q3_K_S **+17,3 % / +16,5 %**
+- Qwen3.8 Q4_K_M **+86,5 % / +84,8 %**
+- Qwen3.6 BF16 **+26,7 % / +28,3 %**
 
-Die direkten Vergleiche auf Karte 0 (PCIe 5.0 ×8) liefen am 14.12.2026 mit dem Sprachpfad von 0.2.4.
-Die letzte Paarung (Karte 1, PCIe 4.0 ×4) stammt vom 12.12.2026 mit 0.2.3.
+Die direkten Vergleiche auf Karte 0 (PCIe 5.0 ×8) liefen am 19.12.2026 mit dem Sprachpfad von 0.3.0.
 RAM und VRAM sind Spitzenwerte in MiB.
 
-**Langsamer als Ollama: BF16 ohne MTP-Spekulation.** Nicht die Vorgabe, aber zum Vergleich gemessen: Qwen3.6-35B-A3B BF16 mit
-`--tempo ggml_mtp=aus` (Weg gegen Weg, beide ohne Spekulation) erreicht auf Karte 0 am 14.12.2026 unter derselben Fremdlast
-18,86 / 18,95 Token/s gegen Ollama 19,25 / 19,61 Token/s, also 98,0 % / 96,6 % von Ollama (VRAM-Spitze 15824 / 15824 gegen
-14857 / 14467 MiB, RAM-Spitze 55266 / 55246 gegen 54482 / 54482 MiB). Am 12.12.2026 ohne Fremdlast lag dieselbe Variante knapp
-vorn: Karte 0 22,74 / 22,07 gegen 22,50 / 21,88 Token/s (+1,1 % / +0,9 %). Wer bitgenaue Läufe ohne Spekulation braucht, ist bei
-BF16 also etwa gleich schnell wie Ollama, nicht schneller.
+**BF16 ohne MTP-Spekulation.** Nicht die Vorgabe, aber zum Vergleich gemessen: Qwen3.6-35B-A3B BF16 mit
+`--tempo ggml_mtp=aus` (Weg gegen Weg, beide ohne Spekulation) erreicht auf Karte 0 am 19.12.2026 in derselben Reihe
+23,51 / 23,66 Token/s gegen Ollama 22,44 / 22,50 Token/s, also 104,8 % / 105,1 % von Ollama (VRAM-Spitze 15764 / 15795 gegen
+14813 / 14422 MiB, RAM-Spitze 55250 / 55249 gegen 54502 / 54501 MiB). Mit 0.2.4 lag dieselbe Variante am 14.12.2026 unter
+anderer Fremdlast hinten: 18,86 / 18,95 gegen 19,25 / 19,61 Token/s (98,0 % / 96,6 %). Am 12.12.2026 ohne Fremdlast lag sie mit
+0.2.3 knapp vorn: Karte 0 22,74 / 22,07 gegen 22,50 / 21,88 Token/s (+1,1 % / +0,9 %). Der Vorsprung ohne Spekulation ist also
+klein und hängt von der Messung ab.
 
 Im direkten Vergleich stehen je Zelle zwei Werte für A/B in beiden Reihenfolgen (erst UDS7, dann Ollama; dann Ollama, danach UDS7), Mittel aller 6 Antworten (3
 Fragen, je 2 Wiederholungen) als Summe der erzeugten Token durch Summe der Erzeugungszeit. Zählweise in jeder Zeile wie Ollama: das
 erzeugte Ende-Token zählt mit (`eval_count`; seit 0.2.3 auch beim Lader, `tokens_erzeugt`). Bedingungen: gleiche Karte, gleiche
 Fragen und Einstellungen (Temperatur 0, höchstens 128 Token je Antwort, Kontext 4096), Vorgaben des Laders (nur Host und llama.cpp
-angegeben), Ollama über einen eigenen `ollama serve` nur auf dieser Karte.
-Speicher je Weg und Reihenfolge: VRAM-Spitze = belegter Kartenspeicher insgesamt (mit 879–934 MiB, die vor dem Lauf schon
+angegeben), Ollama 0.40.23 über einen eigenen `ollama serve` nur auf dieser Karte.
+Speicher je Weg und Reihenfolge: VRAM-Spitze = belegter Kartenspeicher insgesamt (mit 745–825 MiB, die vor dem Lauf schon
 belegt waren), beim Lader über Laden und Antworten, bei Ollama während der Antworten; RAM-Spitze = höchster Arbeitssatz des
 Lader-Prozesses bzw. des `llama-server` von Ollama (Windows `peak_wset`).
-Die Zeilen vom 14.12.2026 sind mit dem Stand vor 0.2.4 gemessen (Host `uds7_ggml` Fassung 18); der Sprach-Rechenweg von 0.2.4 ist
-derselbe, Host Fassung 19 bringt nur die Rechengraphen der Medienmodelle dazu.
+Lader 0.3.0 (Programmcode gleich dem Release-Kandidaten 0.2.5rc1) mit dem Host `uds7_ggml` Fassung 19 und der Bibliothek `uds7_spec` daneben (MTP-Spekulation), llama.cpp b13146 mit
+dem Patchsatz dieses Repositorys.
 Einzelmessungen, keine Zusagen für andere Systeme; weitere Werte unter [Belegte Messwerte](#belegte-messwerte).
 
-¹ Vorgabe gegen Vorgabe: UDS7 legt 62 Schichten auf die Karte und rechnet mit MTP-Spekulation (n 3), Ollama legt 53 von 66
-Schichten auf die Karte und rechnet ebenfalls mit MTP-Spekulation (Entwurfslänge 4). Weg gegen Weg (beide ohne Spekulation, 63
+¹ Vorgabe gegen Vorgabe: UDS7 und Ollama rechnen beide mit MTP-Spekulation. Weg gegen Weg (beide ohne Spekulation, 63
 Schichten, gemessen mit 0.2.2, ohne Ende-Token gezählt) waren beide gleichauf: UDS7 19,17 / 19,14, Ollama 20,73 / 21,01 Token/s. Der
 Vorsprung kommt aus der MTP-Vorgabe. Spekulation kann an Gleichständen (Top-1 und Top-2 fast gleich) andere Token wählen als der
 Lauf ohne Spekulation; `--tempo ggml_mtp=aus` schaltet sie für bitgenaue Läufe ab.
 
-² Ollama `qwen4:35b-a3b` lief mit MTP. Die aktuellen UDS7-Werte stehen oben unter
-[Qwen4 mit Ringpuffer](#geschwindigkeit). Der frühere Kopierweg ist unter
-[Belegte Messwerte](#belegte-messwerte) dokumentiert.
+² Ollama `qwen4:35b-a3b` lief mit MTP, der Lader ebenso. Erstes Paar: Vorgaben des Laders. Zweites Paar (· Ring): mit
+`--tempo ggml_moe_cache=frei ggml_moe_quelle=ring` (siehe [Weniger Arbeitsspeicher für Qwen4](#weniger-arbeitsspeicher-für-qwen4));
+der Arbeitssatz sinkt von 23101 / 23098 auf 2414 / 2417 MiB, die Geschwindigkeit von 96,68 / 98,00 auf 85,92 / 86,72 Token/s.
+Beide Paare stammen aus derselben Reihe am 19.12.2026.
 
 ³ Das Modell liegt ganz auf der Karte (nichts im Arbeitsspeicher); es trägt keine MTP-Schicht, beide rechnen ohne Spekulation.
-Erste Runde 103,49 / 101,30, zweite 104,39 / 104,06 Token/s. Gemessen mit dem GGUF-Kopf `ggml-kopf.uds7`, der seit 12.12.2026 im
-Release-Anhang liegt (SHA-256 `032726b8…0891d7`, bytegleich); ohne Kopf rechnet der Lader mit Grund im eigenen Rechenweg.
+Gemessen mit dem GGUF-Kopf `ggml-kopf.uds7`, der seit 12.12.2026 im Release-Anhang liegt (SHA-256 `032726b8…0891d7`, bytegleich);
+ohne Kopf rechnet der Lader mit Grund im eigenen Rechenweg.
 
 ⁴ Release-Anhang `model-qwen3.6-35b-a3b-bf16-uds7` (BF16 aus safetensors), seit 0.2.3 nativ über den Rechenweg ggml ohne
-Vorlage-GGUF: den GGUF-Kopf samt MTP-Schicht bildet der Lader aus den Begleitdateien des Modells; Experten von 33–34 Schichten im
-Arbeitsspeicher, 14 Fäden (logische Kerne − 4), MTP-Spekulation n 3. Ollama rechnet eine BF16-GGUF derselben Gewichte (aus dem
-UDS7-Modell geschrieben) ohne MTP-Schicht, also ohne Spekulation. Der Vorsprung kommt aus der MTP-Spekulation. Weg gegen Weg (UDS7
-mit `ggml_mtp=aus`) ist UDS7 auf Karte 0 unter der Fremdlast vom 14.12.2026 langsamer: 18,86 / 18,95 gegen 19,25 / 19,61 Token/s
-(98,0 % / 96,6 %); am 12.12.2026 ohne Fremdlast lag es knapp vorn, Karte 0 22,74 / 22,07 gegen 22,50 / 21,88 (+1,1 % / +0,9 %),
-Karte 1 22,64 / 22,34 gegen 21,70 / 21,51 (+4,4 % / +3,9 %). Mit Spekulation weicht Antwort 1 von 3 vom Lauf ohne ab, die anderen
-beiden sind gleich.
+Vorlage-GGUF: den GGUF-Kopf samt MTP-Schicht bildet der Lader aus den Begleitdateien des Modells; ein Teil der Experten liegt im
+Arbeitsspeicher, MTP-Spekulation n 3. Ollama rechnet eine BF16-GGUF derselben Gewichte (aus dem UDS7-Modell geschrieben) ohne
+MTP-Schicht, also ohne Spekulation. Der größte Teil des Vorsprungs kommt aus der MTP-Spekulation (Weg gegen Weg siehe oben).
+Die frühere Zeile für Karte 1 (PCIe 4.0 ×4, 12.12.2026, 0.2.3: 27,52 / 27,08 gegen 21,93 / 21,24 Token/s) steht unter
+[Belegte Messwerte](#belegte-messwerte); in der Reihe vom 19.12.2026 wurde nur Karte 0 gemessen.
 
-Messung 14.12.2026 (Karte 0, PCI 00000000:02:00.0) unter Fremdlast: auf der anderen Karte lief ein eigener Lauf, der 6,58–7,46 von
-18 Kernen belegte (System 41,5–49,7 % je Lastprobe vor und nach jedem Lauf); die absoluten Token/s sind darum nicht mit dem 12.12.
-vergleichbar, maßgeblich ist das Verhältnis innerhalb derselben Reihe. Höchstens 58 °C. Die Zeile Karte 1 stammt vom 12.12.2026
-(Karte 1 war am 14.12. belegt); ihre Speicherwerte sind aus den Rohbelegen jenes Laufs nachgetragen.
+Messung 19.12.2026 (Karte 0, PCI 00000000:02:00.0) unter Fremdlast: auf der anderen Karte lief ein eigener Lauf (dort
+15173–15589 MiB belegt), die CPU war je Lauf im Mittel zu 27,3–57,8 % ausgelastet. Die absoluten Token/s sind darum nicht mit
+früheren Reihen vergleichbar, maßgeblich ist das Verhältnis innerhalb derselben Reihe.
 
 `uds7modell` (Python-Paket und Befehl) legt Sprachmodelle verlustfrei im Format **UDS7** ab und lädt sie direkt aus diesen
 Archiven:
@@ -143,10 +119,34 @@ sind getrennt zu betrachten. Das Laden einschließlich Vorwärmen dauerte 15,4 b
 Entwurfstoken, Kontext 4096 und sechs Antworten mit bis zu 128 Token je Lauf.
 
 Am 17.12.2026 wurden die Ringvorgaben einmal automatisch und einmal explizit gewählt,
-jeweils in drei Läufen. Die [Tabelle](#geschwindigkeit) zeigt die Spannen. Die 25066 MiB
-vom 14.12.2026 betreffen ausschließlich den früher gemessenen Kopierweg. Die Last war
-unterschiedlich. Ein direkter Tempovorteil des Ringpuffers gegenüber Ollama ist damit offen.
+jeweils in drei Läufen: automatisch 76,73–82,88 Token/s, explizit 78,61–82,66 Token/s, der
+Release-Kandidat 0.2.5rc1 77,99–81,26 Token/s, Arbeitssatz jeweils 2413–2414 MiB. Am 19.12.2026
+lief der Ringpuffer direkt gegen Ollama (siehe [Tabelle](#geschwindigkeit)): 85,92 / 86,72 gegen
+44,85 / 54,39 Token/s bei einem Arbeitssatz von 2414 / 2417 MiB gegen 10244 / 10159 MiB.
+Ohne Ringpuffer ist der Lader schneller (96,68 / 98,00 Token/s), braucht aber 23101 / 23098 MiB.
 Beim Vergleich der Reihe vom 15.12.2026 mit der Vorversion stimmten vier von sechs Texten überein.
+
+## Bild und Audio (Vorschau)
+
+Neben Sprachmodellen legt der Konverter Bild- und Audiomodelle verlustfrei in UDS7 ab. Die Familien stehen in
+`bauarten.medien.FAMILIEN`: `sd1_ldm`, `vae_kl`, `vae_wan`, `clip_text`, `clip_vision`, `qwen_image`, `birefnet`, `phonon`,
+`oobleck_vae` und `whisper`. `uds7modell medien-info <ordner>` nennt Familie, Art, Komponenten mit Tensoren und Bytes sowie die
+Zählung; `uds7modell medien-info --bauarten` listet die Familien.
+
+- **Konvertieren:** am 13.12.2026 wurden 11 Quellen konvertiert, alle bitgleich zurückgelesen, alle Prüfakten bestanden:
+  Z-Image-Turbo-VAE und FLUX.2-klein-4B-VAE (`vae_kl`), Qwen-Image-2.1-VAE (`vae_wan`), CLIP-L (`clip_text`), BiRefNet
+  (`birefnet`), mmproj-F16 von Qwen3.6 (`clip_vision`), Qwen-Image-2.1 Q8_0 (`qwen_image`), phonon-40m-de als Ordner und als
+  Q8-GGUF (`phonon`), ACE-Step-1.5-VAE (`oobleck_vae`) und Whisper large-v3-turbo (`whisper`).
+- **Whisper auf dem eigenen Rechenweg ggml:** Whisper rechnet direkt aus UDS7 über den Host `uds7_ggml` (Fassung 19,
+  `nativ_ggml/uds7_medien.cpp`), ohne whisper.cpp. Gemessen nur auf der CPU mit `uds7modell medien-ggml-gegenprobe` gegen
+  transformers in float32: Kodierer relativ 1,61e-4, Logits eines festen Dekodiererschritts relativ 1,91e-5, beides unter der
+  Toleranz 1e-3 (relativ zum Betragsmaximum der Referenz); argmax 4/4 gleich, die gierige Folge (7 Token) gleich. Prüfsignal ist
+  ein selbst erzeugtes 5-s-Signal, keine Sprachaufnahme. Zeitmarken, Spracherkennung und Strahlsuche fehlen.
+- **Alle anderen Familien:** eigener Rechenweg offen. `uds7modell medien-gegenprobe` rechnet die Modelle einmal aus der Quelle und
+  einmal aus UDS7 mit diffusers bzw. transformers; bei Z-Image-Turbo-VAE, CLIP-L, ACE-Step-1.5-VAE und Whisper waren die Ausgaben
+  bitgleich. Das prüft die Ablage, nicht einen eigenen Rechenweg.
+- **Video:** keine eigene Bauart. Abgelegt wird nur ein Wan-artiger VAE mit 3D-Faltungen (`vae_wan`, geprüft am Qwen-Image-2.1-VAE).
+- **Ungeprüft:** Rechnen auf der Karte (CUDA, Vulkan), Tempo und Linux für alle Bild- und Audiomodelle.
 
 ## Systemanforderungen
 
@@ -222,6 +222,8 @@ Seiten.
 
 | Messung | Ergebnis |
 |---|---|
+| 0.3.0: Rechenweg ggml mit den Vorgaben (Host Fassung 19 mit `uds7_spec`), A/B gegen Ollama 0.40.23 in beiden Reihenfolgen auf Karte 0 am 19.12.2026, unter Fremdlast (auf der anderen Karte lief ein eigener Lauf), Ende-Token beidseitig gezählt | Qwen4-35B-A3B Q4_K_M 96,68 gegen 54,30 und 98,00 gegen 54,08 Token/s, mit Ringpuffer 85,92 gegen 44,85 und 86,72 gegen 54,39; Qwen3.6-35B-A3B UD-Q3_K_S 106,35 gegen 90,70 und 104,83 gegen 90,01; Qwen3.8-27B Q4_K_M 40,53 gegen 21,73 und 40,42 gegen 21,87; Qwen3.6-35B-A3B BF16 27,79 gegen 21,93 und 28,81 gegen 22,45 |
+| 0.3.0: Qwen3.6-35B-A3B BF16 Weg gegen Weg (`ggml_mtp=aus`), sonst wie oben | 23,51 gegen 22,44 und 23,66 gegen 22,50 Token/s (104,8 % / 105,1 %) |
 | 0.2.4: Rechenweg ggml mit den Vorgaben, A/B gegen Ollama 0.40.21 in beiden Reihenfolgen auf Karte 0 am 14.12.2026, unter Fremdlast (ein anderer Lauf belegte 6,58–7,46 von 18 Kernen), Ende-Token beidseitig gezählt | Qwen3.6-35B-A3B UD-Q3_K_S 103,93 gegen 83,87 und 102,66 gegen 84,00 Token/s; Qwen4-35B-A3B Q4_K_M 82,77 gegen 49,20 und 83,10 gegen 49,68; Qwen3.8-27B Q4_K_M 37,24 gegen 19,97 und 37,17 gegen 20,26; Qwen3.6-35B-A3B BF16 23,28 gegen 19,83 und 23,51 gegen 19,66 |
 | 0.2.4: Qwen3.6-35B-A3B BF16 Weg gegen Weg (`ggml_mtp=aus`), sonst wie oben | 18,86 gegen 19,25 und 18,95 gegen 19,61 Token/s (98,0 % / 96,6 %, langsamer als Ollama) |
 | 0.2.3: Rechenweg ggml mit den Vorgaben, A/B gegen Ollama 0.40.21 in beiden Reihenfolgen auf Karte 0, Mittel aller 6 Antworten, Ende-Token beidseitig gezählt | Qwen3.6-35B-A3B UD-Q3_K_S 101,14 gegen 84,75 und 100,79 gegen 85,78 Token/s; Qwen4-35B-A3B Q4_K_M (MTP n 1) 92,63 gegen 52,25 und 92,13 gegen 53,27; Qwen3.8-27B Q4_K_M (MTP n 3) 38,59 gegen 21,15 und 38,54 gegen 21,15; Qwen3.6-35B-A3B BF16 (MTP n 3) 27,43 gegen 21,95 und 27,53 gegen 22,17 |

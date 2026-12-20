@@ -69,7 +69,7 @@ def _lage(archiv: Path, mitglied: str) -> list[tuple[int, int, int, int]]:
         felder = (c.c_uint64 * 4)()
         aus = []
         for i in range(a.chunks(mitglied)):
-            assert int(a._lib.zenith_uds7_chunks_gespeichert_info(a.handle(), a.datei(mitglied), i, felder)) == 0
+            assert int(a._lib.udisco_uds7_chunks_gespeichert_info(a.handle(), a.datei(mitglied), i, felder)) == 0
             aus.append(tuple(int(x) for x in felder))
         return aus
     finally:
