@@ -1,6 +1,6 @@
 # uds7-model-loader
 
-**Vorschau 0.3.0** · [Vorherige Vorschau 0.2.4](https://github.com/mathiasprhinkel-svg/uds7-model-loader/releases/tag/v0.2.4). Schnittstellen, Ablageformat und Befehle können sich bis 1.0 noch ändern.
+**Release 0.3.0** · [Vorherige Fassung 0.2.4](https://github.com/mathiasprhinkel-svg/uds7-model-loader/releases/tag/v0.2.4). Schnittstellen, Ablageformat und Befehle können sich bis 1.0 noch ändern.
 
 ## Geschwindigkeit
 
