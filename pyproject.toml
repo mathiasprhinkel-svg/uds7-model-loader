@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "uds7modell"
-version = "0.3.0"
+version = "0.4.0"
 description = "Konverter und Lader für Sprachmodelle im UDS7-Format: BF16 verlustfrei (gchunk Lesezeit/BXF2), Experten über einen Pager, Rechenweg über llama.cpp"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -22,9 +22,9 @@ Repository = "https://github.com/mathiasprhinkel-svg/uds7-model-loader"
 
 [project.optional-dependencies]
 torch = ["torch>=2.4"]
-chat = ["tokenizers>=0.20", "jinja2>=3.1"]
+chat = ["tokenizers>=0.20,<1.0", "jinja2>=3.1"]
 messen = ["psutil>=5.9"]
-pruefen = ["pytest>=8", "tokenizers>=0.20", "jinja2>=3.1"]
+pruefen = ["pytest>=8", "tokenizers>=0.20,<1.0", "jinja2>=3.1"]
 
 [project.scripts]
 uds7modell = "uds7modell.cli:main"

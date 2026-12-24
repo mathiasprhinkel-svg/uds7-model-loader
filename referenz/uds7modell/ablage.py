@@ -31,7 +31,7 @@ from typing import Any, Self
 import numpy as np
 
 from uds7modell import nativ, quanten
-from uds7modell.fehler import Uds7ModellFehler
+from uds7modell.fehler import IntegrityError, Uds7ModellFehler
 from uds7modell.quellen import DTYPES
 
 SCHEMA = "uds7modell/2"
@@ -256,7 +256,8 @@ class Uds7Modell:
                 p = self.ordner / name
                 if not p.is_file() or p.stat().st_size != int(a["bytes"]):
                     self.close()
-                    raise Uds7ModellFehler(f"{name} fehlt oder hat nicht {a['bytes']} Bytes")
+                    raise (IntegrityError if p.is_file() else Uds7ModellFehler)(   # andere Länge: beschädigt
+                        f"{name} fehlt oder hat nicht {a['bytes']} Bytes")
 
     @property
     def name(self) -> str:

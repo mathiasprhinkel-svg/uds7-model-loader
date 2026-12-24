@@ -14,6 +14,10 @@ class QuellFehler(Uds7ModellFehler):
     """Quelle unvollständig, widersprüchlich oder nicht unterstützt."""
 
 
+class IntegrityError(Uds7ModellFehler):
+    """Ein Archiv des Modells ist beschädigt: eine Prüfsumme (Manifest, Chunk oder Mitglied) oder Länge stimmt nicht."""
+
+
 class TorchFehlt(Uds7ModellFehler, ImportError):
     """torch fehlt, der gewählte Weg braucht es (eigener Python-Rechenweg, Kartenwege über torch, Gegenproben); der Rechenweg ggml,
     Konverter und Prüfen laufen ohne (`uds7modell.torch_spaet`)."""
@@ -27,4 +31,4 @@ class TabellenFehler(Uds7ModellFehler):
         self.bits = int(bits)
 
 
-__all__ = ["BauartFehler", "QuellFehler", "TabellenFehler", "TorchFehlt", "Uds7ModellFehler"]
+__all__ = ["BauartFehler", "IntegrityError", "QuellFehler", "TabellenFehler", "TorchFehlt", "Uds7ModellFehler"]

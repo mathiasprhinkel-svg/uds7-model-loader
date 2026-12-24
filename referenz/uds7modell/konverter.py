@@ -35,7 +35,7 @@ import numpy as np
 from uds7modell import __version__, bauarten, nativ, quanten
 from uds7modell import ablage as A
 from uds7modell.fehler import Uds7ModellFehler
-from uds7modell.quellen import TensorEintrag, oeffnen, text_konfiguration
+from uds7modell.quellen import PlanQuelle, TensorEintrag, oeffnen, text_konfiguration
 
 SCHEMA_GEPRUEFT = "uds7modell.quelle_geprueft/1"
 #: Tensoren, die ggml nur über get_rows liest (Eingangsschicht,
@@ -347,6 +347,11 @@ def teil_bereiche(bytes_gesamt: int, teil: int, *, einheit: int = 1, ausrichtung
 #: Versuche der Ausrichtung je Teil (Füllgrößen in 64-KiB-Schritten)
 AUSRICHTUNG_VERSUCHE = 8
 
+#: Höchste Rohbytes eines roh (codec raw) abgelegten Mitglieds: das Stück des Hosts (uds7_ggml.cpp Modell::STUECK, 256 MiB). Der
+#: Schreiber legt ein rohes Mitglied als einen Chunk ab; darüber las der Host nur über den Rückfallpuffer (23.12.2026: Inkling-2-Mini
+#: Expertentensoren 382 MB, Gemma4 token_embd 825 MB). Größere rohe Tensoren gehen in Teile zu höchstens ROH_STUECK.
+ROH_STUECK = 256 << 20
+
 
 def roh_ausgerichtet_packen(pfad: Path, mitglied: str, daten: np.ndarray, ausrichtung: int = A.AUSRICHTUNG,
                             max_datei: int | None = None) -> tuple[int, dict[str, Any]]:
@@ -424,6 +429,12 @@ def _geteilt_schreiben(quelle: Any, n: str, ziel: Path, herkunft: dict[str, Any]
         eb = e.bytes // n_exp
         ablage = experten_ablage_urteil(e.bytes, gepackt, fehlgriff_zeiten(ziel / teile_[0]["archiv"], teile_[0]["mitglied"],
                                                                            roh[:teile_[0]["bytes"]], teile_[0]["bytes"] // eb), n_exp)
+    if ablage is not None and ablage["art"] == "roh_zusammenhaengend" and max(t["bytes"] for t in teile_) > ROH_STUECK:
+        # roh, aber Teile über dem Stück des Hosts: neu in Teile zu höchstens ROH_STUECK (Urteil neu über diese Teile)
+        for tl in teile_:
+            (ziel / tl["archiv"]).unlink()
+        del roh
+        return _geteilt_schreiben(quelle, n, ziel, herkunft, min(int(teil), ROH_STUECK), nr0, fortschritt, max_datei)
     if ablage is not None:
         ablage["packen_gepackt_s"] = round(sum(float(a["packen_s"]) for a in archive.values()), 3)
         if ablage["art"] == "roh_zusammenhaengend":
@@ -463,6 +474,7 @@ def _tensoren_schreiben(quelle: Any, namen: Sequence[str], ziel: Path, herkunft:
     geteilt = [n for n in namen if quelle.tensoren[n].bytes > teil]
     einzeln = [n for n in namen if (n in GET_ROWS_TENSOREN or ist_expertentensor(n)) and n not in geteilt]
     gruppen = _gruppen(quelle, [n for n in namen if n not in einzeln and n not in geteilt], min(A.GRUPPE, teil)) + [[n] for n in einzeln]
+    nachteilen: list[str] = []
     for nr, gruppe in enumerate(gruppen):
         name = f"tensoren-{nr:03d}.uds7"
         t0 = time.perf_counter()
@@ -494,6 +506,13 @@ def _tensoren_schreiben(quelle: Any, namen: Sequence[str], ziel: Path, herkunft:
                 ablage = experten_ablage_urteil(roh_bytes, groesse, fehlgriff_zeiten(ziel / name, A.TENSOR_PRAEFIX + gruppe[0],
                                                                                       roh_t, n_exp), n_exp)
             ablage["packen_gepackt_s"] = round(packen_s, 3)
+            if ablage["art"] == "roh_zusammenhaengend" and roh_bytes > ROH_STUECK:
+                # roh über dem Stück des Hosts: kein einzelner roher Chunk, sondern Teile zu höchstens ROH_STUECK (unten)
+                (ziel / name).unlink()
+                eintraege.pop()
+                nachteilen.append(gruppe[0])
+                del dateien
+                continue
             if ablage["art"] == "roh_zusammenhaengend":
                 t2 = time.perf_counter()
                 (ziel / name).unlink()
@@ -509,8 +528,8 @@ def _tensoren_schreiben(quelle: Any, namen: Sequence[str], ziel: Path, herkunft:
         if fortschritt is not None:
             fortschritt({"schritt": "tensoren", "archiv": name, **{k: archives[k] for k in ("bytes", "quote", "packen_s")}})
     nr = len(gruppen)
-    for n in geteilt:
-        eintrag, neu = _geteilt_schreiben(quelle, n, ziel, herkunft, teil, nr, fortschritt, max_datei)
+    for n, t in [(n, teil) for n in geteilt] + [(n, min(teil, ROH_STUECK)) for n in nachteilen]:
+        eintrag, neu = _geteilt_schreiben(quelle, n, ziel, herkunft, t, nr, fortschritt, max_datei)
         eintraege.append(eintrag)
         archive.update(neu)
         nr += len(neu)
@@ -572,6 +591,33 @@ def _konvertieren(quelle_pfad: Path | str, ziel: Path | str, *, name: str | None
         quelle.close()
 
 
+def aus_plan(kopf: Path | str, plan: Path | str, ziel: Path | str, *, lizenz: str, name: str | None = None,
+             begleit: dict[str, bytes] | None = None, schichten: Sequence[int] | None = None, experten_als_tensoren: bool = True,
+             pruefakte: bool = True, faeden: int | None = None, fortschritt: Callable[[dict[str, Any]], None] | None = None,
+             max_datei: int | None = None) -> dict[str, Any]:
+    """UDS7-Modell aus GGUF-Kopf und Host-Plan (`quellen.PlanQuelle`; etwa eine eigene Q-Fassung). Die Tensoren gehen bitgleich über
+    (Rundreise gegen die Planquelle); `experten_als_tensoren` (Vorgabe) legt jeden Expertentensor als Ganzes ab, damit der Rechenweg
+    ggml ihn als Abbild bzw. Ring nehmen kann. `begleit`: Tokenizer (`quellen.TOKENIZER_BEGLEIT`) und weitere Begleitdateien."""
+    max_datei = A.max_datei_pruefen(max_datei)
+    vorher = os.environ.get("UDISCO_UDS7_FAEDEN")
+    if faeden:
+        os.environ["UDISCO_UDS7_FAEDEN"] = str(int(faeden))
+    t0 = time.perf_counter()
+    nativ.bibliothek()
+    quelle = PlanQuelle(kopf, plan, begleit=begleit)
+    try:
+        return _aus_quelle(quelle, Path(ziel), t0=t0, name=name, lizenz=lizenz, repo=None, revision=None, pruefsummen=None,
+                           schichten=schichten, pruefakte=pruefakte, merker=None, fortschritt=fortschritt, max_datei=max_datei,
+                           experten_als_tensoren=experten_als_tensoren)
+    finally:
+        quelle.close()
+        if faeden:
+            if vorher is None:
+                os.environ.pop("UDISCO_UDS7_FAEDEN", None)
+            else:
+                os.environ["UDISCO_UDS7_FAEDEN"] = vorher
+
+
 #: Begleitdateien, die `begleit_aus` für eine GGUF-Quelle übernimmt (Tokenizer, Vorlage, Erzeugungsvorgaben, Lizenztext)
 BEGLEIT_FUER_GGUF = ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja", "generation_config.json", "LICENSE")
 
@@ -609,7 +655,7 @@ def begleit_pruefen(quelle: Any, ordner: Path | str) -> tuple[dict[str, bytes], 
 def _aus_quelle(quelle: Any, ziel: Path, *, t0: float, name: str | None, lizenz: str | None, repo: str | None, revision: str | None,
                 pruefsummen: Path | str | None, schichten: Sequence[int] | None, pruefakte: bool, merker: Path | str | None,
                 fortschritt: Callable[[dict[str, Any]], None] | None, begleit_aus: Path | str | None = None,
-                max_datei: int = A.MAX_DATEI_VORGABE) -> dict[str, Any]:
+                max_datei: int = A.MAX_DATEI_VORGABE, experten_als_tensoren: bool = False) -> dict[str, Any]:
     max_datei = A.max_datei_pruefen(max_datei)
     teil_bytes = A.teil_rohbytes(max_datei)
     q_res, z_res = quelle.pfad.resolve(), ziel.resolve()
@@ -620,6 +666,10 @@ def _aus_quelle(quelle: Any, ziel: Path, *, t0: float, name: str | None, lizenz:
     familie = quelle.familie
     modul = bauarten.holen(familie)
     experten = modul.experten_regel(quelle.konfiguration, quelle.tensoren) if modul is not None else {}
+    if experten_als_tensoren:
+        # Expertentensoren als ganze Tensoren (blk.<s>.ffn_*_exps.weight je ein Archiv, roh am Stück, wenn es sich nicht lohnt zu
+        # packen): für die Quellen Abbild und Ring des Rechenwegs ggml; ohne Expertenablage hat das Modell nur den Rechenweg ggml
+        experten = {}
     experten_namen = {v[r] for v in experten.values() for r in REGEL_ROLLEN if r in v}
     teil = None
     if schichten is not None:
@@ -679,8 +729,9 @@ def _aus_quelle(quelle: Any, ziel: Path, *, t0: float, name: str | None, lizenz:
                 "quelle": {"art": quelle.art, "pfad": str(quelle.pfad), **{k: herkunft[k] for k in (
                     "repo", "revision", "lizenz", "pruefsummen", "liste_sha256", "geprueft_gegen_liste", "dateien")}},
                 "lizenz": herkunft["lizenz"], "teil": teil,
-                "bauart": {"familie": familie, "lader": modul is not None and hasattr(modul, "Modell"),
-                           "rechenwege": list(bauarten.rechenwege(modul)), "art": bauarten.art(modul),
+                "bauart": {"familie": familie, "lader": modul is not None and hasattr(modul, "Modell") and not experten_als_tensoren,
+                           "rechenwege": ["ggml"] if experten_als_tensoren else list(bauarten.rechenwege(modul)),
+                           "experten_als_tensoren": bool(experten_als_tensoren), "art": bauarten.art(modul),
                            "medien": modul.beschreibung() if medien else None,
                            "konfiguration": quelle.konfiguration if quelle.art == "gguf" else None},
                 "begleit": begleit, "archive": archive, "tensoren": eintraege,
@@ -810,6 +861,24 @@ def beleg_lesen(ordner: Path | str) -> dict[str, Any]:
         return json.loads(a.lesen(A.BELEG).decode("utf-8"))
 
 
-__all__ = ["BEGLEIT_FUER_GGUF", "EXPERTEN_ENDUNG", "GET_ROWS_TENSOREN", "ROH_QUOTE_AB", "ablage_urteil", "begleit_pruefen", "beleg_lesen",
-           "dateien_zaehlen", "experten_ablage_urteil", "fehlgriff_zeiten", "gchunk_urteil", "herkunft_pruefen", "ist_expertentensor",
-           "konvertieren", "roh_ausgerichtet_packen", "rundreise_pruefen", "schicht_von", "teil_bereiche"]
+__all__ = [
+    "BEGLEIT_FUER_GGUF",
+    "EXPERTEN_ENDUNG",
+    "GET_ROWS_TENSOREN",
+    "ROH_QUOTE_AB",
+    "ablage_urteil",
+    "aus_plan",
+    "begleit_pruefen",
+    "beleg_lesen",
+    "dateien_zaehlen",
+    "experten_ablage_urteil",
+    "fehlgriff_zeiten",
+    "gchunk_urteil",
+    "herkunft_pruefen",
+    "ist_expertentensor",
+    "konvertieren",
+    "roh_ausgerichtet_packen",
+    "rundreise_pruefen",
+    "schicht_von",
+    "teil_bereiche",
+]

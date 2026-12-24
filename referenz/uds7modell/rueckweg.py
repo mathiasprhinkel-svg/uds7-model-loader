@@ -56,7 +56,7 @@ def gguf_aus_uds7(ordner: Path | str, ziel: Path | str) -> dict[str, Any]:
         if m.schichten_mit_experten():
             raise Uds7ModellFehler(f"Rückweg GGUF: {m.name} hat eine Expertenablage -- für geroutete Experten ist der Rückweg offen")
         name, groesse, sha_soll = _quelle(mf)
-        kopf, _ = ggml.kopf_laden(m)
+        kopf, _ = ggml.kopf_laden(m, kompat=False)   # bytegleich zur Quelle, ohne Kompatkorrekturen für llama.cpp
         tabelle, ab = ggml._kopf_lesen(io.BytesIO(kopf), groesse)
         if ab != len(kopf):
             raise Uds7ModellFehler(f"Rückweg GGUF: Kopf {len(kopf)} B, Datenteil ab {ab}")

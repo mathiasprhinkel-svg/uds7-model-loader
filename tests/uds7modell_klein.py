@@ -162,7 +162,7 @@ def _gguf_wert(w: Any) -> tuple[int, bytes]:
     if isinstance(w, str):
         return 8, _gguf_text(w)
     if isinstance(w, (list, tuple)):
-        typ = 8 if not w or isinstance(w[0], str) else 5   # leere Liste als Zeichenketten (tokenizer.ggml.merges, llama.cpp prüft den Typ)
+        typ = 8 if not w or isinstance(w[0], str) else 6 if isinstance(w[0], float) else 5   # leere Liste als Zeichenketten (llama.cpp prüft den Typ)
         return 9, struct.pack("<IQ", typ, len(w)) + b"".join(_gguf_wert(x)[1] for x in w)
     raise TypeError(type(w))
 

@@ -61,7 +61,7 @@ def test_quellen_stimmen() -> None:
     patch = (MODUL / "nativ_ggml" / "patches" / "llama-b13146-init-from-user-optional.patch").read_text(encoding="utf-8")
     assert "U7G_EXPORT int u7g_fassung() { return 19; }" in host and ggml.HOST_FASSUNG == 19
     for s in ("U7G_EXPORT void u7g_moe_cache_setzen(", "U7G_EXPORT int u7g_moe_cache_zaehler(", "schalter & 16",
-              "llama_moe_cache_get_stats", "cp.moe_cache_cpu_share = 0.0f;"):
+              "llama_moe_cache_get_stats", "cp.moe_cache_cpu_share = cache_bytes > 0 ? g_moe_cache_cpu_anteil.load() : 0.0f;"):
         assert s in host, s
     for s in ("+    LLAMA_API bool llama_moe_cache_get_stats(struct llama_context * ctx, uint64_t * out);",
               "+void llama_moe_cache::get_stats(uint64_t * out) {", "+bool llama_context::moe_cache_get_stats(uint64_t * out) {"):

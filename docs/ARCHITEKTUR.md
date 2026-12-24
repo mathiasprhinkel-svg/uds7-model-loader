@@ -193,7 +193,7 @@ Fremder Quelltext liegt nicht im Modul: llama.cpp (MIT) wird extern gebaut bzw. 
 |---|---|---|---|
 | `sd1_ldm` | bild | `model.diffusion_model.` + `first_stage_model.` + `cond_stage_model.` | nur Probe; die lokale `v1-5-pruned.safetensors` ist abgeschnitten (Kopf zeigt hinter das Dateiende), abgelehnt |
 | `vae_kl` | bild | `encoder.down_blocks.` + `decoder.up_blocks.` | Z-Image-Turbo-VAE, FLUX.2-klein-VAE |
-| `vae_wan` | bild | `encoder.downsamples.` + `decoder.upsamples.` | Qwen-Image-2.1-VAE |
+| `vae_wan` | video | `encoder.downsamples.` + `decoder.upsamples.` | Qwen-Image-2.1-VAE |
 | `clip_text` | bild | `text_model.encoder.layers.` + `text_model.embeddings.` (oder ohne `text_model.`) | CLIP-L |
 | `clip_vision` | bild | GGUF `clip`, `v.blk.` + `v.patch_embd.` | mmproj-F16 von Qwen3.6-35B-A3B |
 | `qwen_image` | bild | GGUF `qwen_image21`, `transformer_blocks.` + `img_in.` + `time_text_embed.` | Qwen-Image-2.1 Q8_0 |
@@ -202,7 +202,7 @@ Fremder Quelltext liegt nicht im Modul: llama.cpp (MIT) wird extern gebaut bzw. 
 | `oobleck_vae` | audio | `encoder.block.` + `decoder.block.` + `encoder.snake1.` | ACE-Step-1.5-VAE |
 | `whisper` | audio | `model.encoder.conv1.` + `model.decoder.embed_tokens.` bzw. `encoder.conv1.` + `decoder.token_embedding.` | echtes Modell (whisper-large-v3-turbo, HF-Namen); whisper.cpp-Namen nur Probe |
 
-Eine Medienbauart (`MedienBauart`) liefert Prüfung der Namen, keine Expertenablage und die Zählung je Komponente; sie hat keinen Antwort-Rechenweg des Laders (`RECHENWEGE` leer, `python_lader` lehnt mit Grund ab); einen eigenen ggml-Graphen nennt `eigener_weg` (bisher nur `whisper`). `medien.zustand` gibt den Zustand für das Rechenprogramm des Modells (diffusers, transformers, ComfyUI, ptts), wahlweise nur eine Komponente. `medien.gegenprobe` belegt die Gleichheit im Rechenprogramm: VAE dekodieren (diffusers) und CLIP-Text (transformers) aus Quelle und UDS7, Ausgabe bitgenau.
+Eine Medienbauart (`MedienBauart`) liefert Prüfung der Namen, keine Expertenablage und die Zählung je Komponente; sie hat keinen Antwort-Rechenweg des Laders (`RECHENWEGE` leer, `python_lader` lehnt mit Grund ab); einen eigenen ggml-Graphen nennt `eigener_weg` (`whisper`, `vae_kl`, `clip_text`, `oobleck_vae`, `vae_wan`). `medien.zustand` gibt den Zustand für das Rechenprogramm des Modells (diffusers, transformers, ComfyUI, ptts), wahlweise nur eine Komponente. `medien.gegenprobe` belegt die Gleichheit im Rechenprogramm: VAE dekodieren (diffusers) und CLIP-Text (transformers) aus Quelle und UDS7, Ausgabe bitgenau.
 
 Rechenweg ggml direkt aus UDS7 für Bild- und Audiomodelle: eigene Rechengraphen im Host
 `uds7_ggml` ab Fassung 19 (`nativ_ggml/uds7_medien.cpp`), kein whisper.cpp und kein stable-diffusion.cpp. Der Host bindet die
@@ -214,10 +214,23 @@ ggml-Reihenfolge, Bytes, Teile mit Archiv, Mitglied und Bytes). Gebaut für Whis
 mit Schritt 2, je GELU, Positionen, Pre-LN-Schichten, End-LayerNorm; K/V der Kreuzaufmerksamkeit aller Dekodiererschichten werden
 dabei vorgerechnet und bleiben im Gewichtspuffer) und Dekodierer (ganze Folge ab Stelle 0 mit kausaler Maske, Logits über die
 gebundene Token-Einbettung). Merkmale rechnet Python (`medien_ggml.log_mel`, numpy, wie `WhisperFeatureExtractor`). Der Graph wird je
-Aufruf neu gebaut, Rechenpuffer über `ggml_gallocr`. Mtmd (mmproj) liest weiter nur aus einem Dateipfad; die übrigen Familien sind
+Aufruf neu gebaut, Rechenpuffer über `ggml_gallocr`. Mtmd (mmproj) liest weiter nur aus einem Dateipfad; weitere Familien siehe unten, die übrigen sind
 offen (Plan in STATUS-UND-RELEASES.md). Nativ fehlt außerdem ein eigener Zustandsleser (C++) für den Python-Zustand; das Lesen selbst
 ist nativ (UDiSCo-Bibliothek). Laden schneller als die Quelle: kalt bei 4 von 5 gemessenen Modellen erreicht, warm nicht (Zahlen in
 STATUS-UND-RELEASES.md).
+
+Eigene Graphen weiterer Familien (19.12.2026, `nativ_ggml/uds7_medien_graphen.cpp`, Medienfassung 2, Python
+`medien_graphen`): `vae_kl` Dekodierer (post_quant_conv, Mittelblock mit Aufmerksamkeit, Hochstufen mit nearest-Upscale, GroupNorm und
+SiLU über `conv_2d_direct`), `clip_text` (Token- und Positionseinbettung, Pre-LN-Schichten mit kausaler Maske, quick_gelu oder gelu,
+End-LayerNorm) und `oobleck_vae` Dekodierer (Snake mit exp(alpha/beta), transponierte 1D-Faltung, Residualeinheiten mit Dilatation
+1/3/9; weight_norm wird beim Laden in einem Vorbereitungsgraphen zu `.weight` zusammengerechnet) und `vae_wan` Dekodierer mit den
+Originalnamen (Bilder einer Folge als Stapel der 2D-Faltung; kausale 3D-Faltung als Summe der Zeitabgriffe nach kt - 1 Nullbildern,
+gleich der bildweisen Rechnung von diffusers mit feat_cache; RMS-Norm über die Kanäle; zeitliches Hochstufen ab dem zweiten Bild über
+time_conv, Abkürzung DupUp3D der Residualfassung; clamp(-1, 1)) sowie `clip_vision` Bildkodierer Qwen3.5/3.6 (mmproj; Feldeinbettung
+als zwei Matrizen `weight`/`weight.1` für die beiden Zeitabgriffe, Positionstabelle bilinear mit align_corners, Pre-LN-Blöcke mit
+2D-RoPE und GELU-tanh, post_ln, je 2×2 Felder verbunden, Projektor mm.0/GELU/mm.2). Der Plan (`F` Familie, `P` Kennzahlen,
+`W` je Tensor) enthält nur die Tensoren des gerechneten Teils; der Rest bleibt im Archiv. Gerät über `geraet` (-1 CPU, sonst Karte),
+jeder Knoten wird vor dem Rechnen mit `ggml_backend_supports_op` geprüft. Weitere Familien sind offen (STATUS-UND-RELEASES.md).
 
 ## Bauart Qwen3.5-MoE
 
@@ -275,9 +288,17 @@ Bauart lehnt Experten-, Router- und Shared-Expert-Tensoren ab (MoE-Kopf in dicht
 dicht aktiv = gesamt, MoE aktiv = alles außer Experten + `expert_used_count` von `expert_count` Experten je Schicht; nichts wird
 nur abgelegt. Den Tokenizer nimmt der Rechenweg ggml aus den GGUF-Metadaten (`GgufTokenizer`).
 
-`qwen3vl` (Ollama qwen3-vl:8b) hat keine Bauart: der Blob trägt den Bildteil (459 Tensoren `v.*`) im selben Kopf, und
-`rope.dimension_sections`, das llama.cpp b13146 für `qwen3vl` verlangt (`get_key_or_arr(LLM_KV_ROPE_DIMENSION_SECTIONS, …, 4,
-true)`), fehlt in den Metadaten; der Wert steht nur in der config.json des Herstellers, die lokal nicht vorliegt.
+Bauart `qwen3vl` (Qwen3-VL dicht, nur der Sprachteil, `bauarten/qwen3vl.py`, seit 22.12.2026, unveröffentlicht): Rechenweg ggml nach
+llama.cpp b13146 `src/models/qwen3vl.cpp`. Der Ollama-Blob qwen3-vl:8b trägt den Bildteil (459 Tensoren `v.*`) im selben Kopf, und
+`rope.dimension_sections`, das llama.cpp verlangt (`get_key_or_arr(LLM_KV_ROPE_DIMENSION_SECTIONS, …, 4, true)`), fehlt in den
+Metadaten. Die Bauart prüft beides vor dem Schreiben; der Weg ist `gguf-auszug` (nur Text) mit
+`--schluessel qwen3vl.rope.dimension_sections=…` und Pflichtangabe `--schluessel-quelle` (Wert aus der config.json des Herstellers,
+`rope_scaling.mrope_section`, nie geraten). Der Bildteil wird ein eigenes mmproj (`mmproj-qwen3vl`, `mmproj.qwen3vl_aus_ollama`).
+
+Bauart `inkling2_loop` (Inkling-2-Mini mit Schleifenkern, `bauarten/inkling2_loop.py`, unveröffentlicht): nur Rechenweg ggml nach
+llama.cpp b13146 `src/models/inkling2-loop.cpp`. MoE ohne geteilten Experten (`ffn_gate_up_exps` fusioniert, `ffn_down_exps`,
+Router `ffn_gate_inp`); der Schleifenkern (`loop.start`, `loop.end`, `loop.count`, `loop.gate_rank`) wird gegen die Grenzen der
+Referenz geprüft, Cache-Plätze höchstens 512; kein MTP im Haupt-GGUF. Dazu die Blocktypen IQ4_NL und NVFP4.
 
 ## GGUF-Blöcke
 

@@ -86,8 +86,8 @@ def test_registriert_nur_rechenweg_ggml() -> None:
         assert bauarten.rechenwege(modul) == ("ggml",) and not hasattr(modul, "Modell") and bauarten.art(modul) == "sprache"
         with pytest.raises(BauartFehler, match="nur über den Rechenweg ggml"):
             bauarten.python_lader(fam)
-    # weiter fremde Familien bleiben ohne Lader (qwen3 dicht und qwen3vl haben keine Bauart)
-    for fremd in ("qwen3", "qwen3vl", "qwen2moe"):
+    # weiter fremde Familien bleiben ohne Lader (qwen3 dicht hat keine Bauart; qwen3vl seit C2 in test_uds7modell_qwen3vl.py)
+    for fremd in ("qwen3", "qwen2moe"):
         assert bauarten.holen(fremd) is None
         with pytest.raises(BauartFehler, match="ohne Lader"):
             bauarten.python_lader(fremd)

@@ -79,7 +79,8 @@ TEMPO_VORGABE: dict[str, Any] = {"ram_anteil": 0.4, "ram_hoechstens_gb": 24.0, "
                                  "ggml_abbild": None, "ggml_abbild_reserve_gb": None,
                                  "ggml_moe_cache": None, "ggml_moe_cache_reserve_mib": None, "ggml_moe_quelle": None,
                                  "ggml_gpu_schichten": None, "ggml_op_offload": None,
-                                 "ggml_vorlauf": None, "ggml_moe_vorwaermen": None}
+                                 "ggml_vorlauf": None, "ggml_moe_vorwaermen": None, "ggml_moe_cpu_anteil": None, "ggml_ubatch": None,
+                                 "ggml_promptweg": None, "ggml_prompt_wieder": None}
 #: ggml_mtp = Ordner eines UDS7-Modells nur mit der MTP-/NextN-Schicht (verlustfreie Spekulation, nur temperature 0), ggml_mtp_n =
 #: Entwurfslänge (Vorgabe ggml.MTP_N), ggml_mtp_ram = Experten der MTP-Schicht im RAM, ggml_spec = Pfad der Bibliothek uds7_spec
 #: ggml_mtp_breite = feste Stapelbreite jedes Prüfschritts (1 .. 1 + ggml_mtp_n; ggml rechnet je Breite mit anderen Kernen),
@@ -92,6 +93,24 @@ TEMPO_VORGABE: dict[str, Any] = {"ram_anteil": 0.4, "ram_hoechstens_gb": 24.0, "
 #:   ggml.MOE_CACHE_LINK_GBS und nur, wenn Experten im RAM liegen müssten, sonst aus; Grund im Ladestand moe_cache.wahl), "aus" aus, "frei" Größe nach freiem
 #:   Kartenspeicher minus ggml_moe_cache_reserve_mib (Vorgabe ggml.MOE_CACHE_RESERVE_MIB), sonst MiB; die Experten aller
 #:   Stammschichten liegen dann gepinnt im RAM, die Karte rechnet sie aus dem Cache und lädt Fehlgriffe nach (keine auf der CPU)
+#: ggml_moe_cpu_anteil = Anteil der Fehlgriffe des Expertencaches, den die CPU aus den Host-Experten rechnet statt sie hochzuladen
+#:   (upstream moe_cache_cpu_share, Host-Symbol u7g_moe_cache_cpu_anteil_setzen): None/"aus" = 0 (alle hochladen), sonst 0..1; nur mit
+#:   ggml_moe_cache, Fäden dann wie bei Experten im RAM; Ladestand moe_cache.cpu_anteil; gemessen 22.12.2026: verworfen beim Erzeugen (Qwen4,
+#:   langsamer als Anteil 0), bleibt als Schalter (ggml.moe_cpu_anteil_vorgabe)
+#: ggml_ubatch = Teilschritt des Prefills (n_ubatch, Host-Symbol u7g_ubatch_setzen): None = min(ggml_batch, 512), sonst 1..ggml_batch;
+#:   mit Experten im RAM und op_offload trägt ein größerer Teilschritt die Experten seltener über den Bus; Rechenpuffer und Reserve
+#:   wachsen mit; Ladestand ubatch; im Cache-Weg auf 16-GB-Karten ohne eigene Werte ggml_batch/ggml_ubatch 1024 und Reserve 2048
+#:   (ggml.cache_teilschritt_vorgaben, gemessen und mit rentabilitaet.abwaegen geprüft 22.12.2026; Ladestand cache_teilschritt)
+#:   ohne Expertencache, wenn das Modell auch mit 1024 ganz auf der Karte bleibt (cpu_moe 0), auf 16-GB-Karten ohne eigene Werte ggml_batch/ggml_ubatch/
+#:   ggml_cpu_moe/ggml_reserve_gb ggml_batch/ggml_ubatch 1024 (ggml.ganz_teilschritt_vorgaben, abwaegen rentabel 22.12.2026, Karte 1;
+#:   Ladestand ganz_teilschritt); MoE-Modelle, die nur mit 256 ganz passen: 256 (GANZ_TEILSCHRITT_KLEIN, gemessen 23.12.2026, Karte 0)
+#: ggml_promptweg = Weg je Prompt-Länge (Host-Symbol u7g_promptweg_setzen, Patch llama_set_moe_bypass): None/"aus" = aus, sonst n >= 2 --
+#:   Prompts mit 2 bis n-1 Token ohne Expertencache und op_offload (Experten im RAM auf der CPU); nur mit ggml_moe_cache; Ladestand
+#:   promptweg; Tempo UNVERIFIED (ggml.promptweg_vorgabe)
+#: ggml_prompt_wieder = gemeinsamen Prompt-Anfang mit dem vorigen Lauf im Speicher lassen (Host-Symbol u7g_prefill_wieder, llama_memory_seq_rm
+#:   wie llama-server mit cache_prompt): None/False/0/"aus" = jeder Prompt ganz neu (Vorgabe), "an" = übernehmen, wenn der Host es kann
+#:   (opt-in, Gleichheit noch nicht für alle Fälle belegt). Übernommen wird nur bis zur Teilschrittgrenze (darunter Grund 4); rekurrente
+#:   und hybride Speicher und ein fehlendes SWA-Fenster rechnen ganz neu (Grund im Ergebnis prompt_wieder); Ladestand prompt_wieder
 #: ggml_op_offload = Operationen mit Gewichten im RAM ab 32 Token je Stapel auf der Karte rechnen (llama op_offload, Host Fassung 18): None
 #:   aus, wenn Experten ohne Cache im RAM liegen und der Kartenbus unter ggml.MOE_CACHE_LINK_GBS bleibt, sonst Vorgabe von llama.cpp
 #: ggml_vorlauf = Token des Vorlaufs nach dem Laden (Prefill, baut den Graphen und berührt die Expertenseiten; Vorgabe
@@ -291,8 +310,11 @@ class ExpertenPager:
         alt = self._ram_gepackt.pop(k, None)
         if alt is not None:
             self._ram_gepackt_bytes -= alt[0].nbytes + alt[1].nbytes
-        self._ram_gepackt[k] = eintrag
-        self._ram_gepackt_bytes += eintrag[0].nbytes + eintrag[1].nbytes
+        # Ein einzelner zu grosser Experte darf den vorhandenen Cache nicht leeren.
+        groesse = eintrag[0].nbytes + eintrag[1].nbytes
+        if groesse <= self.ram_gepackt_grenze:
+            self._ram_gepackt[k] = eintrag
+            self._ram_gepackt_bytes += groesse
         while self._ram_gepackt_bytes > self.ram_gepackt_grenze and self._ram_gepackt:
             _, (b, z, _e) = self._ram_gepackt.popitem(last=False)
             self._ram_gepackt_bytes -= b.nbytes + z.nbytes
@@ -1064,6 +1086,21 @@ class Tokenizer:
         return None if i is None else int(i)
 
 
+def zusatz_tokenizer(modell: A.Uds7Modell) -> Any | None:
+    """Tokenizer eines optionalen internen Tokenizer-Moduls (Haken mit Rückfall): das Modul gehört nicht zum
+    öffentlichen Lader; fehlt es oder bringt das Modell seine Begleitdatei nicht mit, None."""
+    try:
+        from uds7modell import byte_bpe
+    except ImportError:
+        return None
+    return byte_bpe.tokenizer_fuer(modell)
+
+
+def tokenizer_fuer(modell: A.Uds7Modell) -> Any:
+    """Tokenizer des Modells: der eines optionalen Tokenizer-Moduls (`zusatz_tokenizer`), sonst `tokenizer.json` der Quelle."""
+    return zusatz_tokenizer(modell) or Tokenizer(modell)
+
+
 def _json_datei(modell: A.Uds7Modell, name: str) -> dict[str, Any]:
     roh = modell.datei(name)
     if roh is None:
@@ -1163,6 +1200,13 @@ def prompt_bauen(modell: A.Uds7Modell, nachrichten: Sequence[dict[str, Any]], op
     return _chatml(nachrichten), info
 
 
+def prompt_ids(tok: Any, prompt: str) -> list[int]:
+    """IDs eines ganzen Chat-Prompts: GGUF-Tokenizer mit BOS nach der Vokabel (`prompt_kodieren`, wie llama-server/Ollama);
+    Tokenizer der Quelle (tokenizer.json) ohne Zusatz, dort setzt die Chat-Vorlage `bos_token` selbst."""
+    kod = getattr(tok, "prompt_kodieren", None)
+    return list(kod(prompt)) if callable(kod) else list(tok.kodieren(prompt))
+
+
 def stop_ids(modell: A.Uds7Modell, tok: Tokenizer) -> set[int]:
     """Ende-Token: eos_token_id aus generation_config.json und config.json, eos_token der tokenizer_config, <|im_end|>, <|endoftext|>."""
     aus: set[int] = set()
@@ -1173,6 +1217,7 @@ def stop_ids(modell: A.Uds7Modell, tok: Tokenizer) -> set[int]:
     e = _gguf_md(modell).get("tokenizer.ggml.eos_token_id")
     if isinstance(e, int):
         aus.add(e)
+    aus.update(int(i) for i in getattr(tok, "ENDE", ()))   # Byte-BPE: NUL (gelerntes Ende) und EOS 256
     for t in (_tokentext(_json_datei(modell, "tokenizer_config.json").get("eos_token")), "<|im_end|>", "<|endoftext|>"):
         if t and (i := tok.id_von(t)) is not None:
             aus.add(i)
@@ -1354,7 +1399,7 @@ class GeladenesModell:
         optionen = dict(optionen or {})
         unbekannt = sorted(k for k in optionen if k not in OPTIONEN)
         prompt, info = prompt_bauen(self.modell, nachrichten, optionen)
-        ids = self.tok.kodieren(prompt)
+        ids = prompt_ids(self.tok, prompt)
         with self._sperre:                          # ein Zustand je Lauf, Läufe nacheinander
             vor = self.pager.schnappschuss()
             mitte: dict[str, Any] = {}
@@ -1399,9 +1444,9 @@ def rechenweg_waehlen(ordner: Path | str, t: dict[str, Any], geraet: Any) -> tup
     llama = t.get("ggml_ordner") or os.environ.get("UDS7_GGML_LLAMA")
     if not llama or not Path(llama).is_dir():
         return "eigen", "Rückfall eigen: Ordner von llama.cpp fehlt (Tempo ggml_ordner oder Umgebung UDS7_GGML_LLAMA)"
-    host = [k for k in ggml.host_kandidaten(t.get("ggml_host")) if k.is_file()]
+    host = [k for k in ggml.host_kandidaten(t.get("ggml_host"), llama) if k.is_file()]
     if not host:
-        return "eigen", "Rückfall eigen: Host uds7_ggml nicht gefunden (Tempo ggml_host, Umgebung UDS7_GGML_HOST, _nativ/ im Paket)"
+        return "eigen", "Rückfall eigen: Host uds7_ggml nicht gefunden (Tempo ggml_host, Umgebung UDS7_GGML_HOST, Ordner von llama.cpp, _nativ/ im Paket)"
     try:
         art, _ = ggml.geraet_lesen(str(geraet))
     except Uds7ModellFehler as f:
@@ -1560,7 +1605,7 @@ def laden(ordner: Path | str, *, geraet: Any = "cpu", tempo: dict[str, Any] | No
             pager.ram_gepackt_grenze = int(pager.ram_experten or 0) * pager.experte_bytes
             pager.ram_experten = 0
             pager._kern(geraet)                             # Starter, NVRTC und Kern jetzt prüfen, nicht erst beim ersten Experten
-        tok = Tokenizer(modell)
+        tok = tokenizer_fuer(modell)
     except BaseException:
         modell.close()
         raise
@@ -1615,6 +1660,8 @@ __all__ = [
     "rechenweg_waehlen",
     "stop_ids",
     "token_rate",
+    "tokenizer_fuer",
+    "zusatz_tokenizer",
     "verteilung_np",
     "zieher",
 ]

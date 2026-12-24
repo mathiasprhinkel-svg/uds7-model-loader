@@ -5,6 +5,7 @@
 | 1 | `llama-b13146-init-from-user-optional.patch` | Stellen 1–6, 7a und 8–10 (`src/`, `include/llama.h`) |
 | 2 | `ggml-b13146-cuda-graph-key-stapel.patch` | Schlüssel des CUDA-Graph-Speichers nach Stapelgröße (`ggml/src/ggml-cuda/ggml-cuda.cu`) |
 | 3 | `ggml-b13146-cache-fill-registriert.patch` | Stelle 7b (`ggml/src/ggml-cuda/internal-ops.cu`) |
+| 4 | `llama-b13146-moe-bypass.patch` | `llama_set_moe_bypass` für den Schalter `ggml_promptweg` (`ggml/src/ggml-backend.cpp`, `src/llama-context.{h,cpp}`) |
 
 Anwenden im unveränderten Quellordner von llama.cpp b13146 mit `git apply -p1 <patch>` in dieser Reihenfolge. Prüfsummen und Bau:
 [../README.md](../README.md). Lizenz: MIT wie llama.cpp.

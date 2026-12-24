@@ -52,3 +52,17 @@ def test_ungleiche_basis_wuerde_auffallen():
     md = benchmark.markdown(p)
     ref, oll = (z for z in md.splitlines() if z.startswith(("| ref |", "| ollama |")))
     assert ref.split("|")[5].strip() != oll.split("|")[5].strip()
+
+
+def test_fehlgeschlagener_warmlauf_bleibt_offen():
+    p = _protokoll()
+    for reihe in (p, p["vergleich"][0]):
+        antworten = reihe["antworten"]
+        antworten[1] = {"wiederholung": 1, "fehler": "Timeout"}
+        tb = benchmark.tempo_basen(antworten)
+        assert tb["erzeugen_alle"] == 10.0 and tb["prefill_alle"] == 100.0
+        assert tb["erzeugen_warm"] is None and tb["prefill_warm"] is None
+    zeilen = [z for z in benchmark.markdown(p).splitlines() if z.startswith(("| ref |", "| ollama |"))]
+    assert len(zeilen) == 2
+    for z in zeilen:
+        assert all(c.strip().endswith("/ –") for c in z.split("|")[5:7])

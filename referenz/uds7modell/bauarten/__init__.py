@@ -1,7 +1,7 @@
 """Bauart-Register: Familie aus config.json (`model_type` der text_config, ohne `_text`) -> Modul mit `experten_regel`, `Modell`.
 
 Eine Bauart ohne Eintrag lässt sich konvertieren und prüfen (alle Tensoren in den Tensorarchiven, kein Pager), aber nicht rechnen:
-der Lader meldet `BauartFehler` mit Grund. Eine Bauart mit `RECHENWEGE = ("ggml")` (qwen4exp; qwen3moe und qwen2 mit dem Gemeinsamen in `nur_ggml`) hat kein `Modell`: sie liefert dem
+der Lader meldet `BauartFehler` mit Grund. Eine Bauart mit `RECHENWEGE = ("ggml")` (qwen4exp; qwen3moe, qwen2, qwen3vl und inkling2_loop mit dem Gemeinsamen in `nur_ggml`) hat kein `Modell`: sie liefert dem
 Konverter Ablage und Zählung (`zaehlung(konfiguration, formen)`), gerechnet wird nur über den Rechenweg ggml. Eine neue Bauart braucht ein Modul hier mit `FAMILIE`, `experten_regel(konfiguration,
 tensoren) -> {schicht: {...}}` (oder leer) und `Modell(gewichte, geraet=, rechnen=)` mit `neuer_zustand()` und `vorwaerts(ids,
 zustand)`.
@@ -14,7 +14,7 @@ from __future__ import annotations
 from types import ModuleType
 from typing import Any
 
-from uds7modell.bauarten import medien, qwen2, qwen3moe, qwen4exp, qwen35, qwen35moe
+from uds7modell.bauarten import inkling2_loop, medien, qwen2, qwen3moe, qwen3vl, qwen4exp, qwen35, qwen35moe
 from uds7modell.fehler import BauartFehler
 
 #: Familie aus config.json bzw. GGUF `general.architecture` -> Modul
@@ -23,6 +23,8 @@ BAUARTEN: dict[str, Any] = {qwen35moe.FAMILIE: qwen35moe, qwen35moe.GGUF_FAMILIE
                              qwen4exp.FAMILIE: qwen4exp, qwen4exp.GGUF_FAMILIE: qwen4exp,
                              qwen3moe.FAMILIE: qwen3moe, qwen3moe.GGUF_FAMILIE: qwen3moe,
                              qwen2.FAMILIE: qwen2,
+                             inkling2_loop.FAMILIE: inkling2_loop,
+                             qwen3vl.FAMILIE: qwen3vl, qwen3vl.GGUF_FAMILIE: qwen3vl,
                              **medien.NACH_FAMILIE}
 
 

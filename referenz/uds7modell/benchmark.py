@@ -366,7 +366,10 @@ def tempo_basen(antworten: list[dict[str, Any]]) -> dict[str, float | None]:
     Wiederholung alle). Beide Zeilen der Vergleichstabelle rechnen hiermit (bis 11.12.2026 mittelte die Referenzzeile alle, die
     Ollama-Zeile nur die warmen -- ungleiche Basen, Befund qwen4-A/B: Ollama-Prefill 299,8 warm gegen 209,5 über alle)."""
     ant = [a for a in antworten if "fehler" not in a]
-    warm = [a for a in ant if a.get("wiederholung", 0) >= 1] or ant
+    # Nur bei einem Lauf ohne Wiederholung darf der Kaltwert als Ersatz dienen.
+    warm = [a for a in ant if a.get("wiederholung", 0) >= 1]
+    if not any(a.get("wiederholung", 0) >= 1 for a in antworten):
+        warm = ant
     return {"prefill_alle": _mittel([a.get("prefill_token_je_s") for a in ant]), "prefill_warm": _mittel([a.get("prefill_token_je_s") for a in warm]),
             "erzeugen_alle": _mittel([a.get("token_je_s") for a in ant]), "erzeugen_warm": _mittel([a.get("token_je_s") for a in warm])}
 
@@ -626,7 +629,7 @@ def markdown(p: dict[str, Any]) -> str:
                   f"{_mib((p['laden'].get('ram_spitze') or {}).get('privat_spitze_bytes'))} | Referenz | – |")
     for v in p.get("vergleich") or []:
         ant = [a for a in v["antworten"] if "fehler" not in a]
-        tv = tempo_basen(ant)
+        tv = tempo_basen(v["antworten"])
         last = [a["load_duration_ns"] / 1e9 for a in ant if a.get("load_duration_ns")]
         ab = [a["abweichung"] for a in ant if a.get("abweichung")]
         zeilen.append(f"| {v['modell']} | {_z(v.get('format'))} ({_z(v.get('quantisierung'))}) | {_gb(v.get('datei_bytes'))} | "
@@ -640,6 +643,8 @@ def markdown(p: dict[str, Any]) -> str:
                 "Trefferquote Karte | Trefferquote RAM | Dekodieren CPU s | Dekodieren Karte s | Dekodieren MB/s | Pager MB/s |"),
                "|---|---|---|---|---|---|---|---|---|---|---|"]
     for a in p.get("antworten") or []:
+        if "fehler" in a:
+            continue
         pa, jt = a["pager"]["antwort"], a["pager"]["je_token"]
         zeilen.append(f"| {a['prompt'][:40]} | {a['tokens_prompt']}+{a['tokens_antwort']} | {pa['experten_gelesen']} | "
                       f"{_z(jt.get('experten_gelesen'))} | {_z(jt.get('bytes_gepackt'))} | {_z(pa.get('trefferquote_karte'))} | "

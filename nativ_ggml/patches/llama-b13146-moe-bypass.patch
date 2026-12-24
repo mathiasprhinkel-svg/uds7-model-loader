@@ -1,0 +1,99 @@
+--- a/ggml/include/ggml-backend.h
++++ b/ggml/include/ggml-backend.h
+@@ -391,6 +391,9 @@
+     // Set a callback to be called for each resulting node during graph compute
+     GGML_API void                 ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched, ggml_backend_sched_eval_callback callback, void * user_data);
+ 
++    // Set op_offload (ops with weights in host memory computed on the device) for the next graph split
++    GGML_API void                 ggml_backend_sched_set_op_offload(ggml_backend_sched_t sched, bool op_offload);
++
+     // Set a callback to be called when the inputs weights of a split are being copied
+     GGML_API void                 ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backend_sched_copy_callback callback, void * user_data);
+ 
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -2653,6 +2653,11 @@
+     sched->callback_eval_user_data = user_data;
+ }
+ 
++void ggml_backend_sched_set_op_offload(ggml_backend_sched_t sched, bool op_offload) {
++    GGML_ASSERT(sched);
++    sched->op_offload = op_offload;
++}
++
+ void ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backend_sched_copy_callback callback, void * user_data) {
+     GGML_ASSERT(sched);
+     sched->callback_copy = callback;
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -553,6 +553,11 @@
+     // synchronizes the context; returns false (out untouched) if the context has no MoE cache
+     LLAMA_API bool llama_moe_cache_get_stats(struct llama_context * ctx, uint64_t * out);
+ 
++    // bypass the MoE cache and op_offload for the following llama_decode calls (e.g. short prompts: the experts in host
++    // memory are computed on the CPU instead of being read through the cache or uploaded); false restores the context
++    // parameters. A change invalidates the previous graphs. Returns false without a MoE cache [EXPERIMENTAL]
++    LLAMA_API bool llama_set_moe_bypass(struct llama_context * ctx, bool bypass);
++
+     // u7g (patch point 9): counters of the reader of the MoE cache since the context was created, out[11]: upload calls, pieces, bytes
+     // read, ns waiting for reads, ns waiting for slots, ns in the uploads, lookups of the host (copy), ns in them, then the threads, slots
+     // and piece size of the reader (0 without reader); synchronizes the context; false (out untouched) without MoE cache
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -291,6 +291,9 @@
+ 
+     // see llama_moe_cache_get_stats
+     bool moe_cache_get_stats(uint64_t * out);
++
++    // see llama_set_moe_bypass
++    bool set_moe_bypass(bool bypass);
+     bool moe_cache_get_reader_stats(uint64_t * out); // u7g (patch point 9)
+ 
+ private:
+@@ -467,6 +470,8 @@
+ 
+     llm_graph_result * gf_res_prev_active = nullptr;
+ 
++    bool moe_bypass = false; // see llama_set_moe_bypass
++
+     // host buffer for the model output (logits and embeddings)
+     ggml_backend_buffer_ptr buf_output;
+ 
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -3121,7 +3121,7 @@
+         /*.loras       =*/ loras.get(),
+         /*.mctx        =*/ mctx,
+         /*.cross       =*/ &cross,
+-        /*.moe_cache   =*/ moe_cache.get(),
++        /*.moe_cache   =*/ moe_bypass ? nullptr : moe_cache.get(),
+         /*.layer_inp_dev =*/ layer_inp_dev,
+         /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
+         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
+@@ -5164,6 +5164,26 @@
+     return true;
+ }
+ 
++bool llama_context::set_moe_bypass(bool bypass) {
++    if (!moe_cache) {
++        return false;
++    }
++    if (bypass != moe_bypass) {
++        moe_bypass = bypass;
++        ggml_backend_sched_set_op_offload(sched.get(), bypass ? false : cparams.op_offload);
++        // the graphs differ in the expert path and the split, so none of them may be reused
++        for (auto & res : gf_res_prev) {
++            res->reset();
++        }
++        gf_res_prev_active = nullptr;
++    }
++    return true;
++}
++
++bool llama_set_moe_bypass(llama_context * ctx, bool bypass) {
++    return ctx != nullptr && ctx->set_moe_bypass(bypass);
++}
++
+ bool llama_moe_cache_get_stats(llama_context * ctx, uint64_t * out) {
+     return ctx != nullptr && out != nullptr && ctx->moe_cache_get_stats(out);
+ }

@@ -114,7 +114,7 @@ def test_rechenweg_vorgabe_ggml_wenn_host_und_llama_da(tmp_path: Path, monkeypat
     llama.mkdir()
     host = tmp_path / "uds7_ggml.dll"
     monkeypatch.delenv("UDS7_GGML_LLAMA", raising=False)
-    monkeypatch.setattr(ggml, "host_kandidaten", lambda pfad=None: [host])
+    monkeypatch.setattr(ggml, "host_kandidaten", lambda pfad=None, ordner=None: [host])
 
     class M:
         manifest: ClassVar[dict] = {"begleit": {ggml.KOPF_BEGLEIT: {"mitglied": "x"}}}
@@ -239,3 +239,69 @@ def test_mtp_n_vorgabe_je_architektur() -> None:
     for falsch in (0, True, -1):
         with pytest.raises(Uds7ModellFehler):
             ggml.mtp_n_vorgabe(falsch, {})
+
+
+#: inkling-2-mini (Ablage inkling-2-mini-uds7, 23.12.2026): 24 Stammschichten, Schleife [6, 18) dreimal, 8 K/V-Köpfe zu 128
+INKLING_MD: dict[str, Any] = {
+    "general.architecture": "inkling2_loop", "inkling2_loop.block_count": 24, "inkling2_loop.embedding_length": 2304,
+    "inkling2_loop.attention.head_count": [24] * 24, "inkling2_loop.attention.head_count_kv": [8] * 24,
+    "inkling2_loop.attention.key_length": 128, "inkling2_loop.attention.value_length": 128,
+    "inkling2_loop.loop.start": 6, "inkling2_loop.loop.end": 18, "inkling2_loop.loop.count": 3}
+#: Kartentensoren (fest) und Expertenbytes je Schicht aus dem Manifest; frei auf Karte 1 (RTX 5060 Ti 16 GB) vor dem Laden
+_INKLING_FEST, _INKLING_FREI = 1_326_010_368, 15_908_995_072
+_INKLING_EXPS = [573_308_928] * 20 + [1_082_916_864] * 4   # Schichten 20-23 mit größerer Quantisierung
+
+
+def test_kontext_bedarf_zaehlt_schleifenplaetze() -> None:
+    # llama.cpp b13146 (inkling2-loop.cpp): n_slot = 24 + (3 - 1) × (18 - 6) = 48 Cache-Plätze, alle voll (full-size SWA cache)
+    assert ggml.kontext_bedarf(INKLING_MD, 12288) == 48 * 12288 * 8 * (128 + 128) * 2
+    ohne = {k: v for k, v in INKLING_MD.items() if ".loop." not in k}
+    assert ggml.kontext_bedarf(ohne, 12288) == 24 * 12288 * 8 * 256 * 2
+    assert ggml.kontext_bedarf({**INKLING_MD, "inkling2_loop.loop.count": 1}, 12288) == ggml.kontext_bedarf(ohne, 12288)
+
+
+def test_cpu_moe_inkling_mit_kontext_ohne_ueberlauf() -> None:
+    """Gemessen 23.12.2026 auf Karte 1 (num_ctx 12288, ubatch 128): cpu_moe 3 und 5 liefen in den geteilten Speicher (Spitze 16.292 bzw.
+    16.288 MiB, 3,2/3,4 Token/s), 6 passte knapp (15.998 MiB, 56,4), 7 sicher (15.450 MiB, 51,9). Ohne Kontext wählte die Vorgabe 3."""
+    g = {"rest.weight": _INKLING_FEST, **{f"blk.{s}.ffn_gate_up_exps.weight": b for s, b in enumerate(_INKLING_EXPS)}}
+    r = ggml.reserve_gb(ggml.BATCH, 128)
+    assert ggml.cpu_moe_waehlen(g, _INKLING_FREI, r) == 3   # alt: läuft über
+    n = ggml.cpu_moe_waehlen(g, _INKLING_FREI, r + ggml.kontext_bedarf(INKLING_MD, 12288) / 1e9)
+    assert n >= 6 and n == 7
+
+
+#: gemma4-12b (Ablage gemma4-12b-uds7, 23.12.2026): 48 Schichten, jede 6. voll (1 K/V-Kopf, 512), sonst SWA (8 Köpfe, 256, Fenster 1024)
+GEMMA4_MD: dict[str, Any] = {
+    "general.architecture": "gemma4", "gemma4.block_count": 48, "gemma4.attention.sliding_window": 1024,
+    "gemma4.attention.sliding_window_pattern": [(i % 6) != 5 for i in range(48)],
+    "gemma4.attention.head_count_kv": [1 if i % 6 == 5 else 8 for i in range(48)], "gemma4.attention.key_length": 512,
+    "gemma4.attention.value_length": 512, "gemma4.attention.key_length_swa": 256, "gemma4.attention.value_length_swa": 256}
+
+
+def test_kontext_bedarf_swa_voll_und_klein() -> None:
+    voll_swa = 40 * 12288 * 8 * 512 * 2
+    voll = 8 * 12288 * 1 * 1024 * 2
+    assert ggml.kontext_bedarf(GEMMA4_MD, 12288) == voll_swa + voll == 4032 * 2**20
+    # klein (llama-kv-cache-iswa.cpp b13146): GGML_PAD(min(n_ctx, n_swa + n_ubatch), 256) Zellen je SWA-Schicht
+    assert ggml.kontext_bedarf(GEMMA4_MD, 12288, swa_ubatch=128) == 40 * 1280 * 8 * 512 * 2 + voll == 592 * 2**20
+    assert ggml.kontext_bedarf(GEMMA4_MD, 12288, swa_ubatch=1024) == 40 * 2048 * 8 * 512 * 2 + voll
+    assert ggml.kontext_bedarf(GEMMA4_MD, 512, swa_ubatch=128) == ggml.kontext_bedarf(GEMMA4_MD, 512)   # Kontext unter dem Fenster
+    # Inkling mit Schleife: Plätze 24..47 übernehmen das Muster ihrer physischen Schicht (6..17)
+    md = {**INKLING_MD, "inkling2_loop.attention.sliding_window": 1024,
+          "inkling2_loop.attention.sliding_window_pattern": [(i % 6) != 5 for i in range(24)]}
+    assert ggml.kontext_bedarf(md, 12288) == ggml.kontext_bedarf(INKLING_MD, 12288) == 2304 * 2**20
+    n_voll = 4 + 4   # physisch 5, 11, 17, 23 und die Schleifenplätze für 11 und 17 je zweimal
+    assert ggml.kontext_bedarf(md, 12288, swa_ubatch=128) == (n_voll * 12288 + (48 - n_voll) * 1280) * 8 * 256 * 2
+
+
+def test_swa_ubatch_nur_mit_host_symbol() -> None:
+    class Alt:
+        pass
+
+    class Neu:
+        def u7g_swa_full_setzen(self, n: int) -> None: ...
+
+    assert ggml.swa_ubatch(Alt(), {}) is None   # älterer Host: voller SWA-Cache, voll gerechnet
+    assert ggml.swa_ubatch(Neu(), {}) == 128 == min(ggml.BATCH, 512)
+    assert ggml.swa_ubatch(Neu(), {"ggml_batch": 1024, "ggml_ubatch": 1024}) == 1024
+    assert ggml.swa_ubatch(Neu(), {"ggml_swa_full": True}) is None

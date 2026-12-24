@@ -1,6 +1,24 @@
 # Stand und Fassungen
 
-Fassung **0.3.0 (Vorschau)**; sie ist der Release-Kandidat 0.2.5rc1 mit unverändertem Programmcode (eine Fassung 0.2.5 erscheint nicht); vorher veröffentlicht **0.2.4**, **0.2.3**, **0.2.2**, **0.2.1**, **0.2.0** und **0.1.0** (je Vorschau), Lizenz Apache-2.0.
+Fassung **0.4.0**, veröffentlicht am 24.12.2026, Lizenz Apache-2.0.
+
+Vorher veröffentlicht: **0.3.0** (Release-Kandidat 0.2.5rc1 mit unverändertem Programmcode; eine Fassung 0.2.5 erscheint nicht), **0.2.4**, **0.2.3**, **0.2.2**, **0.2.1**, **0.2.0** und **0.1.0**.
+
+## Prüfstand für 0.4.0
+
+Am 24.12.2026 wurden Wheel und Quellpaket aus diesem Stand gebaut (`setuptools.build_meta`, ohne Download) und das Wheel ohne Netz in
+eine frische Umgebung installiert (Python 3.13, Windows 11; `pip install --no-index --no-deps`). `import uds7modell` meldet 0.4.0,
+`uds7modell --help` und `uds7modell bibliothek` (UDiSCo-Werkzeug 1.46.5) laufen. Alle Tests liefen mit ausgeblendeten GPUs
+(`CUDA_VISIBLE_DEVICES=-1`) gegen das installierte Wheel:
+
+| Prüfung | Ergebnis |
+|---|---|
+| `pytest tests` ohne Rechenbibliotheken | 616 bestanden, 152 übersprungen, 0 rot |
+| `pytest tests` mit den Bibliotheken aus dem Windows-Archiv dieses Releases (`UDS7_GGML_HOST`, `UDS7_GGML_LLAMA`) | 658 bestanden, 110 übersprungen, 0 rot |
+
+Übersprungen sind Tests, die eine CUDA-Karte, die Kartenbibliothek `udisco_karte`, `uds7_expertencache` oder ein echtes Modell brauchen,
+ohne Bibliotheken auch die Tests des Hosts. Die Messungen auf der Karte stehen unter [Geschwindigkeit](../README.md#geschwindigkeit). Nicht geprüft sind
+Karten der Reihen RTX 20 bis 40, ein Windows-Rechner ohne Visual Studio, Linux mit Karte und elf der vierzehn CPU-Varianten unter Linux.
 
 ## Prüfstand für 0.3.0
 
@@ -96,7 +114,8 @@ und pytest aus einer vorhandenen lokalen Umgebung, ohne Download), nur die nativ
 
 | Fassung | Inhalt |
 |---|---|
-| 0.3.0 | Vorschau (Release-Kandidat 0.2.5rc1): PyTorch optional (Zusatz `uds7modell[torch]`), Rechenweg ggml ohne PyTorch; Expertencache-Simulator als eigene native Bibliothek; Erzeugungsschritt als CUDA-Graph im eigenen Rechenweg; Ringpuffer für Qwen4 mit Vorwärmen und Cache-Reserve als Vorgabe (privater Speicher etwa halbiert); BF16-Zeilen im Host direkt umgeordnet; Quellpaket mit beiden nativen Projekten |
+| 0.4.0 | Fertige Bibliotheken für Windows (CPU und NVIDIA-Karte) und Linux (CPU) als Anhang; größere Schritte beim Einlesen langer Eingaben für MoE-Modelle auf 16-GB-Karten; klare Meldungen bei fehlender `uds7_spec` oder CUDA-Laufzeit; Bild-, Video- und Audiomodelle über eigene ggml-Graphen; neue Messreihe gegen Ollama 0.40.25 |
+| 0.3.0 | Release-Kandidat 0.2.5rc1: PyTorch optional (Zusatz `uds7modell[torch]`), Rechenweg ggml ohne PyTorch; Expertencache-Simulator als eigene native Bibliothek; Erzeugungsschritt als CUDA-Graph im eigenen Rechenweg; Ringpuffer für Qwen4 mit Vorwärmen und Cache-Reserve als Vorgabe (privater Speicher etwa halbiert); BF16-Zeilen im Host direkt umgeordnet; Quellpaket mit beiden nativen Projekten |
 | 0.2.4 | Vorschau: Geschwindigkeit mit VRAM- und RAM-Spitze je Weg, neu gemessen (BF16 ohne MTP langsamer als Ollama, ausdrücklich genannt); Bauarten Qwen3-MoE und Qwen2 über den Rechenweg ggml; Bild- und Audiomodelle ablegen; Whisper über einen eigenen Rechengraphen (Host Fassung 19) |
 | 0.2.3 | Vorschau: BF16 nativ über ggml ohne Vorlage-GGUF (Kopf aus den Begleitdateien, samt MTP-Schicht), Host Fassung 18; MTP-Spekulation auch für MoE (Entwurfslänge je Architektur); Vorgaben Fäden, Expertencache nach Kartenbus, `op_offload`, Vorlauf; Erzeugungsrate zählt das Ende-Token wie Ollama |
 | 0.2.2 | Vorschau: Bauart Qwen4 (`qwen4_moe`, GGUF `qwen4exp`) über den Rechenweg ggml, Rechenwege je Bauart im Manifest; Schichtteilung dichter Modelle (Host Fassung 17), Rechenweg ggml, MTP (dichte Modelle) und Fäden als Vorgabe; Geschwindigkeit als Tabelle |

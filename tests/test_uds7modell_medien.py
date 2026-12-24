@@ -13,7 +13,7 @@ import pytest
 import torch
 import uds7modell_klein as K
 from uds7modell import ablage as A
-from uds7modell import bauarten, konverter, medien, nativ, quanten
+from uds7modell import bauarten, konverter, medien, medien_graphen, nativ, quanten
 from uds7modell.bauarten import medien as MB
 from uds7modell.fehler import BauartFehler, QuellFehler, Uds7ModellFehler
 
@@ -61,13 +61,13 @@ def test_register_enthaelt_alle_medienfamilien() -> None:
         assert bauarten.holen(b.FAMILIE) is b
         if b.GGUF_FAMILIE:
             assert bauarten.holen(b.GGUF_FAMILIE) is b
-        assert bauarten.ist_medien(b) and bauarten.art(b) in ("bild", "audio")
+        assert bauarten.ist_medien(b) and bauarten.art(b) in ("bild", "audio", "video")
         assert bauarten.rechenwege(b) == ()
-        assert b.rechenweg_offen and (bool(b.eigener_weg) == (b.FAMILIE == "whisper"))
+        assert b.rechenweg_offen and (bool(b.eigener_weg) == (b.FAMILIE in ("whisper", *medien_graphen.GRAPHEN)))
         assert b.beschreibung()["rechenweg_ggml"].startswith("eigener Weg: " if b.eigener_weg else "offen: ")
     assert bauarten.art(bauarten.holen("qwen3_5_moe")) == "sprache"
     assert not bauarten.ist_medien(bauarten.holen("qwen3_5_moe"))
-    assert {b.ART for b in MB.FAMILIEN} == {"bild", "audio"}
+    assert {b.ART for b in MB.FAMILIEN} == {"bild", "audio", "video"}
 
 
 def test_sprach_rechenweg_fuer_medien_abgelehnt() -> None:

@@ -118,6 +118,14 @@ def parser() -> argparse.ArgumentParser:
     a.add_argument("--raw", action="store_true", help="Prompt ohne Chat-Vorlage")
     a.add_argument("--stop", action="append")
     _gen_argumente(a)
+    sv = u.add_parser("serve", help="Server mit der Ollama-Schnittstelle (/api/chat, /api/generate, /api/tags, /api/show, /api/ps, "
+                                     "/api/version, /v1/chat/completions) über die UDS7-Modelle der Ordner")
+    sv.add_argument("ordner", nargs="+", help="Modellordner oder Ordner mit Modellordnern")
+    sv.add_argument("--host", default="127.0.0.1", help="Adresse (Vorgabe nur der eigene Rechner)")
+    sv.add_argument("--port", type=int, default=11435, help="Port (Vorgabe 11435; 11434 bleibt Ollama)")
+    sv.add_argument("--max-geladen", type=int, default=1, help="höchstens so viele Modelle zugleich geladen")
+    sv.add_argument("--geraet", default="cpu", help="cpu oder cuda:N (Karte)")
+    sv.add_argument("--tempo", action="append", metavar="SCHLÜSSEL=WERT", help="Tempo-Vorgaben wie bei antworten")
     b = u.add_parser("benchmark", help="mehrachsige Messung mit Ollama-Vergleich")
     b.add_argument("ordner")
     b.add_argument("--aus", required=True, help="Ordner für das Messprotokoll (JSON + Markdown)")
@@ -144,6 +152,28 @@ def parser() -> argparse.ArgumentParser:
     x.add_argument("quelle")
     x.add_argument("ziel")
     x.add_argument("--herkunft", help="Herkunft (SHA-256 je Tensor) als JSON hierhin; Vorgabe <ziel ohne .gguf>.herkunft.json")
+    x.add_argument("--schluessel", action="append", default=[], metavar="NAME=a,b,c",
+                   help="fehlenden Listenschlüssel anlegen (ganze Zahlen, nie überschrieben), etwa qwen3vl.rope.dimension_sections; "
+                        "verlangt --schluessel-quelle")
+    x.add_argument("--schluessel-u32", action="append", default=[], metavar="NAME=n",
+                   help="fehlenden Einzelschlüssel als u32 anlegen (nie überschrieben), etwa qwen3vl.n_deepstack_layers=3; "
+                        "verlangt --schluessel-quelle")
+    x.add_argument("--schluessel-quelle", help="Herkunft der Werte aus --schluessel/--schluessel-u32 (etwa URL und SHA-256)")
+    ho = u.add_parser("holen", help="Modell wie 'ollama pull' aus einer Registry holen (SHA-256 je Blob), mit --uds7 danach als UDS7 "
+                                     "ablegen; ohne --freigabe kein Netzzugriff")
+    ho.add_argument("name", help="[schema://][host/][namespace/]modell[:tag], Vorgabe registry.ollama.ai/library/…:latest")
+    ho.add_argument("roh_ziel", help="leerer eigener Ordner für Manifest und Blobs")
+    ho.add_argument("--freigabe", help="Freigabe genau dieses Modells: der volle Name host/namespace/modell:tag (Vorgabe: keine)")
+    ho.add_argument("--uds7", help="danach die Modellschicht als UDS7 in diesen leeren Ordner konvertieren")
+    ho.add_argument("--rohdaten-entfernen", action="store_true", help="Blobs nur nach PASS mit bitgleicher Rundreise entfernen")
+    ho.add_argument("--unsicher", action="store_true", help="http erlauben (etwa eine lokale Registry)")
+    ho.add_argument("--untergrenze", type=int, help="frei nach dem Schreiben mindestens so viele Bytes (G: 50 GB, X: 20 GB vorgegeben)")
+    ho.add_argument("--d-freigegeben", action="store_true", help="Laufwerk D: nach Rückfrage freigegeben")
+    ho.add_argument("--herkunft", help="Herkunft als JSON hierhin; Vorgabe <roh_ziel>.herkunft.json")
+    m = u.add_parser("mmproj-qwen3vl", help="mmproj (llama.cpp mtmd, qwen3vl_merger) aus dem Bildteil eines Ollama-Abbilds qwen3vl")
+    m.add_argument("quelle")
+    m.add_argument("ziel")
+    m.add_argument("--herkunft", help="Herkunft (Umformung und SHA-256 je Tensor) als JSON hierhin; Vorgabe <ziel ohne .gguf>.herkunft.json")
     r = u.add_parser("gguf-export", help="Rückweg: die GGUF-Quelle eines Modells bytegleich aus UDS7 schreiben (SHA-256 gegen das Manifest)")
     r.add_argument("modell")
     r.add_argument("ziel")
@@ -166,16 +196,66 @@ def parser() -> argparse.ArgumentParser:
     mg.add_argument("--seed", type=int, default=0)
     mg.add_argument("--groesse", type=int, default=16, help="Kantenlänge der Latenten, Tokenzahl bzw. Latentlänge")
     mg.add_argument("--faeden", type=int, default=4)
-    mx = u.add_parser("medien-ggml-gegenprobe", help="Whisper aus UDS7 über den eigenen ggml-Rechenweg (Host Fassung 19) gegen transformers "
-                                                     "float32: Kodierer, Logits, gierige Folge (Exitcode 0 nur bei PASS aller Gewichtsarten)")
+    mx = u.add_parser("medien-ggml-gegenprobe", help="Bild-/Audiomodell aus UDS7 über den eigenen ggml-Rechenweg gegen transformers/diffusers "
+                                                     "float32: Whisper (Host Fassung 19) Kodierer, Logits, gierige Folge; vae_kl, clip_text, "
+                                                     "oobleck_vae, vae_wan (Medienfassung 2) Ausgabe und gestörter Graph als Negativfall (Exitcode 0 nur "
+                                                     "bei PASS)")
     mx.add_argument("ordner")
     mx.add_argument("--gewichte", action="append", choices=["f16", "f32"], help="mehrfach; Vorgabe beide")
     mx.add_argument("--seed", type=int, default=0)
-    mx.add_argument("--groesse", type=int, default=4, help="Tokenzahl des festen Dekodiererschritts")
+    mx.add_argument("--groesse", type=int, help="Whisper: Tokenzahl des festen Dekodiererschritts (4); sonst Kantenlänge der Latenten, "
+                                                "Tokenzahl bzw. Latentlänge (Vorgabe je Familie)")
     mx.add_argument("--faeden", type=int, default=4)
+    mx.add_argument("--bilder", type=int, default=1, help="vae_wan: Zahl der Latentbilder (Video), Vorgabe 1")
+    mx.add_argument("--geraet", type=int, default=-1, help="-1 CPU (Vorgabe), sonst Kartennummer (ggml-cuda im llama-Ordner; Whisper ab "
+                                                           "Medienfassung 3); die Referenz rechnet auf der CPU")
     mx.add_argument("--max-neu", type=int, default=24, help="höchstens so viele Token gierig")
     mx.add_argument("--host", help="Pfad des Hosts (sonst UDS7_GGML_HOST)")
     mx.add_argument("--llama", help="Ordner von llama.cpp/ggml (sonst UDS7_GGML_LLAMA)")
+    me = u.add_parser("medien-eingabe", help="Prüfeingabe eines Bild-/Video-/Audiomodells aus dem Seed als .npz für medien-tempo (CPU)")
+    me.add_argument("ordner")
+    me.add_argument("ziel", help="Zieldatei .npz")
+    me.add_argument("--seed", type=int, default=0)
+    me.add_argument("--groesse", type=int, help="wie medien-ggml-gegenprobe (Whisper: Tokenzahl des festen Schritts, Vorgabe 4)")
+    me.add_argument("--bilder", type=int, default=1, help="vae_wan: Zahl der Latentbilder")
+    mt = u.add_parser("medien-tempo", help="einen Rechenweg (ggml oder torch) eines Bild-/Video-/Audiomodells in diesem Prozess messen: "
+                                           "Laden, Aufwärmlauf, n Läufe, VRAM- und RAM-Spitze, Ausgabe .npz; Wache mit Zeit- und "
+                                           "VRAM-Grenze (Exitcode 3 Abbruch, 4 Karte nicht frei)")
+    mt.add_argument("ordner")
+    mt.add_argument("eingabe", help=".npz aus medien-eingabe")
+    mt.add_argument("ziel", help="Beleg .json (Ausgabe daneben als .npz)")
+    mt.add_argument("--weg", required=True, choices=["ggml", "torch"])
+    mt.add_argument("--geraet", type=int, default=-1, help="-1 CPU, sonst Kartennummer (ggml: GPU-Geräte von ggml; torch: cuda:N)")
+    mt.add_argument("--gewichte", default="f32", choices=["f16", "f32"], help="nur ggml")
+    mt.add_argument("--wiederholungen", type=int, default=5)
+    mt.add_argument("--faeden", type=int, default=8)
+    mt.add_argument("--stoerung", action="store_true", help="ggml: der absichtlich falsche Graph (Negativfall)")
+    mt.add_argument("--tf32", action="store_true", help="torch auf der Karte mit TF32 (Bezug der Karten-Regel)")
+    mt.add_argument("--zeitgrenze-s", type=float, default=600.0)
+    mt.add_argument("--vram-grenze-mib", type=float, default=6000.0, help="Spitze des eigenen Bedarfs; vorher so viel frei verlangt")
+    mt.add_argument("--nvml-karte", type=int, help="physische Kartennummer für NVML (Vorgabe: CUDA_VISIBLE_DEVICES bzw. --geraet)")
+    mt.add_argument("--host", help="Pfad des Hosts (sonst UDS7_GGML_HOST)")
+    mt.add_argument("--llama", help="Ordner von llama.cpp/ggml (sonst UDS7_GGML_LLAMA)")
+    mr = u.add_parser("medien-tempo-reihe", help="Messreihe auf einer Karte aus einem Plan (JSON): je Modell Eingabe, torch und ggml "
+                                                 "(f32, f16, gestört) je in einem eigenen Prozess mit Wache, Vergleich; Exitcode 0 nur "
+                                                 "bei PASS, 4 wenn die Karte nicht frei ist")
+    mr.add_argument("plan", help="JSON-Liste: name, ordner, optional groesse, bilder, seed, cpu_bezug")
+    mr.add_argument("ziel", help="Belegordner")
+    mr.add_argument("--karte", type=int, required=True, help="physische Kartennummer (PCI-Reihenfolge wie nvidia-smi)")
+    mr.add_argument("--wiederholungen", type=int, default=5)
+    mr.add_argument("--faeden", type=int, default=8)
+    mr.add_argument("--zeitgrenze-s", type=float, default=600.0, help="je Prozess")
+    mr.add_argument("--vram-grenze-mib", type=float, default=10000.0, help="je Prozess; vorher so viel frei verlangt")
+    mr.add_argument("--nur", action="append", help="nur diese Einträge (Name, mehrfach)")
+    mv = u.add_parser("medien-tempo-vergleich", help="Belege aus medien-tempo gegen den torch-Beleg: Abstand, Urteil je Probe (gestörter "
+                                                     "Graph muss außerhalb liegen), Tempo- und Speicherzahlen (Exitcode 0 nur bei PASS)")
+    mv.add_argument("bezug")
+    mv.add_argument("proben", nargs="+")
+    mb = u.add_parser("medien-tempo-bewerten", help="fertige Reihe (reihe.json) nach der geltenden Karten-Regel neu bewerten, ohne Messung "
+                                                    "(Exitcode 0 nur bei PASS)")
+    mb.add_argument("reihe", help="reihe.json aus medien-tempo-reihe")
+    mb.add_argument("--ziel", help="Ausgabe (Vorgabe: reihe-bewertet.json daneben)")
+    mv.add_argument("--karten-regel", action="store_true", help="Bezug torch mit TF32, Toleranz rel 5e-3 (Whisper: Logits, argmax gleich)")
     lv = u.add_parser("logits-vergleich", help="Probe gegen Bezug aus logits-lauf: PASS, OFFEN oder HALT, je Prompt auch GLEICHSTAND "
                                                        "(Exitcode 0 nur bei PASS)")
     lv.add_argument("bezug")
@@ -257,16 +337,73 @@ def main(argv: list[str] | None = None) -> int:
             _drucken(erg, a.json)
             return 0 if erg["urteil"] == "PASS" else 1
         elif a.befehl == "medien-ggml-gegenprobe":
-            from uds7modell import medien_ggml
+            from uds7modell import ablage, medien_ggml, medien_graphen
 
-            erg = medien_ggml.gegenprobe_whisper(a.ordner, gewichte=a.gewichte or medien_ggml.GEWICHTE, seed=a.seed, groesse=a.groesse,
-                                                 faeden=a.faeden, max_neu=a.max_neu, host=a.host, llama=a.llama)
+            with ablage.Uds7Modell(a.ordner) as m:
+                familie = (m.manifest.get("bauart") or {}).get("familie")
+            if familie in medien_graphen.GRAPHEN:
+                erg = medien_graphen.gegenprobe(a.ordner, gewichte=a.gewichte or medien_graphen.GEWICHTE, seed=a.seed, groesse=a.groesse,
+                                                faeden=a.faeden, geraet=a.geraet, host=a.host, llama=a.llama, bilder=a.bilder)
+                _drucken(erg, a.json)
+                return 0 if erg["urteil"] == "PASS" else 1
+            erg = medien_ggml.gegenprobe_whisper(a.ordner, gewichte=a.gewichte or medien_ggml.GEWICHTE, seed=a.seed,
+                                                 groesse=4 if a.groesse is None else a.groesse, faeden=a.faeden, max_neu=a.max_neu,
+                                                 geraet=a.geraet, host=a.host, llama=a.llama)
             _drucken(erg, a.json)
             return 0 if all(v["urteil"] == "PASS" for v in erg["je_gewichte"].values()) else 1
+        elif a.befehl == "medien-eingabe":
+            from uds7modell import medien_tempo
+
+            _drucken(medien_tempo.eingabe_schreiben(a.ordner, a.ziel, seed=a.seed, groesse=a.groesse, bilder=a.bilder), a.json)
+        elif a.befehl == "medien-tempo":
+            from uds7modell import medien_tempo
+
+            erg = medien_tempo.messen(a.ordner, a.eingabe, a.ziel, weg=a.weg, geraet=a.geraet, gewichte=a.gewichte,
+                                      wiederholungen=a.wiederholungen, faeden=a.faeden, stoerung=a.stoerung, host=a.host, llama=a.llama,
+                                      zeitgrenze_s=a.zeitgrenze_s, vram_grenze_mib=a.vram_grenze_mib, nvml_karte=a.nvml_karte,
+                                      tf32=a.tf32)
+            _drucken({k: erg[k] for k in ("familie", "weg", "geraet", "gewichte", "laden_s", "median_s", "min_s", "vram", "ram_spitze_mib",
+                                          "urteil")}, a.json)
+        elif a.befehl == "medien-tempo-reihe":
+            from uds7modell import medien_tempo
+
+            erg = medien_tempo.reihe(a.plan, a.ziel, karte=a.karte, wiederholungen=a.wiederholungen, faeden=a.faeden,
+                                     zeitgrenze_s=a.zeitgrenze_s, vram_grenze_mib=a.vram_grenze_mib, nur=a.nur)
+            _drucken({k: erg[k] for k in ("karte", "urteil", "abgebrochen", "start", "ende")}, a.json)
+            return 0 if erg["urteil"] == "PASS" else 4 if erg["abgebrochen"] else 1
+        elif a.befehl == "medien-tempo-bewerten":
+            from uds7modell import medien_tempo
+
+            erg = medien_tempo.reihe_neu_bewerten(a.reihe, a.ziel)
+            _drucken({"urteil": erg["urteil"], "eintraege": {x["name"]: (x.get("vergleich_karte") or {}).get("urteil", "kein Bezug")
+                                                            for x in erg["eintraege"]}}, a.json)
+            return 0 if erg["urteil"] == "PASS" else 1
+        elif a.befehl == "medien-tempo-vergleich":
+            from uds7modell import medien_tempo
+
+            erg = medien_tempo.vergleichen(a.bezug, a.proben, karten_regel=a.karten_regel)
+            _drucken(erg, a.json)
+            return 0 if erg["urteil"] == "PASS" else 1
         elif a.befehl == "pruefen":
             from uds7modell import konverter
 
             _drucken(konverter.rundreise_pruefen(a.ordner, a.quelle), a.json)
+        elif a.befehl == "serve":
+            from uds7modell import server
+
+            srv, gruende = server.starten(a.ordner, host=a.host, port=a.port, geraet=a.geraet, tempo=_tempo(a.tempo),
+                                          max_geladen=a.max_geladen)
+            for ordner, grund in gruende.items():
+                print(f"nicht angemeldet: {ordner}: {grund}", file=sys.stderr)
+            namen = [m.name for m in srv.register.liste()]
+            print(f"uds7modell serve: http://{a.host}:{srv.server_address[1]} -- {len(namen)} Modelle: {', '.join(namen) or 'keine'}",
+                  flush=True)
+            try:
+                srv.serve_forever()
+            except KeyboardInterrupt:
+                pass
+            finally:
+                srv.server_close()
         elif a.befehl == "antworten":
             from uds7modell import lader
 
@@ -280,9 +417,10 @@ def main(argv: list[str] | None = None) -> int:
                     erg = m.antworten(nachrichten, optionen=optionen, teilstueck=lambda t: print(t, end="", flush=True))
                     print()
                     z = erg["pager"]["antwort"]
-                    print(f"[{erg['tokens_prompt']} + {erg['tokens_antwort']} Token, {erg['prefill_token_je_s']} / {erg['token_je_s']} "
-                          f"Token/s, Experten gelesen {z['experten_gelesen']}, RAM-Treffer {z['ram_treffer']}, "
-                          f"Karten-Treffer {z['karte_treffer']}, Ende {erg['fertig_grund']}]", file=sys.stderr)
+                    # Rechenweg ggml: der Pager-Ersatz zählt nur, was er kennt (kein RAM-/Kartentreffer) -- fehlende Zähler als '-'
+                    print(f"[{erg['tokens_prompt']} + {erg['tokens_antwort']} Token, {erg.get('prefill_token_je_s')} / {erg.get('token_je_s')} "
+                          f"Token/s, Experten gelesen {z.get('experten_gelesen', '-')}, RAM-Treffer {z.get('ram_treffer', '-')}, "
+                          f"Karten-Treffer {z.get('karte_treffer', '-')}, Ende {erg['fertig_grund']}]", file=sys.stderr)
             finally:
                 m.close()
         elif a.befehl == "benchmark":
@@ -311,10 +449,61 @@ def main(argv: list[str] | None = None) -> int:
             herkunft = Path(a.herkunft) if a.herkunft else ziel.with_name(ziel.stem + ".herkunft.json")
             if herkunft.exists():
                 raise Uds7ModellFehler(f"Herkunft {herkunft} vorhanden")
-            erg = auszug.nur_text(a.quelle, ziel)
+            ergaenzen: dict[str, list[int] | int] = {}
+            for s in a.schluessel:
+                name, _, werte = s.partition("=")
+                try:
+                    zahlen = [int(x) for x in werte.split(",") if x.strip()]
+                except ValueError as f:
+                    raise Uds7ModellFehler(f"--schluessel {s!r}: ganze Zahlen erwartet") from f
+                if not name.strip() or not zahlen:
+                    raise Uds7ModellFehler(f"--schluessel {s!r}: NAME=a,b,c erwartet")
+                ergaenzen[name.strip()] = zahlen
+            for s in a.schluessel_u32:
+                name, _, wert = s.partition("=")
+                try:
+                    zahl = int(wert)
+                except ValueError as f:
+                    raise Uds7ModellFehler(f"--schluessel-u32 {s!r}: ganze Zahl erwartet") from f
+                if not name.strip() or name.strip() in ergaenzen:
+                    raise Uds7ModellFehler(f"--schluessel-u32 {s!r}: NAME=n erwartet, jeder Name einmal")
+                ergaenzen[name.strip()] = zahl
+            erg = auszug.nur_text(a.quelle, ziel, ergaenzen=ergaenzen, ergaenzen_quelle=a.schluessel_quelle)
             herkunft.write_text(json.dumps(erg, ensure_ascii=False, indent=1), encoding="utf-8")
             _drucken({"ziel": erg["ziel"], "herkunft": str(herkunft), "tensoren": len(erg["tensoren"]),
                       "weggelassen": len(erg["weggelassen"]), "schluessel_geaendert": erg["schluessel_geaendert"]}, a.json)
+        elif a.befehl == "holen":
+            from pathlib import Path
+
+            from uds7modell import ollama_holen
+
+            roh = Path(a.roh_ziel)
+            herkunft = Path(a.herkunft) if a.herkunft else roh.with_name(roh.name + ".herkunft.json")
+            if herkunft.exists():
+                raise Uds7ModellFehler(f"Herkunft {herkunft} vorhanden")
+            args = {"freigabe": a.freigabe, "unsicher": a.unsicher, "untergrenze": a.untergrenze, "d_freigegeben": a.d_freigegeben}
+            if a.uds7:
+                erg = ollama_holen.holen_und_ablegen(a.name, roh, a.uds7, rohdaten_entfernen=a.rohdaten_entfernen, **args)
+            else:
+                erg = ollama_holen.holen(a.name, roh, **args)
+            herkunft.write_text(json.dumps(erg, ensure_ascii=False, indent=1), encoding="utf-8")
+            _drucken({k: erg.get(k) for k in ("name", "manifest_sha256", "modell", "uds7", "rohdaten_entfernt")} | {"herkunft": str(herkunft)},
+                     a.json)
+            if a.uds7 and (erg.get("uds7") or {}).get("urteil") != "PASS":
+                return 1
+        elif a.befehl == "mmproj-qwen3vl":
+            from pathlib import Path
+
+            from uds7modell import mmproj
+
+            ziel = Path(a.ziel)
+            herkunft = Path(a.herkunft) if a.herkunft else ziel.with_name(ziel.stem + ".herkunft.json")
+            if herkunft.exists():
+                raise Uds7ModellFehler(f"Herkunft {herkunft} vorhanden")
+            erg = mmproj.qwen3vl_aus_ollama(a.quelle, ziel)
+            herkunft.write_text(json.dumps(erg, ensure_ascii=False, indent=1), encoding="utf-8")
+            _drucken({"ziel": erg["ziel"], "herkunft": str(herkunft), "tensoren": len(erg["tensoren"]),
+                      "sprachteil_braucht": erg["sprachteil_braucht"]}, a.json)
         elif a.befehl == "gguf-export":
             from uds7modell import rueckweg
 

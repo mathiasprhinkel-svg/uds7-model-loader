@@ -19,6 +19,14 @@
 #include <mutex>
 #include <string>
 #include <vector>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
 
 #if defined(_WIN32)
 #define U7S_EXPORT extern "C" __declspec(dllexport)
@@ -45,7 +53,19 @@ struct Spek {
     std::vector<int32_t> entwurf;   // Entwurfslänge je Prüfschritt des letzten Laufs
     int breite = 0;                 // > 0: jeder Prüfstapel hat genau so viele Zeilen (fehlende Entwürfe als Füllzeilen)
     bool bezug = false;             // true: Bezugslauf R_W -- keine Entwürfe, nur Zeile 0 zählt (Füllzeilen wie verworfen)
+    int promptweg = 0;              // > 0: Prompts mit 2 bis promptweg-1 Token ohne Expertencache (u7s_promptweg_setzen)
 };
+
+// llama_set_moe_bypass (Patch llama-b13146-moe-bypass) zur Laufzeit suchen: ohne Patch nullptr, uds7_spec lädt weiter
+using moe_bypass_fn = bool (*)(llama_context *, bool);
+static moe_bypass_fn moe_bypass_suchen() {
+#ifdef _WIN32
+    HMODULE m = GetModuleHandleA("llama.dll");
+    return m ? reinterpret_cast<moe_bypass_fn>(reinterpret_cast<void *>(GetProcAddress(m, "llama_set_moe_bypass"))) : nullptr;
+#else
+    return reinterpret_cast<moe_bypass_fn>(dlsym(RTLD_DEFAULT, "llama_set_moe_bypass"));
+#endif
+}
 
 static int argmax(const float * z, int n) {
     int best = 0;
@@ -64,6 +84,16 @@ static double jetzt() {
 }
 
 U7S_EXPORT int u7s_fassung() { return 2; }
+
+// Weg je Prompt-Länge (ohne neue Fassung, Abfrage über das Symbol): Prompts mit 2 bis n-1 Token ohne Expertencache und
+// op_offload; 0 = aus. Rückgabe 0, -1 ohne Handle, -2 ohne llama_set_moe_bypass im geladenen llama.cpp
+U7S_EXPORT int u7s_promptweg_setzen(int64_t h, int n) {
+    auto * s = reinterpret_cast<Spek *>(h);
+    if (!s) return -1;
+    if (n > 0 && !moe_bypass_suchen()) return -2;
+    s->promptweg = n > 0 ? n : 0;
+    return 0;
+}
 
 U7S_EXPORT const char * u7s_fehler() {
     std::lock_guard<std::mutex> l(g_sperre);
@@ -192,6 +222,9 @@ U7S_EXPORT int u7s_erzeugen(int64_t h, const int32_t * prompt, int n, int grenze
         s->entwurf.clear();
         const double t0 = jetzt();
         const int n_batch = int(llama_n_batch(s->ctx_tgt));
+        const moe_bypass_fn umgehen = s->promptweg > 0 && n - 1 > 1 && n - 1 < s->promptweg ? moe_bypass_suchen() : nullptr;
+        struct Zurueck { moe_bypass_fn f; llama_context * c; ~Zurueck() { if (f) f(c, false); } } zurueck{umgehen, s->ctx_tgt};
+        if (umgehen) umgehen(s->ctx_tgt, true);
         // Prompt ohne letztes Token, stückweise je n_batch, jedes Stück auch an den Entwerfer
         for (int ab = 0; ab < n - 1; ab += n_batch) {
             const int bis = std::min(n - 1, ab + n_batch);
@@ -205,6 +238,10 @@ U7S_EXPORT int u7s_erzeugen(int64_t h, const int32_t * prompt, int n, int grenze
                 fehler_setzen("Prompt: common_speculative_process");
                 return -3;
             }
+        }
+        if (umgehen) {   // ab hier (Erzeugen) wieder mit Expertencache
+            umgehen(s->ctx_tgt, false);
+            zurueck.f = nullptr;
         }
         const double t_prompt = jetzt() - t0;
         llama_token id_last = prompt[n - 1];

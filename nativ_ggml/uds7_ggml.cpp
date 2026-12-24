@@ -33,6 +33,15 @@
 //     u7g_op_offload_setzen(an) vor dem Kontext: op_offload (-1 Vorgabe, 0 aus, 1 an)
 //   Fassung 19 (Medienmodelle): eigene Rechengraphen auf ggml für Bild-/Audiomodelle in
 //     uds7_medien.cpp, Gewichte direkt aus UDS7 (u7g_whisper_laden/_kodieren/_dekodieren/_freigeben); kein llama.cpp-Modell
+//   ohne neue Fassung (Abfrage über das Symbol): u7g_moe_cache_cpu_anteil_setzen(anteil) vor dem Kontext -- Fehlgriffe des
+//     Expertencaches zum Anteil auf der CPU rechnen statt hochladen (moe_cache_cpu_share); u7g_moe_cache_cpu_anteil() liest ihn
+//   ohne neue Fassung (Abfrage über das Symbol): u7g_ubatch_setzen(n) vor dem Kontext -- Teilschritt n_ubatch des Prefills
+//     (0 = Vorgabe min(n_batch, 512), sonst min(n, n_batch)); u7g_ubatch() liest den gesetzten Wert
+//   ohne neue Fassung (Abfrage über das Symbol): u7g_promptweg_setzen(n) vor dem Kontext -- Prompts mit 2 bis n-1 Token
+//     rechnen ohne Expertencache und ohne op_offload (Experten im RAM auf der CPU), ab n und beim Erzeugen wie bisher;
+//     0 = aus (Vorgabe). Braucht den Patch llama_set_moe_bypass und einen Kontext mit Expertencache; u7g_promptweg() liest ihn
+//   ohne neue Fassung (Abfrage über das Symbol): u7g_swa_full_setzen(n) vor dem Kontext -- swa_full des K/V-Caches (-1 Vorgabe von
+//     llama.cpp: voller SWA-Cache, 0 klein wie llama-server/Ollama: n_swa + n_ubatch Zellen je SWA-Schicht, 1 voll); u7g_swa_full() liest ihn
 #include <memory>
 #include <algorithm>
 #include <atomic>
@@ -46,6 +55,7 @@
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -115,6 +125,10 @@ struct Llama {
     decltype(&llama_get_logits_ith) get_logits_ith = nullptr;
     decltype(&llama_get_memory) get_memory = nullptr;
     decltype(&llama_memory_clear) memory_clear = nullptr;
+    // gemeinsamer Prompt-Anfang (u7g_prefill_wieder, 23.12.2026): optional, fehlen sie, rechnet der Host den Prompt ganz neu
+    decltype(&llama_memory_seq_rm) memory_seq_rm = nullptr;
+    decltype(&llama_memory_seq_pos_min) memory_seq_pos_min = nullptr;
+    decltype(&llama_model_n_swa) model_n_swa = nullptr;
     decltype(&llama_model_n_layer) model_n_layer = nullptr;
     decltype(&llama_log_set) log_set = nullptr;
     decltype(&gguf_init_from_buffer) gguf_from_buffer = nullptr;
@@ -133,6 +147,8 @@ struct Llama {
     decltype(&ggml_backend_cpu_buffer_from_ptr) cpu_buffer_from_ptr = nullptr;
     // C (Fassung 10, optional): Zähler des Expertencaches der Karte (sechste Patchstelle llama_moe_cache_get_stats)
     bool (*moe_cache_get_stats)(llama_context *, uint64_t *) = nullptr;
+    // Weg je Prompt-Länge (optional, Patch llama_set_moe_bypass): Expertencache und op_offload je llama_decode umgehen
+    bool (*set_moe_bypass)(llama_context *, bool) = nullptr;
     // C2c (Fassung 13, optional): Zähler des Lesers (neunte Patchstelle llama_moe_cache_get_reader_stats)
     bool (*moe_cache_get_reader_stats)(llama_context *, uint64_t *) = nullptr;
     // Fassung 14 (optional): Op-Bezeichnung für die Zeitmessung (ggml-base)
@@ -178,8 +194,133 @@ struct Udisco {
     int64_t (*groesse)(int64_t, int64_t, int64_t) = nullptr;
     int (*chunk_lesen)(int64_t, int64_t, int64_t, void *, size_t, uint64_t *) = nullptr;
     int (*gespeichert_info)(int64_t, int64_t, int64_t, uint64_t *) = nullptr;           // P2: Lage roher Chunks in der Datei
+    // 20.12.2026, Mitgliedssumme nebenher (ältere Bibliothek ohne diese Aufrufe: mitglied_lesen wie bisher)
+    int (*mitglied_sha256)(int64_t, int64_t, char *) = nullptr;
+    int (*sha256_hex)(const unsigned char *, uint64_t, char *) = nullptr;
+    void * (*sha256_neu)() = nullptr;
+    int (*sha256_weiter)(void *, const unsigned char *, uint64_t) = nullptr;
+    int (*sha256_ende)(void *, char *) = nullptr;
+    int (*roh_bereich)(int64_t, int64_t, uint64_t, void *, uint64_t) = nullptr;         // ein roher Chunk = ganzes Mitglied, ungeprüft
+    bool verteilt() const {
+        return anzahl && groesse && chunk_lesen && gespeichert_info && mitglied_sha256 && sha256_hex && sha256_neu && sha256_weiter && sha256_ende;
+    }
 };
 static Udisco U;
+
+// Prüfer: rechnet die SHA-256 ganzer Mitglieder auf mehreren Fäden, während schon weitergelesen wird. Das Laden gilt erst als gelungen,
+// wenn alle Summen stimmen (warten_alle). Die Summe je Chunk ersetzt sie nicht: ein falsches, gültig neu gesiegeltes Manifest
+// (Chunks vertauscht, weggelassen, doppelt) fällt nur hier auf. Der Speicher eines Auftrags muss bis warten(id) bestehen.
+struct Pruefer {
+    struct Auftrag { uint64_t id; const uint8_t * p; uint64_t n; std::string soll, wo; };
+    std::mutex m;
+    std::condition_variable cv, cv_fertig;
+    std::vector<Auftrag> reihe;        // FIFO ab kopf
+    size_t kopf = 0;
+    std::vector<uint64_t> offen;       // Nummern wartend oder in Arbeit
+    uint64_t naechste = 1;
+    std::vector<std::thread> faeden;
+    bool ende = false;
+    std::string fehler;                // erster Befund (kleinste Nummer)
+    uint64_t fehler_id = ~uint64_t(0);
+    void starten(int f) {
+        for (int k = 0; k < std::max(1, f); ++k) {
+            try {
+                faeden.emplace_back([this]() { arbeiten(); });
+            } catch (const std::system_error &) {
+                break;                 // ohne Faden rechnet geben() selbst
+            }
+        }
+    }
+    void rechnen(const Auftrag & a) {
+        char ist[65] = {0};
+        const int r = U.sha256_hex(a.p, a.n, ist);
+        std::lock_guard<std::mutex> l(m);
+        if ((r != 0 || a.soll != ist) && a.id < fehler_id) {
+            fehler_id = a.id;
+            fehler = a.wo + " beschädigt (SHA-256 des Mitglieds stimmt nicht)";
+        }
+        offen.erase(std::find(offen.begin(), offen.end(), a.id));
+        cv_fertig.notify_all();
+    }
+    void arbeiten() {
+        for (;;) {
+            Auftrag a;
+            {
+                std::unique_lock<std::mutex> l(m);
+                cv.wait(l, [this]() { return ende || kopf < reihe.size(); });
+                if (kopf >= reihe.size()) return;
+                a = std::move(reihe[kopf++]);
+                if (kopf == reihe.size()) {
+                    reihe.clear();
+                    kopf = 0;
+                }
+            }
+            rechnen(a);
+        }
+    }
+    uint64_t geben(const uint8_t * p, uint64_t n, const char * soll, const std::string & wo) {
+        Auftrag a{0, p, n, soll, wo};
+        {
+            std::lock_guard<std::mutex> l(m);
+            a.id = naechste++;
+            offen.push_back(a.id);
+            if (!faeden.empty()) {
+                const uint64_t id = a.id;
+                reihe.push_back(std::move(a));
+                cv.notify_one();
+                return id;
+            }
+        }
+        rechnen(a);
+        return a.id;
+    }
+    void warten(uint64_t id) {         // 0 = kein Auftrag
+        if (id == 0) return;
+        std::unique_lock<std::mutex> l(m);
+        cv_fertig.wait(l, [&]() { return std::find(offen.begin(), offen.end(), id) == offen.end(); });
+    }
+    bool warten_alle(std::string & grund) {
+        std::unique_lock<std::mutex> l(m);
+        cv_fertig.wait(l, [this]() { return offen.empty(); });
+        if (fehler.empty()) return true;
+        grund = fehler;
+        return false;
+    }
+    void beenden() {
+        {
+            std::lock_guard<std::mutex> l(m);
+            ende = true;
+        }
+        cv.notify_all();
+        for (auto & x : faeden) x.join();
+        faeden.clear();
+    }
+    ~Pruefer() { beenden(); }
+};
+
+// Summe eines Mitglieds, das in Stücken über den Doppelpuffer geht (Kartentensoren über STUECK): je Stück weiter(), am Ende enden()
+struct Stromsumme {
+    void * stand = nullptr;
+    char soll[65] = {0};
+    bool beginnen(int64_t h, int64_t nr) {   // false: Bibliothek oder Archiv ohne Summe, dann wie bisher nur je Chunk geprüft
+        if (!U.verteilt() || U.mitglied_sha256(h, nr, soll) != 0) return false;
+        stand = U.sha256_neu();
+        return stand != nullptr;
+    }
+    void weiter(const uint8_t * p, uint64_t n) {
+        if (stand) U.sha256_weiter(stand, p, n);
+    }
+    bool enden() {                      // true: stimmt oder war nicht begonnen
+        if (!stand) return true;
+        char ist[65] = {0};
+        const int r = U.sha256_ende(stand, ist);
+        stand = nullptr;
+        return r == 0 && std::memcmp(ist, soll, 64) == 0;
+    }
+    ~Stromsumme() {
+        if (stand) U.sha256_ende(stand, nullptr);
+    }
+};
 
 // Schließer: verdrängte Archivgriffe schließt ein Hintergrundfaden (UnmapViewOfFile/munmap einer berührten Abbildung dauert);
 // warten() am Ende des Ladens, danach ist kein Griff mehr offen
@@ -229,28 +370,143 @@ struct Schliesser {
     ~Schliesser() { beenden(); }
 };
 
+// 20.12.2026: die Chunks [c0, c1) eines Mitglieds an ihre Versaetze in ziel lesen, verteilt auf `faeden` Faeden (vorher
+// nacheinander in einem Faden). Jeder Chunk wird wie bisher von der Bibliothek gegen seine SHA-256 geprueft; der Leser des Griffs ist
+// nur lesend und von mehreren Faeden nutzbar (so liest ihn auch udisco_uds7_chunks_mitglieder_lesen). Rueckgabe false mit Grund.
+static bool chunks_verteilt_lesen(int faeden, int64_t h, int64_t nr, int64_t c0, int64_t c1, uint8_t * ziel, uint64_t soll,
+                                  const std::string & wo, std::string & grund, std::atomic<bool> * defekt) {
+    constexpr size_t GRUPPE = 8;   // 8 Chunks (bei 256 KiB 2 MiB) je Griff in die Arbeitsliste
+    std::vector<uint64_t> lage(size_t(c1 - c0) + 1, 0);
+    for (int64_t c = c0; c < c1; ++c) {
+        const int64_t g = U.groesse(h, nr, c);
+        if (g <= 0) {
+            grund = wo + ": Chunk " + std::to_string(c) + " mit Größe " + std::to_string(g);
+            return false;
+        }
+        lage[size_t(c - c0) + 1] = lage[size_t(c - c0)] + uint64_t(g);
+    }
+    if (lage.back() != soll) {
+        grund = wo + ": Stück mit " + std::to_string(lage.back()) + " statt " + std::to_string(soll) + " Bytes";
+        if (defekt) *defekt = true;
+        return false;
+    }
+    const size_t n = lage.size() - 1;
+    std::atomic<size_t> naechster{0};
+    std::mutex sperre;
+    size_t erster = n;   // der kleinste fehlerhafte Chunk, damit die Meldung nicht von der Reihenfolge der Faeden abhaengt
+    int rc_erster = 0;
+    auto arbeit = [&]() {
+        for (size_t a = naechster.fetch_add(GRUPPE); a < n; a = naechster.fetch_add(GRUPPE)) {
+            for (size_t i = a; i < std::min(n, a + GRUPPE); ++i) {
+                uint64_t aus = 0;
+                int r = U.chunk_lesen(h, nr, c0 + int64_t(i), ziel + lage[i], size_t(lage[i + 1] - lage[i]), &aus);
+                if (r == 0 && aus != lage[i + 1] - lage[i]) r = -2;
+                if (r != 0) {
+                    std::lock_guard<std::mutex> l(sperre);
+                    if (i < erster) {
+                        erster = i;
+                        rc_erster = r;
+                    }
+                    return;   // die uebrigen Faeden lesen ihre Gruppen zu Ende, das Stueck gilt danach als nicht lesbar
+                }
+            }
+        }
+    };
+    const size_t f = std::min<size_t>(size_t(std::max(1, faeden)), (n + GRUPPE - 1) / GRUPPE);
+    std::vector<std::thread> helfer;
+    for (size_t k = 1; k < f; ++k) {
+        try {
+            helfer.emplace_back(arbeit);
+        } catch (const std::system_error &) {   // kein weiterer Faden: mit den vorhandenen weiter
+            break;
+        }
+    }
+    arbeit();
+    for (auto & x : helfer) x.join();
+    if (erster < n) {
+        grund = wo + " Chunk " + std::to_string(c0 + int64_t(erster)) + (rc_erster == -2 ? " beschädigt (" : " nicht lesbar (") +
+                std::to_string(rc_erster) + ")";
+        if (defekt && rc_erster == -2) *defekt = true;
+        return false;
+    }
+    return true;
+}
+
+// Mitglied aus einem rohen Chunk in Stücken zu 4 MiB kopieren (ungeprüft, die Summe rechnet danach der Prüfer)
+static bool roh_verteilt_lesen(int faeden, int64_t h, int64_t nr, uint8_t * ziel, uint64_t n) {
+    constexpr uint64_t TEIL = uint64_t(4) << 20;
+    std::atomic<uint64_t> naechster{0};
+    std::atomic<bool> gut{true};
+    auto arbeit = [&]() {
+        for (uint64_t a = naechster.fetch_add(TEIL); a < n && gut; a = naechster.fetch_add(TEIL)) {
+            if (U.roh_bereich(h, nr, a, ziel + a, std::min(TEIL, n - a)) != 0) gut = false;
+        }
+    };
+    const uint64_t f = std::min<uint64_t>(uint64_t(std::max(1, faeden)), (n + TEIL - 1) / TEIL);
+    std::vector<std::thread> helfer;
+    for (uint64_t k = 1; k < f; ++k) {
+        try {
+            helfer.emplace_back(arbeit);
+        } catch (const std::system_error &) {
+            break;
+        }
+    }
+    arbeit();
+    for (auto & x : helfer) x.join();
+    return gut;
+}
+
 // Ein Leser je Faden: je Archivpfad ein eigener Handle (die Bibliothek erwartet einen Handle je Faden)
 struct Leser {
     // höchstens GRENZE Archive offen (zuletzt benutzte zuerst): die Tensoren kommen schichtweise, ein offenes Archiv hält seine
     // Abbildung im Arbeitssatz; alle offen ließ den Arbeitssatz beim Laden auf die Modellgröße steigen
     static constexpr size_t GRENZE = 1;
+    static constexpr size_t ROH_AB = size_t(8) << 20;
     std::unordered_map<std::string, int64_t> handles;
     std::vector<std::string> reihe;   // zuletzt benutzt hinten
     Schliesser * schliesser = nullptr; // gesetzt: verdrängte Griffe im Hintergrund schließen
+    int faeden = 1;                    // Fäden für die Chunks eines Mitglieds (leser_haupt: die Lesefäden des Modells)
+    Pruefer * pruefer = nullptr;       // gesetzt (leser_haupt): Mitgliedssumme nebenher, wenn der Aufrufer auf die Nummer warten kann
+    std::atomic<bool> * defekt = nullptr; // gesetzt: Archiv beschädigt (nicht: fehlt, zu groß, kein Speicher)
     ~Leser() { schliessen(); }
     void schliessen() {
         for (auto & kv : handles) U.schliessen(kv.second);
         handles.clear();
         reihe.clear();
     }
-    int lesen(const std::string & archiv, const std::string & mitglied, uint8_t * ziel, size_t n, std::string & grund) {
+    // `id` gesetzt: der Aufrufer hält `ziel` bis pruefer->warten(*id); dann chunkweise auf `faeden` Fäden, die SHA-256 des Mitglieds
+    // rechnet der Prüfer nebenher (*id = 0: schon geprüft). Ohne `id` ist das Mitglied bei Rückkehr vollständig geprüft.
+    int lesen(const std::string & archiv, const std::string & mitglied, uint8_t * ziel, size_t n, std::string & grund, uint64_t * id = nullptr) {
+        if (id) *id = 0;
         int64_t h = 0, nr = 0;
         if (griff(archiv, mitglied, h, nr, grund) != 0) return -1;
+        uint64_t info[4] = {0, 0, 0, 0};
+        char soll[65] = {0};
+        const int64_t k = id && pruefer && U.verteilt() ? U.anzahl(h, nr) : 0;
+        if (k > 1 && U.gespeichert_info(h, nr, 0, info) == 0 && U.mitglied_sha256(h, nr, soll) == 0) {
+            const std::string wo = archiv + ": " + mitglied;
+            if (!chunks_verteilt_lesen(faeden, h, nr, 0, k, ziel, n, wo, grund, defekt)) return -1;
+            *id = pruefer->geben(ziel, n, soll, wo);
+            return 0;
+        }
+        // Ein einziger roher Chunk (Expertentensoren, 100 MiB und mehr): in Stücken kopieren, seine Summe ist die des Mitglieds und
+        // kommt vom Prüfer. -4: anders abgelegt, dann wie bisher
+        if (k == 1 && U.roh_bereich && n >= ROH_AB && U.groesse(h, nr, 0) == int64_t(n) && U.mitglied_sha256(h, nr, soll) == 0 &&
+            U.roh_bereich(h, nr, 0, ziel, 1) == 0) {
+            const std::string wo = archiv + ": " + mitglied;
+            if (!roh_verteilt_lesen(faeden, h, nr, ziel, n)) {
+                grund = wo + " nicht lesbar";
+                return -1;
+            }
+            *id = pruefer->geben(ziel, n, soll, wo);
+            return 0;
+        }
         uint64_t geschrieben = 0;
         int r = U.mitglied_lesen(h, nr, ziel, n, &geschrieben);
         if (r != 0 || geschrieben != n) {
             grund = archiv + ": " + mitglied + (r == -2 ? " beschädigt" : r == -5 ? " größer als erwartet" : " nicht lesbar") + " (" +
                     std::to_string(r) + ", " + std::to_string(geschrieben) + " von " + std::to_string(n) + " Bytes)";
+            if (defekt && r == -2) *defekt = true;
             return -1;
         }
         return 0;
@@ -271,6 +527,7 @@ struct Leser {
             int64_t h = U.oeffnen(archiv.c_str(), archiv.size(), ~uint64_t(0));
             if (h <= 0) {
                 grund = archiv + ": nicht lesbar (" + std::to_string(h) + ")";
+                if (defekt && h == -2) *defekt = true;
                 return -1;
             }
             it = handles.emplace(archiv, h).first;
@@ -817,6 +1074,35 @@ struct Modell {
     // Der Schließer steht vor den Lesern: er wird nach ihnen zerstört und schließt, was noch in der Warteschlange liegt
     Schliesser schliesser;
     Leser leser_haupt;
+    Pruefer pruefer;
+    std::atomic<bool> defekt{false};
+    // Ring über den 2 * STUECK Bytes des Doppelpuffers für Kartentensoren bis STUECK: jeder Platz bleibt belegt, bis seine Summe
+    // gerechnet ist; so laufen mehrere Summen zugleich, ohne zusätzlichen Speicher
+    struct Ringplatz { size_t von, bis; uint64_t id; };
+    std::vector<Ringplatz> ring;
+    size_t ring_pos = 0;
+    uint8_t * ring_platz(size_t n) {
+        if (ring_pos + n > 2 * STUECK) ring_pos = 0;
+        const size_t von = ring_pos, bis = von + n;
+        for (size_t i = 0; i < ring.size();) {
+            if (ring[i].von < bis && von < ring[i].bis) {
+                pruefer.warten(ring[i].id);
+                ring.erase(ring.begin() + std::ptrdiff_t(i));
+            } else {
+                ++i;
+            }
+        }
+        ring_pos = (bis + 4095) & ~size_t(4095);
+        return stueck[0] + von;
+    }
+    void ring_belegt(const uint8_t * p, size_t n, uint64_t id) {
+        if (id) ring.push_back({size_t(p - stueck[0]), size_t(p - stueck[0]) + n, id});
+    }
+    void ring_leeren() {                // vor jeder anderen Nutzung des Doppelpuffers
+        for (const auto & r : ring) pruefer.warten(r.id);
+        ring.clear();
+        ring_pos = 0;
+    }
     std::vector<std::unique_ptr<Leser>> leser_faeden;
 };
 
@@ -972,6 +1258,59 @@ static void * user_ptr(const char * name, size_t nbytes, ggml_backend_buffer_t *
 
 // P1 (11.12.2026): zwei gepinnte Stücke für Kartentensoren, angelegt beim ersten Kartentensor über den Host-Puffertyp der Karte;
 // ohne gepinnten Puffertyp ein gewöhnlicher Rückfallpuffer derselben Größe
+// 23.12.2026 (Inkling-2-Mini, Ablage mit Expertentensoren als ein roher Chunk von 382 MB): ein Chunk über Modell::STUECK passt in
+// keines der beiden gepinnten Stücke. Dann liest der Aufrufer das Mitglied ganz über den Rückfallpuffer (`puffer`). Dessen Größe
+// darf nie einer bloß behaupteten Angabe folgen (Notstopp 22.12. mit 86 GB): die Chunkgrößen müssen genau `soll` ergeben
+// (Tensorgröße aus dem Plan) und durch wirklich gespeicherte Bytes gedeckt sein -- dieselbe Schranke wie uds7::vorab_hoechstens
+// (include/udisco/uds7_stufen.hpp): höchstens das 256-Fache der gespeicherten Bytes, mindestens 16 MiB. Rückgabe false mit Grund.
+static uint64_t vorab_hoechstens(uint64_t behauptet, uint64_t gespeichert) {
+    const uint64_t decke = gespeichert > (UINT64_MAX >> 8U) ? UINT64_MAX : gespeichert * 256U;
+    const uint64_t mindestens = uint64_t(16) << 20U;
+    const uint64_t h = decke > mindestens ? decke : mindestens;
+    return behauptet < h ? behauptet : h;
+}
+
+static bool uebergross_pruefen(int64_t h, int64_t nr, int64_t c_n, uint64_t soll, const std::string & wo, bool & gross,
+                               std::string & grund, std::atomic<bool> * defekt, uint64_t stueck = Modell::STUECK) {
+    gross = false;
+    uint64_t summe = 0, gespeichert = 0;
+    for (int64_t c = 0; c < c_n; ++c) {
+        const int64_t g = U.groesse(h, nr, c);
+        if (g <= 0) {
+            grund = wo + ": Chunk " + std::to_string(c) + " mit Größe " + std::to_string(g);
+            return false;
+        }
+        if (uint64_t(g) > stueck) gross = true;
+        summe += uint64_t(g);
+        if (summe > soll) break;   // schon zu groß: nicht weiter zählen
+    }
+    if (!gross) return true;
+    if (summe != soll) {
+        grund = wo + ": Chunks ergeben mindestens " + std::to_string(summe) + " Bytes, der Plan nennt " + std::to_string(soll);
+        if (defekt) *defekt = true;
+        return false;
+    }
+    if (!U.gespeichert_info) {
+        grund = wo + ": Chunk größer als ein Stück, die Bibliothek nennt die gespeicherten Bytes nicht";
+        return false;
+    }
+    for (int64_t c = 0; c < c_n; ++c) {
+        uint64_t f[4] = {0, 0, 0, 0};
+        if (U.gespeichert_info(h, nr, c, f) != 0) {
+            grund = wo + ": Chunk " + std::to_string(c) + " ohne Angabe der gespeicherten Bytes";
+            return false;
+        }
+        gespeichert += f[1];
+    }
+    if (vorab_hoechstens(soll, gespeichert) != soll) {
+        grund = wo + ": " + std::to_string(soll) + " Bytes behauptet, nur " + std::to_string(gespeichert) +
+                " gespeichert -- über der Vorabschranke, kein Puffer angelegt";
+        if (defekt) *defekt = true;
+        return false;
+    }
+    return true;
+}
+
 static bool stuecke_holen(Modell * m, ggml_tensor * t) {
     if (m->stueck[0]) return true;
     ggml_backend_dev_t dev = L.buft_get_device(L.buffer_get_type(t->buffer));
@@ -1000,6 +1339,7 @@ static bool experten_lesen(Modell * m, const Eintrag & e, int j0, int j1, uint8_
     while (int(m->leser_faeden.size()) < f) {
         m->leser_faeden.push_back(std::make_unique<Leser>());
         m->leser_faeden.back()->schliesser = &m->schliesser;
+        m->leser_faeden.back()->defekt = &m->defekt;
     }
     std::atomic<int> naechster{j0};
     std::mutex fs;
@@ -1037,7 +1377,8 @@ static bool geteilt_setzen(Modell * m, ggml_tensor * t, const Eintrag & e, bool 
         uint8_t * ziel = static_cast<uint8_t *>(t->data);
         uint64_t von = 0;
         for (const auto & q : e.teile) {
-            if (m->leser_haupt.lesen(q.archiv, q.mitglied, ziel + von, size_t(q.bytes), grund) != 0) return false;
+            uint64_t id = 0;   // ziel bleibt bis zum Ende des Ladens, gewartet wird dort
+            if (m->leser_haupt.lesen(q.archiv, q.mitglied, ziel + von, size_t(q.bytes), grund, &id) != 0) return false;
             von += q.bytes;
         }
         return true;
@@ -1046,6 +1387,7 @@ static bool geteilt_setzen(Modell * m, ggml_tensor * t, const Eintrag & e, bool 
         grund = "kein Zwischenpuffer für die Karte";
         return false;
     }
+    m->ring_leeren();
     struct Stueck { size_t k; uint64_t von, bis; int64_t c0, c1; };   // c0 < 0: ganzer Teil (Teil <= STUECK, ohne Chunkweg)
     std::vector<Stueck> st;
     uint64_t basis = 0;
@@ -1065,6 +1407,15 @@ static bool geteilt_setzen(Modell * m, ggml_tensor * t, const Eintrag & e, bool 
         int64_t h = 0, nr = 0;
         if (m->leser_haupt.griff(q.archiv, q.mitglied, h, nr, grund) != 0) return false;
         const int64_t c_n = U.anzahl(h, nr);
+        bool gross = false;
+        if (!uebergross_pruefen(h, nr, c_n, q.bytes, q.archiv + ": " + q.mitglied, gross, grund, &m->defekt)) return false;
+        if (gross) {   // ein Chunk über STUECK: Teil ganz über den Rückfallpuffer, Größe oben gedeckt
+            m->puffer.resize(std::max<size_t>(m->puffer.size(), size_t(q.bytes)));
+            if (m->leser_haupt.lesen(q.archiv, q.mitglied, m->puffer.data(), size_t(q.bytes), grund) != 0) return false;
+            L.tensor_set(t, m->puffer.data(), basis, q.bytes);
+            basis += q.bytes;
+            continue;
+        }
         uint64_t von = basis, groesse = 0;
         int64_t c0 = 0;
         for (int64_t c = 0; c < c_n; ++c) {
@@ -1083,66 +1434,94 @@ static bool geteilt_setzen(Modell * m, ggml_tensor * t, const Eintrag & e, bool 
         }
         st.push_back({k, von, von + groesse, c0, c_n});
         if (von + groesse != basis + q.bytes) {
+            m->defekt = true;
             grund = q.mitglied + ": Chunks ergeben " + std::to_string(von + groesse - basis) + " Bytes, der Plan nennt " + std::to_string(q.bytes);
             return false;
         }
         basis += q.bytes;
     }
-    auto lesen = [&](const Stueck & s, uint8_t * ziel, std::string & g) -> bool {
+    uint64_t ids[2] = {0, 0};        // laufende Summe je Pufferhälfte: vor dem nächsten Lesen dorthin abwarten
+    auto lesen = [&](const Stueck & s, int b, std::string & g) -> bool {
         const auto & q = e.teile[s.k];
-        if (s.c0 < 0) return m->leser_haupt.lesen(q.archiv, q.mitglied, ziel, size_t(q.bytes), g) == 0;
+        m->pruefer.warten(ids[b]);
+        ids[b] = 0;
+        if (s.c0 < 0) return m->leser_haupt.lesen(q.archiv, q.mitglied, m->stueck[b], size_t(q.bytes), g, &ids[b]) == 0;
         int64_t h = 0, nr = 0;
         if (m->leser_haupt.griff(q.archiv, q.mitglied, h, nr, g) != 0) return false;
-        uint64_t pos = 0;
-        for (int64_t c = s.c0; c < s.c1; ++c) {
-            uint64_t aus = 0;
-            const int r = U.chunk_lesen(h, nr, c, ziel + pos, Modell::STUECK - pos, &aus);
-            if (r != 0) {
-                g = q.archiv + ": " + q.mitglied + " Chunk " + std::to_string(c) + " nicht lesbar (" + std::to_string(r) + ")";
-                return false;
-            }
-            pos += aus;
-        }
-        if (pos != s.bis - s.von) {
-            g = q.mitglied + ": Stück mit " + std::to_string(pos) + " statt " + std::to_string(s.bis - s.von) + " Bytes";
-            return false;
-        }
-        return true;
+        return chunks_verteilt_lesen(m->faeden, h, nr, s.c0, s.c1, m->stueck[b], s.bis - s.von, q.archiv + ": " + q.mitglied, g, &m->defekt);
     };
     if (st.empty()) return true;
-    if (!lesen(st[0], m->stueck[0], grund)) return false;
+    // Summe der Teile über STUECK: Soll vorab holen (der Griff wechselt später), Stück für Stück neben dem Hochladen rechnen
+    std::vector<std::unique_ptr<Stromsumme>> summen(e.teile.size());
+    for (const auto & s : st) {
+        if (s.c0 < 0 || summen[s.k]) continue;
+        int64_t h = 0, nr = 0;
+        if (m->leser_haupt.griff(e.teile[s.k].archiv, e.teile[s.k].mitglied, h, nr, grund) != 0) return false;
+        summen[s.k] = std::make_unique<Stromsumme>();
+        summen[s.k]->beginnen(h, nr);
+    }
+    if (!lesen(st[0], 0, grund)) return false;
     for (size_t i = 0; i < st.size(); ++i) {
         std::string gn;
         bool ok_n = true;
-        std::thread vorlesen;
-        if (i + 1 < st.size()) vorlesen = std::thread([&, i]() { ok_n = lesen(st[i + 1], m->stueck[(i + 1) & 1], gn); });
-        L.tensor_set(t, m->stueck[i & 1], st[i].von, st[i].bis - st[i].von);
+        std::thread vorlesen, summe;
+        const uint8_t * hier = m->stueck[i & 1];
+        if (st[i].c0 >= 0) summe = std::thread([&, i]() { summen[st[i].k]->weiter(hier, st[i].bis - st[i].von); });
+        if (i + 1 < st.size()) vorlesen = std::thread([&, i]() { ok_n = lesen(st[i + 1], int((i + 1) & 1), gn); });
+        L.tensor_set(t, hier, st[i].von, st[i].bis - st[i].von);
         if (vorlesen.joinable()) vorlesen.join();
+        if (summe.joinable()) summe.join();
         if (!ok_n) {
             grund = gn;
+            m->pruefer.warten(ids[0]);
+            m->pruefer.warten(ids[1]);
+            return false;
+        }
+        if (st[i].c0 >= 0 && (i + 1 == st.size() || st[i + 1].k != st[i].k) && !summen[st[i].k]->enden()) {
+            grund = e.teile[st[i].k].archiv + ": " + e.teile[st[i].k].mitglied + " beschädigt (SHA-256 des Mitglieds stimmt nicht)";
+            m->defekt = true;
+            m->pruefer.warten(ids[0]);
+            m->pruefer.warten(ids[1]);
             return false;
         }
     }
+    m->pruefer.warten(ids[0]);          // der Doppelpuffer gehört danach wieder dem Ring
+    m->pruefer.warten(ids[1]);
     return true;
 }
 
 // Fassung 18, Planzeile V: die Teile einer BF16-Quelle nacheinander in `quelle` (e.bytes groß) lesen
-static bool v_quelle_lesen(Modell * m, const Eintrag & e, uint8_t * quelle, std::string & grund) {
+// `ids`: laufende Summen, vor dem Freigeben der Quelle abzuwarten
+static bool v_quelle_lesen(Modell * m, const Eintrag & e, uint8_t * quelle, std::string & grund, std::vector<uint64_t> & ids) {
     uint64_t von = 0;
     for (size_t k = 0; k < e.teile.size(); ++k) {
         const auto & q = e.teile[k];
         std::string g;
-        if (von + q.bytes > e.bytes || m->leser_haupt.lesen(q.archiv, q.mitglied, quelle + von, size_t(q.bytes), g) != 0) {
+        uint64_t id = 0;
+        if (von + q.bytes > e.bytes || m->leser_haupt.lesen(q.archiv, q.mitglied, quelle + von, size_t(q.bytes), g, &id) != 0) {
             grund = "Teil " + std::to_string(k) + ": " + (g.empty() ? std::string("über die Quellgröße") : g);
             return false;
         }
+        if (id) ids.push_back(id);
         von += q.bytes;
     }
     return true;
 }
 
+static void tensor_setzen_intern(ggml_tensor * t, Modell * m);
+
+// Nach dem letzten Tensor des Plans auf alle Summen warten, noch im Rückruf: scheitert llama.cpp danach, gibt es die Tensorpuffer
+// selbst frei, und dann darf kein Prüffaden mehr darin lesen. Das Ergebnis wertet u7g_modell_laden aus.
 static void tensor_setzen(ggml_tensor * t, void * ud) {
-    auto * m = static_cast<Modell *>(ud);
+    Modell * m = static_cast<Modell *>(ud);
+    tensor_setzen_intern(t, m);
+    if (m->gesetzt.size() >= m->plan.size() || !m->fehler.empty()) {
+        std::string g;
+        m->pruefer.warten_alle(g);
+    }
+}
+
+static void tensor_setzen_intern(ggml_tensor * t, Modell * m) {
     const std::string name = t->name;
     auto it = m->plan.find(name);
     const size_t n = L.nbytes(t);
@@ -1201,13 +1580,22 @@ static void tensor_setzen(ggml_tensor * t, void * ud) {
     if (e.art == 'U' || e.art == 'V') {   // Fassung 15/17: Quelle ganz lesen (V: Teile nacheinander), nativ umformen, schreiben
         std::vector<uint8_t> quelle(e.bytes), aus;
         std::string g;
+        struct Warten {                 // auf jedem Weg hinaus, bevor `quelle` verschwindet (nach ihr angelegt, vor ihr zerstört)
+            Pruefer & p;
+            std::vector<uint64_t> ids;
+            ~Warten() {
+                for (uint64_t x : ids) p.warten(x);
+            }
+        } summen{m->pruefer, {}};
         if (e.art == 'U') {
-            if (m->leser_haupt.lesen(e.archiv, e.mitglied, quelle.data(), e.bytes, g) != 0) {
+            uint64_t id = 0;
+            if (m->leser_haupt.lesen(e.archiv, e.mitglied, quelle.data(), e.bytes, g, &id) != 0) {
                 m->fehler = name + ": " + g;
                 return;
             }
+            if (id) summen.ids.push_back(id);
         } else {
-            if (!v_quelle_lesen(m, e, quelle.data(), g)) {
+            if (!v_quelle_lesen(m, e, quelle.data(), g, summen.ids)) {
                 m->fehler = name + ": " + g;
                 return;
             }
@@ -1240,7 +1628,8 @@ static void tensor_setzen(ggml_tensor * t, void * ud) {
     if (host) {
         // direkt in den Host-Puffer des Tensors: kein Zwischenpuffer, keine Kopie
         uint8_t * ziel = static_cast<uint8_t *>(t->data);
-        bool ok = e.art == 'T' ? m->leser_haupt.lesen(e.archiv, e.mitglied, ziel, n, grund) == 0
+        uint64_t id = 0;   // ziel bleibt bis zum Ende des Ladens, gewartet wird dort
+        bool ok = e.art == 'T' ? m->leser_haupt.lesen(e.archiv, e.mitglied, ziel, n, grund, &id) == 0
                                : experten_lesen(m, e, 0, e.n, ziel, grund);
         if (!ok) {
             m->fehler = name + ": " + grund;
@@ -1253,11 +1642,29 @@ static void tensor_setzen(ggml_tensor * t, void * ud) {
             m->fehler = name + ": kein Zwischenpuffer für die Karte";
             return;
         }
+        const bool im_ring = e.art == 'T' && n <= Modell::STUECK;
+        if (im_ring) {
+            uint8_t * platz = m->ring_platz(n);
+            uint64_t id = 0;
+            const double a = jetzt_s();
+            if (m->leser_haupt.lesen(e.archiv, e.mitglied, platz, n, grund, &id) != 0) {
+                m->fehler = name + ": " + grund;
+                return;
+            }
+            lese = jetzt_s() - a;
+            m->ring_belegt(platz, n, id);
+            L.tensor_set(t, platz, 0, n);
+        } else {
+            m->ring_leeren();
+        }
+        Stromsumme summe;                 // dichter Tensor über STUECK
         // Teilstücke [von, bis) des Tensors: Experten in Gruppen bis STUECK, dichte Tensoren in Chunk-Gruppen bis STUECK
         struct Teil { uint64_t von, bis; int j0, j1; int64_t c0, c1; };
         std::vector<Teil> teile;
         int64_t h = 0, nr = 0, n_chunks = 0;
-        if (e.art == 'E') {
+        if (im_ring) {
+            // oben fertig
+        } else if (e.art == 'E') {
             const int je = int(std::max<uint64_t>(1, Modell::STUECK / std::max<uint64_t>(1, e.bytes)));
             if (e.bytes > Modell::STUECK) {
                 m->fehler = name + ": Experte größer als ein Stück (" + std::to_string(e.bytes) + " Bytes)";
@@ -1267,8 +1674,26 @@ static void tensor_setzen(ggml_tensor * t, void * ud) {
                 int j1 = std::min(e.n, j + je);
                 teile.push_back({uint64_t(j) * e.bytes, uint64_t(j1) * e.bytes, j, j1, 0, 0});
             }
-        } else if (n <= Modell::STUECK || !U.anzahl || !U.groesse || !U.chunk_lesen) {
-            if (n > Modell::STUECK) {   // alte Bibliothek ohne chunkweises Lesen: Rückfall ganzer Tensor
+        } else if (!U.anzahl || !U.groesse || !U.chunk_lesen) {   // alte Bibliothek ohne chunkweises Lesen: Rückfall ganzer Tensor
+            m->puffer.resize(std::max<size_t>(m->puffer.size(), n));
+            if (m->leser_haupt.lesen(e.archiv, e.mitglied, m->puffer.data(), n, grund) != 0) {
+                m->fehler = name + ": " + grund;
+                return;
+            }
+            lese = jetzt_s() - t0;
+            L.tensor_set(t, m->puffer.data(), 0, n);
+        } else {
+            if (m->leser_haupt.griff(e.archiv, e.mitglied, h, nr, grund) != 0) {
+                m->fehler = name + ": " + grund;
+                return;
+            }
+            n_chunks = U.anzahl(h, nr);
+            bool gross = false;
+            if (!uebergross_pruefen(h, nr, n_chunks, n, e.archiv + ": " + e.mitglied, gross, grund, &m->defekt)) {
+                m->fehler = name + ": " + grund;
+                return;
+            }
+            if (gross) {   // ein Chunk über STUECK: ganzer Tensor über den Rückfallpuffer, Größe oben gedeckt; teile bleibt leer
                 m->puffer.resize(std::max<size_t>(m->puffer.size(), n));
                 if (m->leser_haupt.lesen(e.archiv, e.mitglied, m->puffer.data(), n, grund) != 0) {
                     m->fehler = name + ": " + grund;
@@ -1277,14 +1702,7 @@ static void tensor_setzen(ggml_tensor * t, void * ud) {
                 lese = jetzt_s() - t0;
                 L.tensor_set(t, m->puffer.data(), 0, n);
             } else {
-                teile.push_back({0, n, 0, 0, -1, -1});
-            }
-        } else {
-            if (m->leser_haupt.griff(e.archiv, e.mitglied, h, nr, grund) != 0) {
-                m->fehler = name + ": " + grund;
-                return;
-            }
-            n_chunks = U.anzahl(h, nr);
+            summe.beginnen(h, nr);
             uint64_t von = 0, groesse = 0;
             int64_t c0 = 0;
             for (int64_t c = 0; c < n_chunks; ++c) {
@@ -1303,28 +1721,15 @@ static void tensor_setzen(ggml_tensor * t, void * ud) {
             }
             teile.push_back({von, von + groesse, 0, 0, c0, n_chunks});
             if (von + groesse != n) {
+                m->defekt = true;
                 m->fehler = name + ": Chunks ergeben " + std::to_string(von + groesse) + " Bytes, ggml erwartet " + std::to_string(n);
                 return;
             }
+            }   // Ende Chunkweg (nicht gross)
         }
         auto teil_lesen = [&](const Teil & tl, uint8_t * ziel, std::string & g) -> bool {
             if (e.art == 'E') return experten_lesen(m, e, tl.j0, tl.j1, ziel, g);
-            if (tl.c0 < 0) return m->leser_haupt.lesen(e.archiv, e.mitglied, ziel, n, g) == 0;
-            uint64_t pos = 0;
-            for (int64_t c = tl.c0; c < tl.c1; ++c) {
-                uint64_t aus = 0;
-                const int r = U.chunk_lesen(h, nr, c, ziel + pos, Modell::STUECK - pos, &aus);
-                if (r != 0) {
-                    g = e.archiv + ": " + e.mitglied + " Chunk " + std::to_string(c) + " nicht lesbar (" + std::to_string(r) + ")";
-                    return false;
-                }
-                pos += aus;
-            }
-            if (pos != tl.bis - tl.von) {
-                g = e.mitglied + ": Teil mit " + std::to_string(pos) + " statt " + std::to_string(tl.bis - tl.von) + " Bytes";
-                return false;
-            }
-            return true;
+            return chunks_verteilt_lesen(m->faeden, h, nr, tl.c0, tl.c1, ziel, tl.bis - tl.von, e.archiv + ": " + e.mitglied, g, &m->defekt);
         };
         // Doppelpuffer: Teil i+1 wird gelesen, während Teil i hochgeladen wird (leer: Rückfall oben schon gesetzt)
         if (!teile.empty()) {
@@ -1347,13 +1752,21 @@ static void tensor_setzen(ggml_tensor * t, void * ud) {
                     dn = jetzt_s() - a;
                 });
             }
+            std::thread summieren;
+            if (summe.stand) summieren = std::thread([&, i]() { summe.weiter(m->stueck[i & 1], teile[i].bis - teile[i].von); });
             L.tensor_set(t, m->stueck[i & 1], teile[i].von, teile[i].bis - teile[i].von);
             if (vorlesen.joinable()) vorlesen.join();
+            if (summieren.joinable()) summieren.join();
             lese += dn;
             if (!ok_n) {
                 m->fehler = name + ": " + gn;
                 return;
             }
+        }
+        if (!summe.enden()) {
+            m->defekt = true;
+            m->fehler = name + ": " + e.archiv + ": " + e.mitglied + " beschädigt (SHA-256 des Mitglieds stimmt nicht)";
+            return;
         }
         }
         m->bytes_stueckweise += n;
@@ -1473,7 +1886,13 @@ struct Kontext {
     int n_vocab = 0;
     int n_batch = 0;   // Fassung 9: längere Prompts in Stücken dieser Größe (llama_decode lehnt n_tokens > n_batch ab)
     uint64_t moe_cache_bytes = 0;   // Fassung 10: Größe des Expertencaches dieses Kontexts (0 = ohne)
-    std::vector<llama_token> ids;
+    int promptweg = 0;   // Prompts mit 2 bis promptweg-1 Token ohne Expertencache (u7g_promptweg_setzen), 0 = aus
+    std::vector<llama_token> ids;   // Token im Speicher des Kontexts, in Reihenfolge (u7g_prefill*, u7g_schritt); leer = unbekannt
+    int wieder = 0;                 // u7g_prefill_wieder: aus dem Speicher übernommene Token des letzten Prompts
+    int wieder_grund = 0;           // 0 übernommen oder nichts gemeinsam, 1 seq_rm abgelehnt (rekurrent), 2 SWA-Fenster fehlt, 3 ohne Funktionen,
+                                    // 4 gemeinsamer Anfang kürzer als ein Teilschritt (nach dem Abrunden auf die Teilschrittgrenze)
+    int n_ubatch = 0;               // Teilschritt des Kontexts (cp.n_ubatch)
+    int prefill_n = 0;              // Länge des letzten Prompts (u7g_prefill*): bis dahin in Teilschritten ab 0 gerechnet, dahinter Einzelschritte
     // Routing-Spur (ab Fassung 6, u7g_spur_setzen vor dem Kontext): je MoE-Schicht und Rechenschritt die gewählten Experten
     // (Tensor ffn_moe_topk-<s> über cb_eval, llama.cpp ruft ihn je Knoten). Satz: [schicht, n_token, n_used, ids n_token*n_used]
     std::vector<int32_t> spur;
@@ -1607,6 +2026,35 @@ U7G_EXPORT const char * u7g_fehler() {
 
 U7G_EXPORT int u7g_fassung() { return 19; }
 
+// 23.12.2026: Prüfung der Ladewege für Chunks über einem Stück, für Tests mit kleinem `stueck` (die Ladewege nutzen Modell::STUECK).
+// Rückgabe 1: ein Chunk über `stueck`, Größe durch gespeicherte Bytes gedeckt (Rückfallpuffer zulässig); 0: kein solcher Chunk;
+// -1: abgelehnt (Grund in u7g_fehler); -2: Bibliothek nicht geöffnet oder Mitglied nicht lesbar. Legt keinen Datenpuffer an.
+U7G_EXPORT int u7g_uebergross_pruefen(const char * archiv, const char * mitglied, uint64_t soll, uint64_t stueck) {
+    if (!U.bib || !U.oeffnen || !U.datei || !U.anzahl || !U.groesse || !archiv || !mitglied) {
+        fehler_setzen("u7g_uebergross_pruefen: Bibliothek nicht geöffnet");
+        return -2;
+    }
+    const int64_t h = U.oeffnen(archiv, std::strlen(archiv), ~uint64_t(0));
+    if (h <= 0) {
+        fehler_setzen(std::string(archiv) + ": nicht lesbar (" + std::to_string(h) + ")");
+        return -2;
+    }
+    const int64_t nr = U.datei(h, mitglied, std::strlen(mitglied));
+    int rc = -2;
+    if (nr >= 0) {
+        bool gross = false;
+        std::atomic<bool> defekt{false};
+        std::string grund;
+        rc = uebergross_pruefen(h, nr, U.anzahl(h, nr), soll, std::string(archiv) + ": " + mitglied, gross, grund, &defekt,
+                                stueck ? stueck : Modell::STUECK) ? (gross ? 1 : 0) : -1;
+        if (rc < 0) fehler_setzen(grund);
+    } else {
+        fehler_setzen(std::string(mitglied) + ": nicht im Archiv");
+    }
+    U.schliessen(h);
+    return rc;
+}
+
 // Gegenprobe der Umformung (Fassung 15): dieselbe Funktion wie beim Laden; 0 = gut, -1 Umformung ungültig, -2 Größen
 U7G_EXPORT int u7g_umformen(const char * umformung, int64_t zeile, const uint8_t * quelle, uint64_t quelle_bytes, uint8_t * ziel,
                             uint64_t ziel_bytes) {
@@ -1651,6 +2099,30 @@ U7G_EXPORT int u7g_ladezeiten(int64_t modell, double * aus, int n) {
     for (int i = 0; i < k; ++i) aus[i] = w[i];
     return k;
 }
+
+// CPU-Backends ohne torch (23.12.2026): ggml_backend_load_all_from_path lädt ggml-cpu-*.dll mit LoadLibraryW; Windows sucht deren
+// Abhängigkeiten (OpenMP libiomp5md.dll) dann nicht im Ordner der DLL, sondern neben dem Programm und im PATH. Ohne torch, das eine
+// eigene libiomp5md mitbringt, fiel so das CPU-Backend aus ("no CPU backend found", llama_model_init_from_user -4). Der Host lädt die
+// CPU-Backends des Ordners vorher selbst mit LOAD_WITH_ALTERED_SEARCH_PATH (Abhängigkeiten aus demselben Ordner, kein fest
+// einkompilierter Pfad); load_all_from_path findet sie danach schon geladen. Unter Linux löst dlopen über RUNPATH ($ORIGIN) auf.
+static int g_cpu_vorgeladen = 0;
+static void cpu_backends_vorladen(const std::string & o) {
+#ifdef _WIN32
+    WIN32_FIND_DATAW f;
+    HANDLE h = FindFirstFileW(breit(o + TRENNER + "ggml-cpu*.dll").c_str(), &f);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        const std::wstring pfad = breit(o + TRENNER) + f.cFileName;
+        if (LoadLibraryExW(pfad.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH)) ++g_cpu_vorgeladen;   // bleibt für den Prozess geladen
+    } while (FindNextFileW(h, &f));
+    FindClose(h);
+#else
+    (void) o;
+#endif
+}
+
+// Zahl der vom Host vorgeladenen CPU-Backends (ab 23.12.2026, Abfrage über das Symbol selbst, keine neue Fassungsnummer); -1 vor u7g_oeffnen
+U7G_EXPORT int u7g_cpu_vorgeladen() { return g_offen ? g_cpu_vorgeladen : -1; }
 
 U7G_EXPORT int u7g_oeffnen(const char * llama_ordner, const char * udisco_bibliothek) {
     std::lock_guard<std::mutex> l(g_sperre);
@@ -1715,6 +2187,7 @@ U7G_EXPORT int u7g_oeffnen(const char * llama_ordner, const char * udisco_biblio
     L.set_user_ptr_cb = reinterpret_cast<decltype(L.set_user_ptr_cb)>(L.sym("llama_model_set_user_ptr_cb"));   // ohne Patch: nullptr
     L.cpu_buffer_from_ptr = reinterpret_cast<decltype(L.cpu_buffer_from_ptr)>(L.sym("ggml_backend_cpu_buffer_from_ptr"));
     L.moe_cache_get_stats = reinterpret_cast<decltype(L.moe_cache_get_stats)>(L.sym("llama_moe_cache_get_stats"));   // ohne Patch 6: nullptr
+    L.set_moe_bypass = reinterpret_cast<decltype(L.set_moe_bypass)>(L.sym("llama_set_moe_bypass"));   // ohne Patch: nullptr
     L.moe_cache_get_reader_stats = reinterpret_cast<decltype(L.moe_cache_get_reader_stats)>(L.sym("llama_moe_cache_get_reader_stats"));   // ohne Patch 9: nullptr
     L.op_desc = reinterpret_cast<decltype(L.op_desc)>(L.sym("ggml_op_desc"));   // Fassung 14, Zeitmessung
     L.dev_backend_reg = reinterpret_cast<decltype(L.dev_backend_reg)>(L.sym("ggml_backend_dev_backend_reg"));
@@ -1733,11 +2206,21 @@ U7G_EXPORT int u7g_oeffnen(const char * llama_ordner, const char * udisco_biblio
     U.groesse = reinterpret_cast<decltype(U.groesse)>(bib_sym_udisco(U.bib, "uds7_chunks_groesse"));
     U.chunk_lesen = reinterpret_cast<decltype(U.chunk_lesen)>(bib_sym_udisco(U.bib, "uds7_chunks_lesen"));
     U.gespeichert_info = reinterpret_cast<decltype(U.gespeichert_info)>(bib_sym_udisco(U.bib, "uds7_chunks_gespeichert_info"));
+    U.mitglied_sha256 = reinterpret_cast<decltype(U.mitglied_sha256)>(bib_sym_udisco(U.bib, "uds7_chunks_mitglied_sha256"));
+    U.sha256_hex = reinterpret_cast<decltype(U.sha256_hex)>(bib_sym_udisco(U.bib, "uds7_sha256_hex"));
+    U.sha256_neu = reinterpret_cast<decltype(U.sha256_neu)>(bib_sym_udisco(U.bib, "uds7_sha256_neu"));
+    U.sha256_weiter = reinterpret_cast<decltype(U.sha256_weiter)>(bib_sym_udisco(U.bib, "uds7_sha256_weiter"));
+    U.sha256_ende = reinterpret_cast<decltype(U.sha256_ende)>(bib_sym_udisco(U.bib, "uds7_sha256_ende"));
+    U.roh_bereich = reinterpret_cast<decltype(U.roh_bereich)>(bib_sym_udisco(U.bib, "uds7_chunks_roh_bereich"));
     if (!U.oeffnen || !U.datei || !U.mitglied_lesen || !U.schliessen) {
         g_fehler = "UDiSCo-Bibliothek ohne chunkweisen Leser (udisco_uds7_chunks_* bzw. zenith_uds7_chunks_*)";
         return -3;
     }
+    L.memory_seq_rm = reinterpret_cast<decltype(L.memory_seq_rm)>(L.sym("llama_memory_seq_rm"));
+    L.memory_seq_pos_min = reinterpret_cast<decltype(L.memory_seq_pos_min)>(L.sym("llama_memory_seq_pos_min"));
+    L.model_n_swa = reinterpret_cast<decltype(L.model_n_swa)>(L.sym("llama_model_n_swa"));
     L.log_set(protokoll, nullptr);
+    cpu_backends_vorladen(o);
     L.load_all_from_path(o.c_str());
     L.backend_init();
     g_offen = true;
@@ -1758,14 +2241,41 @@ static ggml_backend_dev_t karte_geraet(int i) {
 // Expertencache der Karte für die folgenden Kontexte (ab Fassung 10; llama_context_params.moe_cache_size, upstream llama_moe_cache):
 // mib > 0 feste Größe, mib < 0 Vorgabe nach freiem Kartenspeicher (frei beim Anlegen des Kontexts minus reserve_mib für K/V,
 // Rechenpuffer und MTP-Kontext; scheitert das Anlegen, je 1024 MiB weniger, höchstens viermal), 0 = aus.
-// Gecacht werden nur Schichten, deren Experten alle im Host-Speicher liegen (n_cpu_moe); Fehlgriffe lädt die Karte nach, nie
-// rechnet die CPU sie (moe_cache_cpu_share 0). Mit Routing-Spur (cb_eval) sucht der Cache auf dem Host statt im Graphen.
+// Gecacht werden nur Schichten, deren Experten alle im Host-Speicher liegen (n_cpu_moe); Fehlgriffe lädt die Karte nach, außer mit
+// einem CPU-Anteil (u7g_moe_cache_cpu_anteil_setzen). Mit Routing-Spur (cb_eval) sucht der Cache auf dem Host statt im Graphen.
 static std::atomic<int64_t> g_moe_cache_mib{0};
+// CPU-Anteil der Fehlgriffe (llama_context_params.moe_cache_cpu_share, upstream llama_moe_cache, [EXPERIMENTAL]) für die folgenden
+// Kontexte mit Expertencache: 0 = jeder Fehlgriff wird hochgeladen (wie bis Fassung 19), 1 = sobald der Cache voll ist, rechnet die
+// CPU alle Fehlgriffe aus den Host-Experten, die Karte gleichzeitig die Treffer (kein Bustransport); dazwischen der Anteil im Mittel.
+// Mit Anteil > 0 sucht der Cache auf dem Host (eine Synchronisation je Schicht), nicht im Graphen. Abfrage über das Symbol selbst
+// (keine neue Fassungsnummer, Kern-); Werte außerhalb [0, 1] werden begrenzt, NaN gilt als 0.
+static std::atomic<float> g_moe_cache_cpu_anteil{0.0f};
+U7G_EXPORT void u7g_moe_cache_cpu_anteil_setzen(float anteil) {
+    g_moe_cache_cpu_anteil = anteil > 0.0f ? (anteil < 1.0f ? anteil : 1.0f) : 0.0f;
+}
+U7G_EXPORT float u7g_moe_cache_cpu_anteil() { return g_moe_cache_cpu_anteil.load(); }
+// Teilschritt des Prefills (llama_context_params.n_ubatch): mit Experten im RAM und op_offload trägt ggml-cuda die Experten einer
+// Schicht je Teilschritt über den Bus; ein größerer Teilschritt teilt diese Fracht auf mehr Token. Das Erzeugen (<= 32 Token je
+// Schritt) liest dabei weiter aus dem Expertencache. 0 = Vorgabe min(n_batch, 512); Abfrage über das Symbol (Kern-).
+static std::atomic<int> g_ubatch{0};
+U7G_EXPORT void u7g_ubatch_setzen(int n) { g_ubatch = n > 0 ? n : 0; }
+U7G_EXPORT int u7g_ubatch() { return g_ubatch.load(); }
+
+// Weg je Prompt-Länge (vor dem Kontext): Prompts mit 2 bis n-1 Token ohne Expertencache und op_offload; 0 = aus.
+// Anlass 22.12.2026: im Cache-Weg kam der Prefill kurzer Prompts auf 100-130 statt rund 400 Token/s der Vorgabe
+static std::atomic<int> g_promptweg{0};
+U7G_EXPORT void u7g_promptweg_setzen(int n) { g_promptweg = n > 0 ? n : 0; }
+U7G_EXPORT int u7g_promptweg() { return g_promptweg.load(); }
 // Auslagerung von Operationen mit Gewichten im RAM auf die Karte (llama_context_params.op_offload; ggml-cuda ab Stapel 32, Umgebung
 // GGML_OP_OFFLOAD_MIN_BATCH) für die folgenden Kontexte: -1 Vorgabe von llama.cpp (an), 0 aus, 1 an (Fassung 18). Gemessen 12.12.2026,
 // Qwen3.6-35B-A3B BF16, Experten im RAM, Karte 1 (PCIe Gen4 x4): Prefill 31 Token 63,7 Token/s, 32 Token 14,0 (Experten über den Bus)
 static std::atomic<int> g_op_offload{-1};
 U7G_EXPORT void u7g_op_offload_setzen(int an) { g_op_offload = an < 0 ? -1 : (an ? 1 : 0); }
+// 23.12.2026 (Messung Karte 1): llama_context_default_params setzt swa_full = true, llama-server (common.h) und damit Ollama false;
+// Gemma4-12B lag mit vollem SWA-Cache bei 11,1 GB statt 9,0 GB (Ollama) und dekodierte 43,5 statt 49,8 Token/s
+static std::atomic<int> g_swa_full{-1};
+U7G_EXPORT void u7g_swa_full_setzen(int n) { g_swa_full = n < 0 ? -1 : (n ? 1 : 0); }
+U7G_EXPORT int u7g_swa_full() { return g_swa_full.load(); }
 static std::atomic<int64_t> g_moe_cache_reserve_mib{2048};
 U7G_EXPORT void u7g_moe_cache_setzen(int64_t mib, int64_t reserve_mib) {
     g_moe_cache_mib = mib;
@@ -1844,6 +2354,8 @@ U7G_EXPORT int64_t u7g_modell_laden_ex(const uint8_t * kopf, uint64_t kopf_bytes
     }
     auto * m = new Modell();
     m->faeden = faeden > 0 ? faeden : 8;
+    m->leser_haupt.faeden = m->faeden;
+    m->leser_haupt.defekt = &m->defekt;
     m->trocken = faeden < 0;
     std::string grund;
     if (!plan_lesen(plan ? plan : "", m->plan, grund)) {
@@ -1925,10 +2437,23 @@ U7G_EXPORT int64_t u7g_modell_laden_ex(const uint8_t * kopf, uint64_t kopf_bytes
     m->haupt_karte = haupt_karte;
     m->schliesser.starten();
     m->leser_haupt.schliesser = &m->schliesser;
+    if (U.verteilt()) {
+        m->pruefer.starten(m->faeden);
+        m->leser_haupt.pruefer = &m->pruefer;
+    }
     m->abbild_aus = (schalter & 8) != 0;   // Bit 3 (Fassung 9): kein Datei-Abbild, immer kopieren (Vergleich, Rückfall)
     if (L.set_user_ptr_cb) L.set_user_ptr_cb(user_ptr, m);
     m->modell = L.model_init_from_user(m->kopf, tensor_setzen, m, mp);
     if (L.set_user_ptr_cb) L.set_user_ptr_cb(nullptr, nullptr);
+    {   // erst wenn alle Mitgliedssummen stimmen, gilt das Modell als geladen; danach dürfen die Puffer weg
+        std::string g;
+        if (!m->pruefer.warten_alle(g)) {
+            m->defekt = true;
+            if (m->fehler.empty()) m->fehler = g;
+        }
+        m->pruefer.beenden();
+        m->ring.clear();
+    }
     stuecke_freigeben(m);             // P1: gepinnte Stücke gleich nach dem Laden freigeben (auch im Fehlerfall)
     m->leser_faeden.clear();          // Griffe schließen, Puffer der Bibliothek freigeben
     m->leser_haupt.schliessen();
@@ -1944,8 +2469,9 @@ U7G_EXPORT int64_t u7g_modell_laden_ex(const uint8_t * kopf, uint64_t kopf_bytes
         fehler_setzen(m->fehler.empty() ? "llama_model_init_from_user fehlgeschlagen (Protokoll von llama.cpp)" : m->fehler);
         if (m->modell) L.model_free(m->modell);
         L.gguf_free_fn(m->kopf);
+        const bool defekt = m->defekt;
         delete m;
-        return -4;
+        return defekt ? -7 : -4;       // -7: ein Archiv ist beschädigt (im Python-Weg IntegrityError), -4: jeder andere Ladefehler
     }
     std::vector<uint8_t>().swap(m->puffer);
     if (m->experten_ring && !m->trocken) {   // C2b: die Abbilder der Expertenarchive als Mappings anmelden (vor jedem Kontext)
@@ -2064,7 +2590,7 @@ U7G_EXPORT int64_t u7g_kontext_ex(int64_t modell, int n_ctx, int n_batch, int fa
     llama_context_params cp = L.context_default_params();
     cp.n_ctx = uint32_t(n_ctx);
     cp.n_batch = uint32_t(n_batch);
-    cp.n_ubatch = uint32_t(std::min(n_batch, 512));
+    cp.n_ubatch = uint32_t(g_ubatch.load() > 0 ? std::min(g_ubatch.load(), n_batch) : std::min(n_batch, 512));
     cp.n_seq_max = 1;
     cp.n_rs_seq = uint32_t(std::max(n_rs_seq, 0));
     cp.n_outputs_max = uint32_t(std::max(n_outputs_max, 0));
@@ -2074,6 +2600,7 @@ U7G_EXPORT int64_t u7g_kontext_ex(int64_t modell, int n_ctx, int n_batch, int fa
         cp.n_threads_batch = faeden;
     }
     if (g_op_offload.load() >= 0) cp.op_offload = g_op_offload.load() != 0;
+    if (g_swa_full.load() >= 0) cp.swa_full = g_swa_full.load() != 0;
     cp.flash_attn_type = flash < 0 ? LLAMA_FLASH_ATTN_TYPE_AUTO : flash ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
     if (kv_typ >= 0) {   // etwa GGML_TYPE_Q8_0 (8): weniger Kartenspeicher für den K/V-Cache (V quantisiert braucht Flash-Attention)
         cp.type_k = ggml_type(kv_typ);
@@ -2119,7 +2646,7 @@ U7G_EXPORT int64_t u7g_kontext_ex(int64_t modell, int n_ctx, int n_batch, int fa
     }
     for (int v = 0; v < versuche; ++v) {
         cp.moe_cache_size = size_t(cache_bytes);
-        cp.moe_cache_cpu_share = 0.0f;
+        cp.moe_cache_cpu_share = cache_bytes > 0 ? g_moe_cache_cpu_anteil.load() : 0.0f;
         k->ctx = L.init_from_model(m->modell, cp);
         if (k->ctx || cache_bytes <= (uint64_t(1024) << 20)) break;
         cache_bytes -= uint64_t(1024) << 20;
@@ -2132,6 +2659,17 @@ U7G_EXPORT int64_t u7g_kontext_ex(int64_t modell, int n_ctx, int n_batch, int fa
     }
     k->n_vocab = L.vocab_n_tokens(L.model_get_vocab(m->modell));
     k->n_batch = std::max(n_batch, 1);
+    k->n_ubatch = std::max(int(cp.n_ubatch), 1);
+    if (g_promptweg.load() > 0) {   // nur mit Expertencache und gepatchtem llama.cpp, sonst klarer Fehler statt stiller Vorgabe
+        if (k->moe_cache_bytes == 0 || !L.set_moe_bypass) {
+            fehler_setzen(k->moe_cache_bytes == 0 ? "Weg je Prompt-Länge nur mit Expertencache"
+                                                  : "Weg je Prompt-Länge: llama.cpp ohne llama_set_moe_bypass");
+            L.free_ctx(k->ctx);
+            delete k;
+            return -1;
+        }
+        k->promptweg = g_promptweg.load();
+    }
     return reinterpret_cast<int64_t>(k);
 }
 
@@ -2226,7 +2764,20 @@ U7G_EXPORT void u7g_kontext_freigeben(int64_t kontext) {
     delete k;
 }
 
-static int dekodieren(Kontext * k, llama_token * ids, int n) {
+static int dekodieren_stuecke(Kontext * k, llama_token * ids, int n);
+
+// n_weg: Promptlänge, nach der der Promptweg entschieden wird (u7g_prefill_wieder: die volle Länge, damit der Rest wie beim Neurechnen läuft)
+static int dekodieren(Kontext * k, llama_token * ids, int n, int n_weg = -1) {
+    if (n_weg < 0) n_weg = n;
+    const bool umgehen = k->promptweg > 0 && n_weg > 1 && n_weg < k->promptweg;
+    if (!umgehen) return dekodieren_stuecke(k, ids, n);
+    L.set_moe_bypass(k->ctx, true);
+    const int r = dekodieren_stuecke(k, ids, n);
+    L.set_moe_bypass(k->ctx, false);
+    return r;
+}
+
+static int dekodieren_stuecke(Kontext * k, llama_token * ids, int n) {
     for (int i = 0; i < n; i += k->n_batch) {   // Stücke höchstens n_batch (sonst bricht llama_decode bei langen Prompts ab)
         llama_batch b = L.batch_get_one(ids + i, std::min(k->n_batch, n - i));
         if (k->zeit_modus > 0) {
@@ -2264,13 +2815,89 @@ U7G_EXPORT int u7g_prefill(int64_t kontext, const int32_t * ids, int n) {
     auto * k = reinterpret_cast<Kontext *>(kontext);
     L.memory_clear(L.get_memory(k->ctx), true);
     k->ids.assign(ids, ids + n);
-    return dekodieren(k, k->ids.data(), n);
+    k->wieder = 0;
+    k->prefill_n = n;
+    const int r = dekodieren(k, k->ids.data(), n);
+    if (r < 0) k->ids.clear();   // Speicherzustand unbekannt: der nächste Prompt rechnet ganz neu
+    return r;
+}
+
+// Wie u7g_prefill, aber der gemeinsame Anfang mit den Token im Speicher bleibt stehen (llama_memory_seq_rm ab der ersten Abweichung,
+// wie llama-server mit cache_prompt; 23.12.2026). Gerechnet wird mindestens das letzte Token (für die Logits). Voller Neurechenweg
+// als Rückfall: rekurrente und hybride Speicher lehnen das teilweise Entfernen ab (seq_rm false); beim kleinen SWA-Cache muss das
+// Fenster vor der Abweichung noch vorhanden sein (vor seq_rm: 0 <= pos_min <= max(0, gemeinsam - n_swa), Formel von llama-server),
+// sonst ganz neu (gefunden 23.12.2026: nach seq_rm prüfte die erste Fassung einen leeren SWA-Cache und übernahm 100 von 3485 Token falsch).
+// Grund und übernommene Token über u7g_prefill_wieder_info. Abfrage über das Symbol selbst, keine neue Fassungsnummer.
+U7G_EXPORT int u7g_prefill_wieder(int64_t kontext, const int32_t * ids, int n) {
+    auto * k = reinterpret_cast<Kontext *>(kontext);
+    if (n <= 0) {
+        fehler_setzen("u7g_prefill_wieder: leerer Prompt");
+        return -3;
+    }
+    int gemeinsam = 0;
+    const int grenze = std::min<int>(int(k->ids.size()), n - 1);
+    while (gemeinsam < grenze && k->ids[gemeinsam] == ids[gemeinsam]) ++gemeinsam;
+    k->wieder_grund = 0;
+    // Gleichheit mit dem vollen Neurechnen (23.12.2026): die Kartenkerne rechnen je Stapelgröße anders (MMQ/MMVQ), deshalb nur Token
+    // übernehmen, die in denselben Teilschritten entstanden sind wie beim Neurechnen ab 0 -- abgerundet auf die Teilschrittgrenze
+    // (n_ubatch; teilt er n_batch nicht, auf n_batch) und höchstens bis zum Ende des letzten Prompts (dahinter Einzelschritte).
+    // Der Rest läuft ab dieser Grenze in denselben Teilschritten wie beim Neurechnen. Bleibt nichts, Grund 4 und ganz neu.
+    if (gemeinsam > 0) {
+        const int schritt = (k->n_batch % k->n_ubatch == 0) ? k->n_ubatch : k->n_batch;
+        const int roh = std::min(gemeinsam, k->prefill_n);
+        gemeinsam = (roh / schritt) * schritt;
+        if (gemeinsam == 0) k->wieder_grund = 4;
+    }
+    if (gemeinsam > 0) {
+        llama_memory_t mem = L.get_memory(k->ctx);
+        if (!L.memory_seq_rm || !L.memory_seq_pos_min || !L.model_n_swa) {
+            k->wieder_grund = 3;
+        } else {
+            // vor dem Entfernen prüfen (wie llama-server): nach seq_rm wäre ein leerer SWA-Cache pos_min -1 und sähe vollständig aus
+            const int n_swa = L.model_n_swa(k->modell->modell);
+            const llama_pos pos_min = L.memory_seq_pos_min(mem, 0);
+            if (n_swa > 0 && (pos_min < 0 || pos_min > std::max(0, gemeinsam - n_swa))) k->wieder_grund = 2;
+            else if (!L.memory_seq_rm(mem, 0, gemeinsam, -1)) k->wieder_grund = 1;
+        }
+        if (k->wieder_grund != 0) gemeinsam = 0;
+    }
+    if (gemeinsam == 0) {
+        const int g = k->wieder_grund;
+        const int r = u7g_prefill(kontext, ids, n);
+        k->wieder_grund = g;
+        return r;
+    }
+    k->ids.assign(ids, ids + n);
+    k->wieder = gemeinsam;
+    k->prefill_n = n;
+    const int r = dekodieren(k, k->ids.data() + gemeinsam, n - gemeinsam, n);
+    if (r < 0) k->ids.clear();
+    return r;
+}
+
+// aus[0] übernommene Token des letzten u7g_prefill_wieder, aus[1] Grund des Rückfalls (siehe Kontext::wieder_grund), aus[2] Token im Speicher
+U7G_EXPORT int u7g_prefill_wieder_info(int64_t kontext, int32_t * aus, int n) {
+    auto * k = reinterpret_cast<Kontext *>(kontext);
+    const int32_t w[3] = {k->wieder, k->wieder_grund, int32_t(k->ids.size())};
+    const int m = std::min(n, 3);
+    for (int i = 0; i < m; ++i) aus[i] = w[i];
+    return m;
+}
+
+// Speicherinhalt als unbekannt markieren: wer den llama_context über u7g_llama_kontext selbst rechnet (uds7_spec, MTP), ruft das
+// vorher, sonst übernähme u7g_prefill_wieder Token, die nicht mehr im Speicher stehen
+U7G_EXPORT void u7g_prefill_wieder_vergessen(int64_t kontext) {
+    auto * k = reinterpret_cast<Kontext *>(kontext);
+    if (k) k->ids.clear();
 }
 
 U7G_EXPORT int u7g_schritt(int64_t kontext, int32_t id) {
     auto * k = reinterpret_cast<Kontext *>(kontext);
     llama_token t = id;
-    return dekodieren(k, &t, 1);
+    const int r = dekodieren(k, &t, 1);
+    if (r < 0) k->ids.clear();
+    else k->ids.push_back(t);
+    return r;
 }
 
 // Zeiger auf die Logits der letzten Stelle (n_vocab float32, gültig bis zum nächsten Schritt)

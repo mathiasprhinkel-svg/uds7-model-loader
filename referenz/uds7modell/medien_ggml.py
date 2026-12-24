@@ -33,6 +33,8 @@ from uds7modell.fehler import BauartFehler, Uds7ModellFehler
 
 #: Familien mit eigenem Rechenweg ggml (Fassung des Hosts, ab der er sie rechnet)
 FAMILIEN_GGML = {"whisper": 19}
+#: Medienfassung des Hosts (`u7g_medien_fassung`), ab der Whisper auf einer Karte rechnet (`u7g_whisper_laden_geraet`)
+WHISPER_KARTE_MEDIENFASSUNG = 3
 GEWICHTE = ("f16", "f32")
 #: Sondertoken der gierigen Transkription (Namen im Tokenizer; Sprache Englisch, Aufgabe Transkription, ohne Zeitmarken)
 WHISPER_PRAEFIX = ("<|startoftranscript|>", "<|en|>", "<|transcribe|>", "<|notimestamps|>")
@@ -53,8 +55,22 @@ def _host_binden(lib: Any) -> Any:
                               ("u7g_whisper_freigeben", None, [I64])):
         f = getattr(lib, name)
         f.restype, f.argtypes = rueck, args
+    if hasattr(lib, "u7g_whisper_laden_geraet"):
+        lib.u7g_whisper_laden_geraet.restype = I64
+        lib.u7g_whisper_laden_geraet.argtypes = [c.c_char_p, c.c_int, c.c_int, c.c_int]
     lib._whisper_gebunden = True
     return lib
+
+
+def _medienfassung(lib: Any) -> int:
+    return int(lib.u7g_medien_fassung()) if hasattr(lib, "u7g_medien_fassung") else 1
+
+
+def karte_pruefen(lib: Any, geraet: int) -> None:
+    """Whisper auf einer Karte (`geraet` >= 0) braucht den Host ab Medienfassung 3 (`u7g_whisper_laden_geraet`)."""
+    if int(geraet) >= 0 and (_medienfassung(lib) < WHISPER_KARTE_MEDIENFASSUNG or not hasattr(lib, "u7g_whisper_laden_geraet")):
+        raise Uds7ModellFehler(f"Host uds7_ggml Medienfassung {_medienfassung(lib)}: Whisper auf der Karte erst ab Medienfassung "
+                               f"{WHISPER_KARTE_MEDIENFASSUNG} (u7g_whisper_laden_geraet)")
 
 
 def _konfiguration(m: A.Uds7Modell) -> dict[str, Any]:
@@ -183,13 +199,18 @@ class WhisperTokenizer:
 
 
 class WhisperGgml:
-    """Whisper aus UDS7 über den Host `uds7_ggml` (Fassung 19). `gewichte`: 'f16' oder 'f32'; `faeden`: CPU-Fäden."""
+    """Whisper aus UDS7 über den Host `uds7_ggml` (Fassung 19). `gewichte`: 'f16' oder 'f32'; `faeden`: CPU-Fäden; `geraet`: -1 CPU,
+    sonst die Karte mit dieser Nummer unter den GPU-Geräten von ggml (ggml-cuda im llama-Ordner, Host ab Medienfassung 3)."""
 
-    def __init__(self, ordner: Path | str, *, gewichte: str = "f16", faeden: int = 4, host: str | None = None,
+    def __init__(self, ordner: Path | str, *, gewichte: str = "f16", faeden: int = 4, geraet: int = -1, host: str | None = None,
                  llama: str | None = None) -> None:
         if gewichte not in GEWICHTE:
             raise ValueError(f"gewichte {gewichte!r}: {' oder '.join(GEWICHTE)}")
         self.lib = _host_binden(ggml.host(host, llama))
+        self.geraet = int(geraet)
+        if self.geraet >= 0:
+            ggml.cuda_warnen(self.lib)
+        karte_pruefen(self.lib, self.geraet)
         with A.Uds7Modell(ordner) as m:
             self.name = m.name
             self.plan = whisper_plan(m)
@@ -199,7 +220,11 @@ class WhisperGgml:
         self.tokenizer = WhisperTokenizer(roh_tok) if roh_tok else None
         self.gewichte, self.faeden = gewichte, int(faeden)
         t0 = time.perf_counter()
-        h = int(self.lib.u7g_whisper_laden(self.plan.encode("utf-8"), self.faeden, 1 if gewichte == "f32" else 0))
+        f32 = 1 if gewichte == "f32" else 0
+        if self.geraet >= 0:
+            h = int(self.lib.u7g_whisper_laden_geraet(self.plan.encode("utf-8"), self.faeden, f32, self.geraet))
+        else:
+            h = int(self.lib.u7g_whisper_laden(self.plan.encode("utf-8"), self.faeden, f32))
         self.laden_s = time.perf_counter() - t0
         if h <= 0:
             raise Uds7ModellFehler(f"Host uds7_ggml: {self.lib.u7g_fehler().decode('utf-8', 'replace')} ({h})")
@@ -210,10 +235,13 @@ class WhisperGgml:
         self.n_mels = int(self.konfiguration["num_mel_bins"])
 
     def zahlen(self) -> dict[str, Any]:
-        z = (c.c_double * 6)()
-        self.lib.u7g_whisper_zahlen(self.h, z, 6)
-        return {"laden_s": round(self.laden_s, 3), "lade_s_host": round(z[0], 3), "lese_s": round(z[1], 3), "bytes_gelesen": int(z[2]),
-                "gewichte_bytes": int(z[3]), "faeden": int(z[4]), "gewichte": self.gewichte}
+        z = (c.c_double * 8)()
+        n = int(self.lib.u7g_whisper_zahlen(self.h, z, 8))
+        aus = {"laden_s": round(self.laden_s, 3), "lade_s_host": round(z[0], 3), "lese_s": round(z[1], 3), "bytes_gelesen": int(z[2]),
+               "gewichte_bytes": int(z[3]), "faeden": int(z[4]), "gewichte": self.gewichte, "geraet": self.geraet}
+        if n >= 8:                                     # Host ab Medienfassung 3
+            aus["geraet"], aus["rechenpuffer_bytes"] = int(z[6]), int(z[7])
+        return aus
 
     def _fehler(self, r: int, was: str) -> None:
         if r != 0:
@@ -368,15 +396,15 @@ def vergleichen(ggml_modell: WhisperGgml, ref: dict[str, Any], *, seed: int = 0,
 
 
 def gegenprobe_whisper(ordner: Path | str, *, gewichte: Sequence[str] = GEWICHTE, seed: int = 0, groesse: int = 4, faeden: int = 4,
-                       max_neu: int = 24, host: str | None = None, llama: str | None = None) -> dict[str, Any]:
+                       max_neu: int = 24, geraet: int = -1, host: str | None = None, llama: str | None = None) -> dict[str, Any]:
     """Eigener Rechenweg ggml gegen transformers (siehe `vergleichen`) je Gewichtsart. Urteil je Art: PASS, wenn die gierige
     Tokenfolge gleich ist, der feste Schritt an jeder Stelle dasselbe argmax hat und die Kodiererausgabe innerhalb der Toleranz liegt
     (`TOLERANZ`, relativ zum Betragsmaximum der Referenz)."""
     ref = referenz_whisper(ordner, seed=seed, groesse=groesse, faeden=faeden, max_neu=max_neu)
-    aus: dict[str, Any] = {"seed": seed, "groesse": groesse, "faeden": faeden, "max_neu": max_neu, "je_gewichte": {}}
+    aus: dict[str, Any] = {"seed": seed, "groesse": groesse, "faeden": faeden, "max_neu": max_neu, "geraet": geraet, "je_gewichte": {}}
     ausgaben: dict[str, dict[str, np.ndarray]] = {}
     for art in gewichte:
-        with WhisperGgml(ordner, gewichte=art, faeden=faeden, host=host, llama=llama) as w:
+        with WhisperGgml(ordner, gewichte=art, faeden=faeden, geraet=geraet, host=host, llama=llama) as w:
             v = vergleichen(w, ref, seed=seed, max_neu=max_neu)
         ausgaben[art] = v.pop("_ausgaben")
         v["toleranz_kodiert_rel"] = TOLERANZ[art]
@@ -398,5 +426,5 @@ def gegenprobe_whisper(ordner: Path | str, *, gewichte: Sequence[str] = GEWICHTE
 #: Signale. Ein Fehler im Graphen (falsche Achse, fehlender Bias, tanh- statt erf-GELU) liegt um Größenordnungen darüber.
 TOLERANZ = {"f32": 1e-3, "f16": 1e-3}
 
-__all__ = ["FAMILIEN_GGML", "GEWICHTE", "TOLERANZ", "WhisperGgml", "WhisperTokenizer", "gegenprobe_whisper", "log_mel", "mel_filter",
-           "referenz_whisper", "vergleichen", "whisper_plan"]
+__all__ = ["FAMILIEN_GGML", "GEWICHTE", "TOLERANZ", "WHISPER_KARTE_MEDIENFASSUNG", "WhisperGgml", "WhisperTokenizer", "gegenprobe_whisper",
+           "karte_pruefen", "log_mel", "mel_filter", "referenz_whisper", "vergleichen", "whisper_plan"]

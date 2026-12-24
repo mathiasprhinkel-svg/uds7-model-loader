@@ -583,3 +583,28 @@ def test_pager_mehrere_ziele_und_doppelte_experten(modell, monkeypatch):
             assert p.zaehler["karte_geladen"] == p.zaehler["karte_treffer"] == 2
         finally:
             p.close()
+
+
+def test_zu_grosser_experte_verdrangt_keine_kleineren():
+    from collections import Counter, OrderedDict
+    from uds7modell.lader import ExpertenPager
+
+    p = object.__new__(ExpertenPager)
+    p.ram_gepackt_grenze = 8
+    p._ram_gepackt = OrderedDict()
+    p._ram_gepackt_bytes = 0
+    p.zaehler = Counter()
+
+    def laden(j, n):
+        p._ram_gepackt_ablegen((0, j), (np.zeros(n, np.uint8), np.zeros(2, np.uint8), 0))
+
+    laden(0, 2)
+    laden(1, 2)
+    laden(2, 7)
+    assert list(p._ram_gepackt) == [(0, 0), (0, 1)]
+    assert p._ram_gepackt_bytes == 8 and p.zaehler["ram_verdraengt"] == 0
+    laden(0, 7)
+    assert list(p._ram_gepackt) == [(0, 1)] and p._ram_gepackt_bytes == 4
+    laden(2, 6)
+    assert list(p._ram_gepackt) == [(0, 2)]
+    assert p._ram_gepackt_bytes == 8 and p.zaehler["ram_verdraengt"] == 1

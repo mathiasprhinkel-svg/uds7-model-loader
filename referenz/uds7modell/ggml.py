@@ -15,7 +15,8 @@ Tokenizer, Chat-Vorlage und Ende-Token kommen wie im eigenen Lader aus `uds7mode
 (gierig bei temperature 0, sonst top_k/top_p wie `lader.naechstes`) läuft je Token über den Host.
 
 Python ist Referenz und Steuerung; gerechnet wird nativ. Suchweg des Hosts (keine fest einkompilierten Pfade): Tempo `ggml_host`,
-Umgebung `UDS7_GGML_HOST`, dann `_nativ/` im Paket; Ordner von llama.cpp: Tempo `ggml_ordner`, dann Umgebung `UDS7_GGML_LLAMA`.
+Umgebung `UDS7_GGML_HOST`, der Ordner von llama.cpp (fertiges Bibliothekspaket), dann `_nativ/` im Paket; Ordner von llama.cpp: Tempo
+`ggml_ordner`, dann Umgebung `UDS7_GGML_LLAMA`.
 
 MTP-Spekulation (Tempo `ggml_mtp` = Ordner eines UDS7-Modells nur mit der NextN-Schicht, etwa `blk.40.*` aus
 `convert_hf_to_gguf --mtp`): Kopf und Plan des Stamms werden um diese Schicht ergänzt (`kopf_mit_mtp`, block_count + 1,
@@ -29,6 +30,7 @@ import ctypes as c
 import io
 import json
 import os
+import re
 import struct
 import sys
 import threading
@@ -41,7 +43,7 @@ import numpy as np
 
 from uds7modell import ablage as A
 from uds7modell import nativ, quanten
-from uds7modell.fehler import Uds7ModellFehler
+from uds7modell.fehler import IntegrityError, Uds7ModellFehler
 from uds7modell.quellen import GGUF_KOPF, GGUF_TYPEN, QuellFehler, _Leser
 
 SCHEMA_KOPF = "uds7modell.ggml-kopf/1"
@@ -88,9 +90,10 @@ def kv_typ(name: str | None) -> int:
     return KV_TYPEN[str(name).lower()]
 
 
-def reserve_gb(batch: int) -> float:
-    """Reserve in GB für eine Teilung `batch` (KV-Cache, Zustände, Rechenpuffer), Grundlage der Auswahl `cpu_moe_waehlen`."""
-    return RESERVE_FEST_GB + min(int(batch), 512) * RESERVE_JE_UBATCH_GB
+def reserve_gb(batch: int, ubatch: int | None = None) -> float:
+    """Reserve in GB für eine Teilung `batch` (KV-Cache, Zustände, Rechenpuffer), Grundlage der Auswahl `cpu_moe_waehlen`; der
+    Rechenpuffer wächst mit dem Teilschritt `ubatch` (Vorgabe min(batch, 512), Tempo ggml_ubatch)."""
+    return RESERVE_FEST_GB + (min(int(batch), 512) if not ubatch else min(int(ubatch), int(batch))) * RESERVE_JE_UBATCH_GB
 
 
 # --- GGUF-Kopf ----------------------------------------------------------------------------------------------------------------------
@@ -233,10 +236,12 @@ def kopf_ergaenzen(ordner: Path | str, gguf: Path | str, *, sha_pruefen: bool = 
             "dauer_s": round(time.perf_counter() - t0, 3)}
 
 
-def kopf_laden(m: A.Uds7Modell, pfad: Path | str | None = None) -> tuple[bytes, dict[str, Any]]:
+def kopf_laden(m: A.Uds7Modell, pfad: Path | str | None = None, *, kompat: bool = True) -> tuple[bytes, dict[str, Any]]:
     """GGUF-Kopf des Modells: Begleitdatei `quelle/gguf_kopf.bin` (SHA-256 gegen das Manifest) oder `ggml-kopf.uds7` (SHA-256 gegen
     dessen Info, Quelle gegen das Manifest); ein Modell aus safetensors ohne beides bekommt den Kopf aus seinen Begleitdateien
-    (`ggml_hf.kopf_erzeugen`, ohne Vorlage). Die Tensortabelle wird in jedem Fall gegen das Manifest geprüft."""
+    (`ggml_hf.kopf_erzeugen`, ohne Vorlage). Die Tensortabelle wird in jedem Fall gegen das Manifest geprüft. `kompat` (Vorgabe):
+    danach die Kompatkorrekturen für llama.cpp (`kopf_kompat`, `kopf_kompat_tabelle`, nur im Speicher); False = der abgelegte Kopf
+    bytegleich (Rückweg zur Quelle)."""
     from uds7modell import ggml_hf
 
     begleit = (m.manifest.get("begleit") or {}).get(KOPF_BEGLEIT)
@@ -266,7 +271,15 @@ def kopf_laden(m: A.Uds7Modell, pfad: Path | str | None = None) -> tuple[bytes, 
         herkunft = {"ort": pfad.name, "quelle_sha256_geprueft": info["quelle"].get("sha256_geprueft")}
     if ggml_hf.ist_hf(m):   # abgelegter Kopf ohne nextn (etwa aus einer Vorlage): Abbildung ohne MTP-Schicht (12.12.2026)
         m._ggml_mtp = any(k.endswith(".nextn_predict_layers") for k, _, _ in _kopf_teile(kopf)[1])
-    return kopf, {**herkunft, "bytes": len(kopf), "sha256": A.sha(kopf), **tabelle_pruefen(m, kopf)}
+    zahlen = tabelle_pruefen(m, kopf)   # gegen das Manifest vor jeder Kompatkorrektur (die Ablage bleibt, wie sie ist)
+    if not kompat:
+        return kopf, {**herkunft, "bytes": len(kopf), "sha256": A.sha(kopf), **zahlen}
+    kopf, kompat_kv = kopf_kompat(kopf)
+    kopf, kompat_tab, namen = kopf_kompat_tabelle(kopf)
+    m._ggml_namen = namen
+    if kompat_kv or kompat_tab:
+        herkunft["kompat"] = kompat_kv + kompat_tab
+    return kopf, {**herkunft, "bytes": len(kopf), "sha256": A.sha(kopf), **zahlen}
 
 
 def plan(m: A.Uds7Modell, host_fassung: int = HOST_FASSUNG) -> str:
@@ -281,6 +294,8 @@ def plan(m: A.Uds7Modell, host_fassung: int = HOST_FASSUNG) -> str:
         if geteilt and int(host_fassung) < ab:
             raise Uds7ModellFehler(f"{m.name}: {len(geteilt)} Tensoren in Teilarchiven{' und umgeformt' if art == 'V' else ''} (etwa "
                                    f"{geteilt[0]}) -- der Rechenweg ggml braucht Host-Fassung {ab}, vorhanden {host_fassung}")
+    namen = getattr(m, "_ggml_namen", None) or {}   # Kompatkarte aus kopf_laden (kopf_kompat_tabelle)
+    soll = {namen.get(n, n): e for n, e in soll.items() if not (n in namen and namen[n] is None)}
     zeilen = []
     for name, e in sorted(soll.items()):
         if e["art"] == "V":
@@ -328,6 +343,95 @@ def _kopf_teile(kopf: bytes) -> tuple[int, list[tuple[str, bytes, Any]], list[tu
         tab.append((name, ne, int(typ), int(versatz)))
     ausr = int({k: w for k, _, w in kv}.get("general.alignment", 32) or 32)
     return int(version), kv, tab, ausr
+
+
+def _kopf_neu(version: int, kv_roh: list[bytes], tab: list[tuple[str, list[int], int, int]], ausr: int) -> bytes:
+    """GGUF-Kopf aus Schlüsseln (Rohbytes je Eintrag) und Tensortabelle zusammensetzen, bis zur Ausrichtung des Datenteils aufgefüllt."""
+    aus = bytearray(b"GGUF" + struct.pack("<I", version) + struct.pack("<Q", len(tab)) + struct.pack("<Q", len(kv_roh)))
+    aus += b"".join(kv_roh)
+    for name, ne, typ, versatz in tab:
+        b = name.encode("utf-8")
+        aus += (struct.pack("<Q", len(b)) + b + struct.pack("<I", len(ne)) + b"".join(struct.pack("<Q", x) for x in ne)
+                + struct.pack("<I", typ) + struct.pack("<Q", versatz))
+    aus += b"\0" * ((-len(aus)) % ausr)
+    return bytes(aus)
+
+
+#: Ollama-Kennzeichen eines veröffentlichten qwen35/qwen35moe-Kopfs (Ollama v0.40.25 llama/compat/llama-ollama-compat.cpp,
+#: detect_ollama_qwen35 / detect_ollama_qwen35moe; nur gelesen, MIT)
+_QWEN35_KENNZEICHEN = ("vision.block_count", "image_token_id", "ssm.v_head_reordered", "rope.mrope_interleaved")
+
+
+def kopf_kompat(kopf: bytes) -> tuple[bytes, list[str]]:
+    """Ollama-Kompatkorrekturen am GGUF-Kopf, die llama.cpp ohne Ollamas Zusatz braucht -- nur im Speicher beim Laden, die Ablage
+    bleibt unverändert (23.12.2026, Lead). Für qwen35/qwen35moe im Ollama-Format (Kennzeichen wie detect_ollama_qwen35) wie
+    llama-ollama-compat.cpp v0.40.25 apply_qwen35_text_fixes (SHA-256 der gelesenen Datei bf0b956f…):
+    Schritt 1 `attention.head_count_kv` als Feld je Schicht (0 für SSM-Schichten) -> eine u32-Zahl, das Maximum (sonst 2; b13146
+    brach mit 'GGML_ASSERT(t_meta.ne[dim] >= 1)' ab); Schritt 2 `rope.dimension_sections` mit 3 Einträgen -> 4, hinten 0 (b13146:
+    'wrong array length; expected 4, got 3'). Die Tensortabelle bleibt gleich. Rückgabe: Kopf und die Liste der angewandten
+    Korrekturen (leer = Kopf unverändert, dieselben Bytes)."""
+    version, kv, tab, ausr = _kopf_teile(kopf)
+    w = {k: v for k, _, v in kv}
+    arch = w.get("general.architecture")
+    if arch not in ("qwen35", "qwen35moe") or not any(f"{arch}.{k}" in w for k in _QWEN35_KENNZEICHEN):
+        return kopf, []
+
+    def eintrag(schluessel: str, typ: int, wert: bytes) -> bytes:
+        b = schluessel.encode("utf-8")
+        return struct.pack("<Q", len(b)) + b + struct.pack("<I", typ) + wert
+
+    ersatz: dict[str, bytes] = {}
+    was: list[str] = []
+    hkv = f"{arch}.attention.head_count_kv"
+    if isinstance(w.get(hkv), list):
+        m = max((int(x) for x in w[hkv]), default=0) or 2
+        ersatz[hkv] = eintrag(hkv, 4, struct.pack("<I", m))
+        was.append(f"{hkv} Feld ({len(w[hkv])} Einträge) -> {m} (Maximum, wie Ollama)")
+    abschn = f"{arch}.rope.dimension_sections"
+    alt = w.get(abschn)
+    if isinstance(alt, list) and len(alt) == 3:
+        ersatz[abschn] = eintrag(abschn, 9, struct.pack("<I", 5) + struct.pack("<Q", 4) + b"".join(struct.pack("<i", int(x)) for x in [*alt, 0]))
+        was.append(f"{abschn} {alt} -> {[*alt, 0]} (wie Ollama)")
+    if not ersatz:
+        return kopf, []
+    return _kopf_neu(version, [ersatz.get(k, r) for k, r, _ in kv], tab, ausr), was
+
+
+#: Präfixe, die Ollama für qwen35/qwen35moe im Ollama-Format aus dem Textmodell nimmt (apply_qwen35_text_fixes Schritt 5: Bild-/Projektor-
+#: Tensoren und nicht übersetzte MTP-Tensoren, add_skip_prefix)
+_QWEN35_WEG = ("v.", "mm.", "mtp.")
+
+
+def kopf_kompat_tabelle(kopf: bytes) -> tuple[bytes, list[str], dict[str, str | None]]:
+    """Kompatkorrekturen an der Tensortabelle, nur im Speicher (23.12.2026): für qwen35/qwen35moe im Ollama-Format wie
+    llama-ollama-compat.cpp v0.40.25 apply_qwen35_text_fixes Schritt 3 (`blk.N.ssm_dt` -> `blk.N.ssm_dt.bias`, gleiche Form) und
+    Schritt 5 (Tensoren mit v., mm., mtp. nicht ins Textmodell; die MTP-Übersetzung aus Schritt 4 fehlt hier, deshalb ohne MTP).
+    Rückgabe: Kopf, Korrekturen und die Namenskarte Manifestname -> Name im Kopf (None = weggelassen) für `plan`; ohne Korrektur
+    derselbe Kopf, [] und {}."""
+    version, kv, tab, ausr = _kopf_teile(kopf)
+    w = {k: v for k, _, v in kv}
+    arch = w.get("general.architecture")
+    if arch not in ("qwen35", "qwen35moe") or not any(f"{arch}.{k}" in w for k in _QWEN35_KENNZEICHEN):
+        return kopf, [], {}
+    namen: dict[str, str | None] = {}
+    neu_tab = []
+    groesse = {t["name"]: int(t["bytes"]) for t in kopf_tabelle(kopf)}
+    pos = 0   # Versätze neu und lückenlos in Tabellenfolge (gguf_init_from_reader prüft 'expected' Versatz je Tensor)
+    for name, ne, typ, _ in tab:
+        if name.startswith(_QWEN35_WEG):
+            namen[name] = None
+            continue
+        b = groesse[name]
+        if name.endswith(".ssm_dt"):
+            namen[name] = name + ".bias"
+            name = name + ".bias"
+        neu_tab.append((name, ne, typ, pos))
+        pos += (b + ausr - 1) // ausr * ausr
+    if not namen:
+        return kopf, [], {}
+    weg = sum(1 for v in namen.values() if v is None)
+    was = [f"{len(namen) - weg} Tensoren .ssm_dt -> .ssm_dt.bias, {weg} Tensoren v./mm./mtp. nicht im Textmodell (wie Ollama, ohne MTP)"]
+    return _kopf_neu(version, [r for _, r, _ in kv], neu_tab, ausr), was, namen
 
 
 def kopf_mit_mtp(kopf_stamm: bytes, kopf_mtp: bytes) -> bytes:
@@ -391,9 +495,12 @@ def _soll_schicht(m: A.Uds7Modell, s: int) -> list[dict[str, Any]]:
 # --- Host -------------------------------------------------------------------------------------------------------------------------
 
 
-def host_kandidaten(pfad: str | os.PathLike[str] | None = None) -> list[Path]:
+def host_kandidaten(pfad: str | os.PathLike[str] | None = None, ordner: str | os.PathLike[str] | None = None) -> list[Path]:
+    """Suchfolge des Hosts; `ordner` = Ordner von llama.cpp (im fertigen Bibliothekspaket liegt der Host daneben)."""
     name = HOST_NAMEN.get(sys.platform, HOST_SONST)
     aus = [Path(w) for w in (pfad, os.environ.get("UDS7_GGML_HOST")) if w]
+    if ordner:
+        aus.append(Path(ordner).absolute() / name)
     aus.append(Path(__file__).resolve().parent / "_nativ" / name)
     return list(dict.fromkeys(aus))
 
@@ -416,6 +523,32 @@ def _cuda_vorladen(ordner: Path) -> Any:
         return None
 
 
+#: Die CUDA-Laufzeit liegt dem Bibliothekspaket nicht bei; Bezug ist das offizielle Release derselben llama.cpp-Fassung
+CUDA_LAUFZEIT_QUELLE = ("cudart-llama-bin-win-cuda-13.5-x64.zip von https://github.com/ggml-org/llama.cpp/releases/tag/b13146")
+
+
+def cuda_warnen(lib: Any) -> None:
+    """Einmal je Prozess nennen, warum ggml-cuda nicht lädt; nur aufrufen, wenn eine CUDA-Karte verlangt ist (nicht bei cpu, vulkan)."""
+    if getattr(lib, "_cuda_grund", "") and not getattr(lib, "_cuda_gewarnt", False) and sys.stderr is not None:
+        lib._cuda_gewarnt = True
+        print(f"uds7modell: WARNUNG: {lib._cuda_grund}", file=sys.stderr, flush=True)
+
+
+def cuda_grund(ordner: Path) -> str:
+    """Warum `ggml-cuda.dll` nicht lädt (nur Windows, nach gescheitertem `_cuda_vorladen`): die cuBLAS-Dateien, deren Namen in der
+    Bibliothek stehen und im Ordner fehlen; leer ohne ggml-cuda.dll."""
+    dll = Path(ordner) / "ggml-cuda.dll"
+    if sys.platform != "win32" or not dll.is_file():
+        return ""
+    namen = sorted({n.decode() for n in re.findall(rb"cublas(?:Lt)?64_\d+\.dll", dll.read_bytes())})
+    fehlt = [n for n in namen if not (Path(ordner) / n).is_file()]
+    if fehlt:
+        return (f"ggml-cuda.dll lädt nicht, weil die CUDA-Laufzeit fehlt: {', '.join(fehlt)}. Sie liegt nicht bei; {CUDA_LAUFZEIT_QUELLE} "
+                f"nach {ordner} entpacken")
+    return ("ggml-cuda.dll lädt nicht, obwohl die CUDA-Laufzeit im Ordner liegt; fehlt das Microsoft Visual C++ Redistributable (x64), "
+            "oder passen die Dateien nicht zusammen?")
+
+
 def host(pfad: str | os.PathLike[str] | None = None, llama_ordner: str | os.PathLike[str] | None = None) -> Any:
     """Den Host laden und mit llama.cpp (Ordner) und der UDiSCo-Bibliothek öffnen (einmal je Prozess)."""
     with _HOST_SPERRE:
@@ -425,7 +558,7 @@ def host(pfad: str | os.PathLike[str] | None = None, llama_ordner: str | os.Path
         if not ordner or not Path(ordner).is_dir():
             raise Uds7ModellFehler("Rechenweg ggml: Ordner von llama.cpp fehlt (Tempo ggml_ordner oder Umgebung UDS7_GGML_LLAMA)")
         gruende = []
-        for k in host_kandidaten(pfad):
+        for k in host_kandidaten(pfad, ordner):
             if not k.is_file():
                 gruende.append(f"{k}: fehlt")
                 continue
@@ -467,17 +600,40 @@ def host(pfad: str | os.PathLike[str] | None = None, llama_ordner: str | os.Path
                                   ("u7g_op_offload_setzen", None, [c.c_int])):
             f = getattr(lib, name)
             f.restype, f.argtypes = rueck, args
+        for name, rueck, args in MOE_CPU_ANTEIL_SYMBOLE + UBATCH_SYMBOLE + PROMPTWEG_SYMBOLE + SWA_SYMBOLE + WIEDER_SYMBOLE:   # ohne neue Fassung: optional, Abfrage über das Symbol
+            if hasattr(lib, name):
+                f = getattr(lib, name)
+                f.restype, f.argtypes = rueck, args
         if lib.u7g_fassung() != HOST_FASSUNG:
             raise Uds7ModellFehler(f"Host {k}: Fassung {lib.u7g_fassung()} statt {HOST_FASSUNG}")
         lib.u7g_protokoll(int(os.environ.get("UDS7_GGML_PROTOKOLL", "1")))
         udisco = nativ.bibliothek()._uds7modell_pfad
         lib._cuda_backend = _cuda_vorladen(Path(ordner))
+        lib._cuda_grund = cuda_grund(Path(ordner)) if lib._cuda_backend is None else ""
         r = lib.u7g_oeffnen(str(Path(ordner)).encode("utf-8"), str(udisco).encode("utf-8"))
         if r != 0:
             raise Uds7ModellFehler(f"Host uds7_ggml: {lib.u7g_fehler().decode('utf-8', 'replace')} ({r})")
         lib._pfad, lib._llama, lib._udisco = str(k), str(ordner), str(udisco)
         _HOST["lib"] = lib
         return lib
+
+
+def _spek_vorladen(ordner: str | os.PathLike[str]) -> tuple[Any, str]:
+    """`llama-common` aus dem Ordner von llama.cpp laden (Linux, macOS): `uds7_spec` trägt keinen Baupfad, der Lader des Systems fände
+    sie sonst nur über LD_LIBRARY_PATH. Einmal geladen, löst er die Abhängigkeit über den Namen in der Bibliothek auf (wie bei llama,
+    das der Host schon geöffnet hat). (Bibliothek oder None, Grund)"""
+    name = "libllama-common.dylib" if sys.platform == "darwin" else "libllama-common.so"
+    kandidaten = [Path(ordner) / name, *sorted(Path(ordner).glob(name + ".*"))]
+    gruende = []
+    for k in kandidaten:
+        if not k.is_file():
+            gruende.append(f"{k}: fehlt")
+            continue
+        try:
+            return c.CDLL(str(k)), ""
+        except OSError as f:
+            gruende.append(f"{k}: {f}")
+    return None, "; ".join(gruende)
 
 
 def spek_bibliothek(lib: Any, pfad: str | os.PathLike[str] | None = None) -> Any:
@@ -488,9 +644,13 @@ def spek_bibliothek(lib: Any, pfad: str | os.PathLike[str] | None = None) -> Any
             return _HOST["spek"]
         name = SPEC_NAMEN.get(sys.platform, SPEC_SONST)
         kandidaten = [Path(w) for w in (pfad, os.environ.get("UDS7_GGML_SPEC")) if w] + [Path(lib._pfad).parent / name]
+        gruende, common = [], None
         if sys.platform == "win32":
             os.add_dll_directory(lib._llama)
-        gruende = []
+        elif any(k.is_file() for k in kandidaten):
+            common, grund = _spek_vorladen(lib._llama)
+            if grund:   # kein Abbruch: ein eigener Bau kann seinen Pfad selbst tragen
+                gruende.append(grund)
         for k in dict.fromkeys(kandidaten):
             if not k.is_file():
                 gruende.append(f"{k}: fehlt")
@@ -513,9 +673,11 @@ def spek_bibliothek(lib: Any, pfad: str | os.PathLike[str] | None = None) -> Any
                                    ("u7s_lehrer", c.c_int, [I64, P, c.c_int, P, c.c_int, c.c_int, P, c.c_int, P, P, P, P])):
             f = getattr(s, fname)
             f.restype, f.argtypes = rueck, args
+        if hasattr(s, "u7s_promptweg_setzen"):   # ohne neue Fassung: optional (Weg je Prompt-Länge)
+            s.u7s_promptweg_setzen.restype, s.u7s_promptweg_setzen.argtypes = c.c_int, [I64, c.c_int]
         if s.u7s_fassung() != SPEC_FASSUNG:
             raise Uds7ModellFehler(f"uds7_spec {k}: Fassung {s.u7s_fassung()} statt {SPEC_FASSUNG}")
-        s._pfad = str(k)
+        s._pfad, s._common = str(k), common
         _HOST["spek"] = s
         return s
 
@@ -617,12 +779,16 @@ def cpu_moe_waehlen(groessen: dict[str, int], frei: int, reserve_gb: float = RES
 KV_BYTES = {"f16": 2.0, "q8_0": 34 / 32, "q4_0": 18 / 32}
 
 
-def kontext_bedarf(md: dict[str, Any], n_ctx: int, kv: str | None = None, n_rs: int = 0) -> int:
+def kontext_bedarf(md: dict[str, Any], n_ctx: int, kv: str | None = None, n_rs: int = 0, swa_ubatch: int | None = None) -> int:
     """Kartenbytes des Kontexts aus den GGUF-Metadaten (Auftrag 12.12.2026, dichte Modelle): K/V-Cache der Aufmerksamkeitsschichten
     (n_ctx × head_count_kv × (key_length + value_length) × Bytes je Wert; mit full_attention_interval nur jede n-te Stammschicht)
     und die Zustände rekurrenter Schichten (ssm.*: state_size × inner_size × 4 Byte, Faltung (conv_kernel - 1) × (inner_size +
     2 × group_count × state_size) × 4 Byte je Zustand, `n_rs` zusätzliche Zustände der Spekulation). Gegenprobe qwen3.8:27b (Ollama-
-    Protokoll 12.12.2026, 4096 Zellen): K/V 256,00 MiB, gerechnet 256,00 MiB. Ohne die Schlüssel: 0."""
+    Protokoll 12.12.2026, 4096 Zellen): K/V 256,00 MiB, gerechnet 256,00 MiB. Ohne die Schlüssel: 0.
+    `swa_ubatch` (23.12.2026): kleiner SWA-Cache (swa_full aus, wie llama-server/Ollama) mit diesem Teilschritt -- Schichten mit
+    attention.sliding_window_pattern True haben dann min(n_ctx, n_swa + n_ubatch) Zellen, auf 256 aufgerundet (llama-kv-cache-iswa.cpp
+    b13146); None = voller SWA-Cache (n_ctx Zellen). Mit Muster je Schicht gerechnet: attention.key_length_swa/value_length_swa für
+    SWA-Schichten und head_count_kv je Schicht (Gegenprobe Gemma4-12B, 12288 Zellen: voll 4.032 MiB, klein 592 MiB)."""
     arch = md.get("general.architecture")
     if not arch or f"{arch}.block_count" not in md:
         return 0
@@ -635,11 +801,31 @@ def kontext_bedarf(md: dict[str, Any], n_ctx: int, kv: str | None = None, n_rs: 
         return max(int(x) for x in w) if isinstance(w, list) else int(w or 0)
 
     stamm = g("block_count") - g("nextn_predict_layers")
+    # 23.12.2026 (inkling2_loop): die Schleife über [loop.start, loop.end) belegt je weiteren Durchlauf eigene Cache-Plätze
+    # (llama.cpp b13146 src/models/inkling2-loop.cpp: n_slot = n_phys + (n_passes - 1) * (core_end - core_start))
+    if g("loop.count") > 1 and g("loop.end") > g("loop.start"):
+        stamm += (g("loop.count") - 1) * (g("loop.end") - g("loop.start"))
     intervall = g("full_attention_interval")
     n_attn = stamm // intervall if intervall > 0 else stamm
     kopf_dim = g("attention.key_length") or g("embedding_length") // max(1, g("attention.head_count"))
     wert_dim = g("attention.value_length") or kopf_dim
     aus = int(n_attn * int(n_ctx) * g("attention.head_count_kv") * (kopf_dim + wert_dim) * KV_BYTES[name])
+    muster = md.get(f"{arch}.attention.sliding_window_pattern")
+    n_swa = g("attention.sliding_window")
+    if isinstance(muster, list) and n_swa > 0 and intervall <= 0:
+        # je Cache-Platz die physische Schicht (Schleifenplätze wie inkling2-loop.cpp layer_phys); SWA-Schichten mit eigenen Maßen und
+        # mit kleinem Cache nur n_swa + n_ubatch Zellen (voll: n_ctx)
+        n_phys = g("block_count") - g("nextn_predict_layers")
+        start, ende = g("loop.start"), g("loop.end")
+        hkv = md.get(f"{arch}.attention.head_count_kv")
+        zellen_swa = int(n_ctx) if swa_ubatch is None else min(int(n_ctx), -(-(n_swa + int(swa_ubatch)) // 256) * 256)
+        aus = 0
+        for il in range(stamm):
+            p = il if il < n_phys else start + (il - n_phys) % (ende - start)
+            ist_swa = bool(muster[p]) if p < len(muster) else False
+            h = int(hkv[p]) if isinstance(hkv, list) else g("attention.head_count_kv")
+            dims = (g("attention.key_length_swa") or kopf_dim) + (g("attention.value_length_swa") or wert_dim) if ist_swa else kopf_dim + wert_dim
+            aus += int((zellen_swa if ist_swa else int(n_ctx)) * h * dims * KV_BYTES[name])
     if g("ssm.state_size") and g("ssm.inner_size"):
         n_rek = stamm - n_attn
         zustand = g("ssm.state_size") * g("ssm.inner_size") * 4
@@ -714,15 +900,25 @@ class GgufTokenizer:
         self._ids = {t: i for i, t in enumerate(tokens)}
         self._stuecke: dict[int, bytes] = {}
 
-    def kodieren(self, text: str) -> list[int]:
+    def kodieren(self, text: str, *, sondertoken: bool = False) -> list[int]:
         roh = text.encode("utf-8")
         n = len(roh) + 16
         while True:
             puffer = (c.c_int32 * n)()
-            k = int(self._ll.llama_tokenize(self._vocab, roh, len(roh), puffer, n, False, True))
+            k = int(self._ll.llama_tokenize(self._vocab, roh, len(roh), puffer, n, bool(sondertoken), True))
             if k >= 0:
                 return list(puffer[:k])
             n = -k
+
+    def prompt_kodieren(self, text: str) -> list[int]:
+        """Ganzer Prompt wie llama-server/Ollama: `add_special` nach der Vokabel (tokenizer.ggml.add_bos_token bzw. Vorgabe des
+        Vokabeltyps), also BOS vorn, wenn das Modell es verlangt; beginnt der gerenderte Text schon mit BOS, bleibt es bei einem.
+        Ohne BOS rechnet Gemma4 außerhalb seiner Verteilung (23.12.2026: Teacher-Forcing gegen llama.cpp b13146 gab ohne BOS
+        Ausgaben wie '..1111' und '----')."""
+        ids = self.kodieren(text, sondertoken=True)
+        if len(ids) >= 2 and ids[0] == ids[1] and self.kodieren(text)[:1] == ids[:1]:
+            del ids[0]
+        return ids
 
     def _stueck(self, i: int) -> bytes:
         s = self._stuecke.get(i)
@@ -783,6 +979,7 @@ class GgmlModell:
         self.spek: Any = None        # Bibliothek uds7_spec (MTP), gesetzt von laden()
         self.spek_handle = 0
         self.spek_an = True          # False: dieselbe geladene Fassung ohne Spekulation rechnen (Gegenprobe im selben Prozess)
+        self.wieder: dict[str, Any] = {"uebernommen": 0, "neu_gerechnet": 0, "rueckfall": None}   # letzter prefill
 
     @property
     def name(self) -> str:
@@ -811,6 +1008,8 @@ class GgmlModell:
         ende = np.ascontiguousarray(np.asarray(sorted(self.ende), dtype=np.int32))
         aus = np.zeros(max(1, grenze), dtype=np.int32)
         werte = (c.c_double * 6)()
+        if hasattr(self.lib, "u7g_prefill_wieder_vergessen"):   # uds7_spec rechnet denselben llama_context: Speicher gilt danach als unbekannt
+            self.lib.u7g_prefill_wieder_vergessen(self.kontext)
         n = int(self.spek.u7s_erzeugen(self.spek_handle, arr.ctypes.data, len(arr), int(grenze), ende.ctypes.data, len(ende),
                                        aus.ctypes.data, len(aus), werte))
         if n < 0:
@@ -877,8 +1076,17 @@ class GgmlModell:
         return np.ctypeslib.as_array(self.lib.u7g_logits(self.kontext), shape=(self.n_vocab,)).copy()
 
     def prefill(self, ids: Sequence[int]) -> int:
+        """Prompt rechnen; mit Ladestand prompt_wieder an bleibt der gemeinsame Anfang mit dem vorigen Lauf im Speicher (u7g_prefill_wieder),
+        `self.wieder` nennt übernommene Token und Grund eines vollen Neurechnens."""
         arr = np.ascontiguousarray(np.asarray(ids, dtype=np.int32))
-        r = int(self.lib.u7g_prefill(self.kontext, arr.ctypes.data, len(arr)))
+        if (self.tempo.get("prompt_wieder") or {}).get("wert"):
+            r = int(self.lib.u7g_prefill_wieder(self.kontext, arr.ctypes.data, len(arr)))
+            info = (c.c_int32 * 3)()
+            self.lib.u7g_prefill_wieder_info(self.kontext, info, 3)
+            self.wieder = {"uebernommen": int(info[0]), "neu_gerechnet": len(arr) - int(info[0]), "rueckfall": WIEDER_GRUENDE.get(int(info[1]))}
+        else:
+            r = int(self.lib.u7g_prefill(self.kontext, arr.ctypes.data, len(arr)))
+            self.wieder = {"uebernommen": 0, "neu_gerechnet": len(arr), "rueckfall": None}
         if r < 0:
             raise self._fehler("prefill", r)
         return r
@@ -920,6 +1128,10 @@ class GgmlModell:
             return {"text": text, "ids": aus, "tokens_prompt": len(ids), "tokens_antwort": len(aus), "fertig_grund": grund,
                     "prompt_s": round(sp["prompt_s"], 4), "erzeugen_s": round(erzeugt_s, 4), "dauer_s": round(dauer, 4),
                     "prefill_token_je_s": round((len(ids) - 1) / sp["prompt_s"], 3) if sp["prompt_s"] > 0 else None,
+                    # Prefill-Option in beiden Wegen (-12-22T06:40): uds7_spec leert den Speicher und rechnet den
+                    # Prompt ganz neu; mit Tempo ggml_prompt_wieder an steht der Grund im Ergebnis statt still zu fehlen
+                    "prompt_wieder": {"uebernommen": 0, "neu_gerechnet": len(ids),
+                                      "rueckfall": MTP_WIEDER_GRUND if (self.tempo.get("prompt_wieder") or {}).get("wert") else None},
                     **lader.token_rate(len(aus), int(len(sp["ids"]) < grenze), erzeugt_s),
                     "mtp": {k: sp[k] for k in ("entworfen", "angenommen", "pruefschritte", "annahme_je_schritt", "entwurf_je_schritt")}
                     | {"annahmequote": round(sp["angenommen"] / sp["entworfen"], 4) if sp["entworfen"] else None,
@@ -936,6 +1148,7 @@ class GgmlModell:
                     return lader.naechstes_np(z, optionen, rng)
             return argmax
 
+        self.wieder = {"uebernommen": 0, "neu_gerechnet": len(ids), "rueckfall": None}   # prefill setzt es neu
         t0 = time.perf_counter()
         nxt = waehlen(self.prefill(ids))
         t_prompt = time.perf_counter() - t0
@@ -964,7 +1177,8 @@ class GgmlModell:
         erzeugt_s = dauer - t_prompt
         erg = {"text": text, "ids": aus, "tokens_prompt": len(ids), "tokens_antwort": len(aus), "fertig_grund": grund,
                "prompt_s": round(t_prompt, 4), "erzeugen_s": round(erzeugt_s, 4), "dauer_s": round(dauer, 4),
-               "prefill_token_je_s": round(len(ids) / t_prompt, 3) if t_prompt > 0 else None,
+               "prefill_token_je_s": round(self.wieder["neu_gerechnet"] / t_prompt, 3) if t_prompt > 0 else None,
+               "prompt_wieder": dict(self.wieder),
                **lader.token_rate(len(aus), ende_erzeugt, erzeugt_s)}
         if logit_schritte:
             erg["logits"] = np.stack(gesammelt) if gesammelt else np.zeros((0, self.n_vocab), dtype=np.float32)
@@ -977,7 +1191,7 @@ class GgmlModell:
         optionen = dict(optionen or {})
         unbekannt = sorted(k for k in optionen if k not in lader.OPTIONEN)
         prompt, info = lader.prompt_bauen(self.modell, nachrichten, optionen)
-        ids = self.tok.kodieren(prompt)
+        ids = lader.prompt_ids(self.tok, prompt)
         with self._sperre:
             erg = self.erzeugen(ids, optionen=optionen, teilstueck=teilstueck)
         erg.pop("ids", None)
@@ -1175,6 +1389,101 @@ def moe_vorwaermen(gm: Any, n: int, n_ctx: int, cache_an: bool) -> dict[str, Any
             "zaehler_vorher": vorher, "zaehler_nachher": gm.moe_cache_zaehler()}
 
 
+#: CPU-Anteil der Fehlgriffe des Expertencaches (upstream moe_cache_cpu_share, [EXPERIMENTAL]): Setzer und Leser im Host ohne neue
+#: Fassungsnummer (Kern-), deshalb optional gebunden; ein älterer Host ohne die Symbole lehnt einen Anteil > 0 ab
+MOE_CPU_ANTEIL_SYMBOLE = (("u7g_moe_cache_cpu_anteil_setzen", None, [c.c_float]), ("u7g_moe_cache_cpu_anteil", c.c_float, []))
+
+
+def moe_cpu_anteil_vorgabe(tempo: dict[str, Any], cache_mib: int) -> tuple[float, str]:
+    """(Anteil, Grund) für `u7g_moe_cache_cpu_anteil_setzen` aus Tempo ggml_moe_cpu_anteil: None oder 0 = jeder Fehlgriff wird
+    hochgeladen (bisheriger Weg); eine Zahl in (0, 1] = sobald der Cache voll ist, rechnet die CPU diesen Anteil der Fehlgriffe aus
+    den Host-Experten, die Karte gleichzeitig die Treffer -- kein Bustransport für diese Fehlgriffe, dafür sucht der Cache auf dem
+    Host (eine Synchronisation je Schicht). Ein Anteil ohne Expertencache ist ein Fehler, kein stiller Rückfall. Gemessen 22.12.2026
+    (Qwen4 Q4_K_M, Karte 0): Anteil 1,0/0,9 erzeugt langsamer als Anteil 0 -- verworfen beim Erzeugen, bleibt als Schalter, keine
+    automatische Wahl."""
+    w = tempo.get("ggml_moe_cpu_anteil")
+    if w is None or w is False or w == "aus":
+        return 0.0, "aus: Fehlgriffe werden hochgeladen"
+    if isinstance(w, bool) or not isinstance(w, (int, float)) or not (0.0 <= float(w) <= 1.0):
+        raise Uds7ModellFehler(f"ggml_moe_cpu_anteil {w!r}: None, \"aus\" oder eine Zahl von 0 bis 1")
+    if float(w) == 0.0:
+        return 0.0, "vorgegeben: 0 (Fehlgriffe werden hochgeladen)"
+    if not cache_mib:
+        raise Uds7ModellFehler(f"ggml_moe_cpu_anteil {w!r}: braucht den Expertencache (ggml_moe_cache \"frei\" oder MiB)")
+    return float(w), "vorgegeben"
+
+
+UBATCH_SYMBOLE = (("u7g_ubatch_setzen", None, [c.c_int]), ("u7g_ubatch", c.c_int, []))
+
+
+def ubatch_vorgabe(tempo: dict[str, Any]) -> tuple[int, str]:
+    """(Wert für u7g_ubatch_setzen, Grund) aus Tempo ggml_ubatch: None = 0 (Vorgabe min(ggml_batch, 512)); sonst eine ganze Zahl
+    von 1 bis ggml_batch (Teilschritt des Prefills). Liegen Experten mit op_offload im RAM, trägt ggml-cuda sie je Teilschritt über
+    den Bus; ein größerer Teilschritt teilt diese Fracht auf mehr Token, kostet aber Rechenpuffer auf der Karte (Reserve). Gemessen:
+    noch nicht (UNVERIFIED), deshalb keine automatische Wahl."""
+    w = tempo.get("ggml_ubatch")
+    if w is None:
+        return 0, "Vorgabe: min(ggml_batch, 512)"
+    batch = int(tempo.get("ggml_batch") or BATCH)
+    if isinstance(w, bool) or not isinstance(w, int) or not 1 <= w <= batch:
+        raise Uds7ModellFehler(f"ggml_ubatch {w!r}: None oder eine ganze Zahl von 1 bis ggml_batch ({batch})")
+    return int(w), "vorgegeben"
+
+
+PROMPTWEG_SYMBOLE = (("u7g_promptweg_setzen", None, [c.c_int]), ("u7g_promptweg", c.c_int, []))
+SWA_SYMBOLE = (("u7g_swa_full_setzen", None, [c.c_int]), ("u7g_swa_full", c.c_int, []))
+#: gemeinsamer Prompt-Anfang (23.12.2026, ohne neue Fassung): u7g_prefill_wieder(kontext, ids, n), u7g_prefill_wieder_info(kontext, aus, 3)
+WIEDER_SYMBOLE = (("u7g_prefill_wieder", c.c_int, [c.c_int64, c.c_void_p, c.c_int]),
+                  ("u7g_prefill_wieder_info", c.c_int, [c.c_int64, c.c_void_p, c.c_int]),
+                  ("u7g_prefill_wieder_vergessen", None, [c.c_int64]))
+#: Grund im MTP-Weg: uds7_spec (u7s_erzeugen) leert den Speicher und rechnet den Prompt immer ganz neu
+MTP_WIEDER_GRUND = "MTP-Weg (uds7_spec) rechnet den Prompt ganz neu"
+#: Gründe des vollen Neurechnens aus u7g_prefill_wieder_info
+WIEDER_GRUENDE = {0: None, 1: "Speicher lehnt teilweises Entfernen ab (rekurrent/hybrid)", 2: "SWA-Fenster vor der Abweichung fehlt",
+                  3: "llama.cpp ohne llama_memory_seq_rm/seq_pos_min/model_n_swa", 4: "gemeinsamer Anfang kürzer als ein Teilschritt"}
+
+
+def prompt_wieder_vorgabe(tempo: dict[str, Any], lib: Any) -> tuple[bool, str]:
+    """(an, Grund) für Tempo ggml_prompt_wieder: None/False/0/'aus' = aus (Vorgabe), True/1/'an' = an, wenn der Host
+    u7g_prefill_wieder kennt. Vorgabe aus (23.12.2026): mit der Wiederverwendung wich gemma4 auf Karte 1 in einer Chatfolge um bis zu
+    8,03 ab (43/48), weil die übernommenen Token in anderen Teilschritten entstanden waren; der Host übernimmt seitdem nur bis zur
+    Teilschrittgrenze (Grund 4 darunter), die Gleichheit für alle Fälle ist noch nicht belegt."""
+    w = tempo.get("ggml_prompt_wieder")
+    if w is None:
+        return False, "Vorgabe: aus"
+    if w in (False, 0, "aus"):
+        return False, "Tempo ggml_prompt_wieder aus"
+    if w not in (True, 1, "an"):
+        raise Uds7ModellFehler(f"ggml_prompt_wieder {w!r}: None, 'an' oder 'aus'")
+    if not hasattr(lib, "u7g_prefill_wieder"):
+        return False, "Host ohne u7g_prefill_wieder"
+    return True, "vorgegeben"
+
+
+def swa_ubatch(lib: Any, tempo: dict[str, Any]) -> int | None:
+    """Teilschritt des kleinen SWA-Caches für `kontext_bedarf` oder None (voller SWA-Cache): Tempo ggml_swa_full True = voll; ohne
+    Angabe klein wie llama-server/Ollama (common.h swa_full = false), wenn der Host u7g_swa_full_setzen kennt (23.12.2026: Gemma4-12B
+    mit vollem SWA-Cache 11,1 statt 9,0 GB, 43,5 statt 49,8 Token/s gegen Ollama ohne Entwurf); ein älterer Host rechnet voll."""
+    if tempo.get("ggml_swa_full") or not hasattr(lib, "u7g_swa_full_setzen"):
+        return None
+    return ubatch_vorgabe(tempo)[0] or min(int(tempo.get("ggml_batch") or BATCH), 512)
+
+
+def promptweg_vorgabe(tempo: dict[str, Any], cache_mib: int) -> tuple[int, str]:
+    """(Wert für u7g_promptweg_setzen, Grund) aus Tempo ggml_promptweg: None/0/"aus" = 0 (aus, Vorgabe); sonst eine ganze Zahl
+    ab 2 -- Prompts mit 2 bis n-1 Token rechnen ohne Expertencache und ohne op_offload (Experten im RAM auf der CPU), ab n und beim
+    Erzeugen wie bisher. Nur mit ggml_moe_cache. Anlass 22.12.2026: im Cache-Weg kam der Prefill kurzer Prompts auf 100-130 statt
+    rund 400 Token/s der Vorgabe (Qwen4); Tempo des Wegs selbst UNVERIFIED, deshalb keine automatische Wahl."""
+    w = tempo.get("ggml_promptweg")
+    if w is None or w == "aus" or w == 0:
+        return 0, "Vorgabe: aus"
+    if isinstance(w, bool) or not isinstance(w, int) or w < 2:
+        raise Uds7ModellFehler(f"ggml_promptweg {w!r}: None, 'aus' oder eine ganze Zahl ab 2")
+    if not cache_mib:
+        raise Uds7ModellFehler(f"ggml_promptweg {w}: nur mit Expertencache (ggml_moe_cache)")
+    return int(w), "vorgegeben"
+
+
 def moe_cache_vorgabe(tempo: dict[str, Any]) -> tuple[int, int]:
     """(mib, reserve_mib) für `u7g_moe_cache_setzen` aus der Vorgabe: None/0/"aus" aus, "frei" (oder -1) nach freiem
     Kartenspeicher, sonst feste Größe in MiB."""
@@ -1197,6 +1506,67 @@ def moe_cache_vorgabe(tempo: dict[str, Any]) -> tuple[int, int]:
 #: Der Vorgabeweg (ohne "ring") bleibt unverändert. Gemessen Reihe 4 (qwen4 Q4_K_M, Ring mit MTP n 1, Karte 0, an 6 Kerne gebunden, je
 #: 3 Läufe, Kennzahl A = Summe Token / Summe Erzeugungszeit): mit beiden 81,13 Token/s (Spanne 3,30), Ring ohne beides 65,80 (Spanne
 #: 4,93), privat höchstens 19.584 MiB; Gleichstand mit dem Vorgabeweg UNVERIFIED (Bezug 14.12. ungebunden 82,93).
+#: Cache-Weg auf 16-GB-Karten (Entscheidung der ): größerer Teilschritt des Prefills als Vorgabe, wenn der Aufrufer
+#: weder ggml_batch noch ggml_ubatch noch ggml_moe_cache_reserve_mib setzt. Gemessen 22.12.2026 (Karte 0, RTX 5060 Ti 16 GB, gegen
+#: Teilschritt 128): Qwen4 7626 Token Prefill 344 -> 1156-1172, Eigenmodell 11080 Token 680 -> 2528-2535 Token/s, Erzeugen gleich;
+#: rentabilitaet.abwaegen (Rundenzeit Prompt + 256 Token): Gewinn lange Runde 63,5 %, Verlust kurze Runde 5,1 % bzw. 0,8 %, rentabel
+#: (Beleg beleg-ub1024-rentabilitaet-20261222.kiz). Andere Kartengrößen ungemessen: dort bleibt es bei der bisherigen Vorgabe
+CACHE_TEILSCHRITT_VORGABEN: dict[str, int] = {"ggml_batch": 1024, "ggml_ubatch": 1024, "ggml_moe_cache_reserve_mib": 2048}
+CACHE_TEILSCHRITT_KARTE_GIB = (15.0, 17.0)   # Gesamtspeicher der Karte, für den die Vorgabe gemessen ist (16-GB-Klasse)
+
+
+def cache_teilschritt_vorgaben(tempo: dict[str, Any], cache_mib: int, karte_gesamt_bytes: int) -> tuple[dict[str, Any], dict[str, Any]]:
+    """(Tempo, Vermerk): im Cache-Weg (cache_mib != 0) auf einer Karte der 16-GB-Klasse die `CACHE_TEILSCHRITT_VORGABEN`, wenn keiner
+    der drei Werte vorgegeben ist; sonst das Tempo unverändert und der Grund im Vermerk. Das übergebene Tempo bleibt unberührt."""
+    gib = karte_gesamt_bytes / 2**30
+    if not cache_mib:
+        return tempo, {"gesetzt": False, "grund": "ohne Expertencache"}
+    if any(tempo.get(k) is not None for k in CACHE_TEILSCHRITT_VORGABEN):
+        return tempo, {"gesetzt": False, "grund": "vorgegeben"}
+    if not CACHE_TEILSCHRITT_KARTE_GIB[0] <= gib < CACHE_TEILSCHRITT_KARTE_GIB[1]:
+        return tempo, {"gesetzt": False, "grund": f"Karte {gib:.1f} GiB: ungemessen, bisherige Vorgabe"}
+    return {**tempo, **CACHE_TEILSCHRITT_VORGABEN}, {"gesetzt": True, "grund": "Cache-Weg 16-GB-Karte (gemessen 22.12.2026)",
+                                                     **CACHE_TEILSCHRITT_VORGABEN}
+
+
+#: Teilschritt ohne Expertencache, wenn das Modell ganz auf der Karte liegt (Auftrag der ): gemessen auf Karte 1
+#: (RTX 5060 Ti 16 GB, PCIe Gen4 x4), Qwen3.6-35B-A3B UD-Q3_K_S, Vorgabe cpu_moe 0 / ub 128 gegen batch+ubatch 1024 (der Lader legt dann
+#: selbst 1 Schicht Experten in den RAM): 7615 Token Prefill 1663 -> 3263 Token/s, kurz 578 -> 583, Erzeugen 96,5 -> 95,7 bzw.
+#: 102,1 -> 102,9; rentabilitaet.abwaegen (Rundenzeit Prompt + 256 Token): Gewinn lange Runde 30,71 %, kurze Runde 0,78 % schneller,
+#: rentabel (Beleg beleg-ub1024-ganz-karte-rentabilitaet-20261222.kiz). Nur 16-GB-Klasse und nur, wenn weder batch/ubatch noch
+#: cpu_moe noch die Kartenreserve vorgegeben sind. Gegenmessung Karte 0 am 23.12.2026: mit 2 Schichten im RAM langsamer und ungenauer
+#: (siehe `laden`), deshalb nur noch, wenn das Modell auch mit 1024 ganz auf der Karte bleibt
+GANZ_TEILSCHRITT_VORGABEN: dict[str, int] = {"ggml_batch": 1024, "ggml_ubatch": 1024}
+#: Zweite Wahl für MoE-Modelle, wenn 1024 nicht ganz auf die Karte passt, 256 aber schon. Gemessen 23.12.2026, Karte 0, Qwen3.6-35B-A3B
+#: UD-Q3_K_S, je zweimal: rund 7630 Token Prefill 1705/1717 -> 2262/2244 Token/s, Erzeugen gleich (98), kurz gleich bei gleichem
+#: Kartentakt (rund 86 Token/s bei 1,8 GHz, 99 bei 2,45 GHz), 24 von 24 Aufgaben richtig, VRAM-Spitze +124 MiB
+GANZ_TEILSCHRITT_KLEIN: dict[str, int] = {"ggml_batch": 256, "ggml_ubatch": 256}
+
+
+def ganz_teilschritt_vorgaben(tempo: dict[str, Any], cache_mib: int, karte_gesamt_bytes: int,
+                              cpu_moe_auto: Callable[[], int],
+                              cpu_moe_klein: Callable[[], int] | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
+    """(Tempo, Vermerk): ohne Expertencache (cache_mib == 0) auf einer Karte der 16-GB-Klasse die `GANZ_TEILSCHRITT_VORGABEN`, wenn das
+    Modell auch mit diesen Vorgaben ganz auf der Karte liegt (`cpu_moe_auto()` == 0, aufgerufen nur, wenn alles andere passt) und
+    weder ggml_batch, ggml_ubatch, ggml_cpu_moe noch ggml_reserve_gb vorgegeben sind; passt es nur mit `GANZ_TEILSCHRITT_KLEIN`
+    (`cpu_moe_klein()` == 0), diese; sonst das Tempo unverändert (dasselbe Objekt)."""
+    gib = karte_gesamt_bytes / 2**30
+    if cache_mib:
+        return tempo, {"gesetzt": False, "grund": "Expertencache (eigene Vorgabe cache_teilschritt)"}
+    if any(tempo.get(k) is not None for k in ("ggml_batch", "ggml_ubatch", "ggml_cpu_moe", "ggml_reserve_gb")):
+        return tempo, {"gesetzt": False, "grund": "vorgegeben"}
+    if not CACHE_TEILSCHRITT_KARTE_GIB[0] <= gib < CACHE_TEILSCHRITT_KARTE_GIB[1]:
+        return tempo, {"gesetzt": False, "grund": f"Karte {gib:.1f} GiB: ungemessen, bisherige Vorgabe"}
+    n = int(cpu_moe_auto())
+    if n != 0 and cpu_moe_klein is not None and int(cpu_moe_klein()) == 0:
+        return {**tempo, **GANZ_TEILSCHRITT_KLEIN}, {"gesetzt": True, "grund": f"ganz auf der Karte nur mit 256, mit 1024 cpu_moe {n} "
+                                                     "(gemessen 23.12.2026)", **GANZ_TEILSCHRITT_KLEIN}
+    if n != 0:
+        return tempo, {"gesetzt": False, "grund": f"mit batch/ubatch 1024 nicht ganz auf der Karte (cpu_moe {n})"}
+    return {**tempo, **GANZ_TEILSCHRITT_VORGABEN}, {"gesetzt": True, "grund": "ganz auf der Karte, 16-GB-Karte (gemessen 22.12.2026)",
+                                                    **GANZ_TEILSCHRITT_VORGABEN}
+
+
 RING_VORGABEN: dict[str, int] = {"ggml_moe_vorwaermen": 512, "ggml_moe_cache_reserve_mib": 1024}
 RING_VORGABE_GRUND = "Vorgabe des Ringwegs (Reihe 4, 15.12.2026)"
 
@@ -1486,6 +1856,23 @@ def mtp_vorgabe(w: Any, md: dict[str, Any], namen: Iterable[str], art: str) -> t
     return "eigen", "eigen: dichtes Modell mit nextn-Schicht (Token gleich ohne/mit Spekulation belegt an qwen3.8:27b, n_max 3)"
 
 
+def mtp_mit_bibliothek(wahl: Any, grund: str, laden: Callable[[], Any]) -> tuple[Any, str]:
+    """(ggml_mtp, Grund) nach dem Laden von `uds7_spec`: bei der automatischen Wahl "eigen" ohne nutzbare Bibliothek ohne Spekulation
+    weiter, mit Grund im Ladestand und einer Warnung auf stderr (stdout bleibt frei für Antworten und JSON). Vorgegebene Werte
+    bleiben unverändert; dort meldet das Laden den Fehler selbst."""
+    if wahl != "eigen" or grund == "vorgegeben":
+        return wahl, grund
+    try:
+        laden()
+    except Uds7ModellFehler as f:
+        if sys.stderr is not None:
+            print("uds7modell: WARNUNG: Dieses Modell kann MTP-Spekulation, aber die Bibliothek uds7_spec ist nicht nutzbar. Der Lader "
+                  "rechnet ohne sie weiter und ist dann in der Regel deutlich langsamer. Bau: nativ_ggml/README.md, Abschnitt 4; Pfad: "
+                  f"neben uds7_ggml oder UDS7_GGML_SPEC; bewusst ohne: --tempo ggml_mtp=aus. Grund: {f}", file=sys.stderr, flush=True)
+        return None, f"aus: {f}"
+    return wahl, grund
+
+
 def mtp_n_vorgabe(w: Any, md: dict[str, Any]) -> tuple[int, str]:
     """(Entwurfslänge, Grund): Tempo ggml_mtp_n vorgegeben, sonst je Architektur (`MTP_N_JE_ARCH`, gemessen), sonst `MTP_N`."""
     if w is not None:
@@ -1509,14 +1896,14 @@ def gpu_schichten_vorgabe(w: Any) -> int | None:
 
 
 def _teilung(modell: A.Uds7Modell, mtp: A.Uds7Modell | None, mtp_info: dict[str, Any] | None, tempo: dict[str, Any], art: str,
-             frei: int, cpu_moe: int, mit_cache: bool, n_rs: int) -> tuple[int, int]:
+             frei: int, cpu_moe: int, mit_cache: bool, n_rs: int, swa_ub: int | None = None) -> tuple[int, int]:
     """(n_gpu_layers, Kontextbytes) für `laden`: Vorgabe aus dem Tempo, sonst gewählt, wenn eine Karte rechnet, kein Expertencache
     an ist und die Experten aller Stammschichten schon im RAM liegen (dichte Modelle: keine Experten) -- bei MoE-Modellen verschiebt
     zuerst `cpu_moe_waehlen` Experten, ganze Schichten erst danach."""
     w = gpu_schichten_vorgabe(tempo.get("ggml_gpu_schichten"))
     md = gguf_metadaten(modell)
     n_ctx = int(tempo.get("ggml_ctx") or 4096)
-    kontext = kontext_bedarf(md, n_ctx, tempo.get("ggml_kv"), n_rs)
+    kontext = kontext_bedarf(md, n_ctx, tempo.get("ggml_kv"), n_rs, swa_ub)
     if w is not None:
         return w, kontext
     if art == "cpu" or mit_cache:
@@ -1533,9 +1920,19 @@ def _teilung(modell: A.Uds7Modell, mtp: A.Uds7Modell | None, mtp_info: dict[str,
     n_schichten = max(int(md.get(f"{arch}.block_count") or 0), max(bloecke, default=-1) + 1)
     if mtp is not None:
         n_schichten = max(n_schichten, int(ab) + 1)
-    reserve = int(float(tempo.get("ggml_reserve_gb") or reserve_gb(int(tempo.get("ggml_batch") or BATCH))) * 1e9)
+    reserve = int(float(tempo.get("ggml_reserve_gb") or reserve_gb(int(tempo.get("ggml_batch") or BATCH),
+                                                                   ubatch_vorgabe(tempo)[0])) * 1e9)
     return gpu_schichten_waehlen(groessen, frei, reserve, n_schichten=n_schichten, mtp_ab=ab, mtp_geladen=mtp_info is not None,
                                  mtp_ram=bool(tempo.get("ggml_mtp_ram")), cpu_moe=cpu_moe, kontext=kontext), kontext
+
+
+def dicht_ganz(modell: A.Uds7Modell, mtp: A.Uds7Modell | None, mtp_info: dict[str, Any] | None, tempo: dict[str, Any], art: str,
+               frei: int, n_rs: int, lib: Any) -> int:
+    """Für `ganz_teilschritt_vorgaben` bei Modellen ohne Expertentensoren: 0, wenn das Modell mit den `GANZ_TEILSCHRITT_VORGABEN`
+    (größere Reserve) samt Kontext ganz auf der Karte liegt (`_teilung` wählt -1), sonst 1 (bisherige Vorgabe bleibt)."""
+    probe = {**tempo, **GANZ_TEILSCHRITT_VORGABEN}
+    g, _ = _teilung(modell, mtp, mtp_info, probe, art, frei, 0, False, n_rs, swa_ubatch(lib, probe))
+    return 0 if g == -1 else 1
 
 
 def laden(ordner: Path | str, *, geraet: Any = "cpu", tempo: dict[str, Any]) -> GgmlModell:
@@ -1553,6 +1950,8 @@ def laden(ordner: Path | str, *, geraet: Any = "cpu", tempo: dict[str, Any]) -> 
     karte = nr or 0
     lib = host(tempo.get("ggml_host"), tempo.get("ggml_ordner"))
     backend_pruefen(art, lib._llama)
+    if art == "cuda":
+        cuda_warnen(lib)
     modell = A.Uds7Modell(ordner)
     handle = kontext = spek_handle = 0
     mtp = mtp_info = spek = None
@@ -1566,11 +1965,7 @@ def laden(ordner: Path | str, *, geraet: Any = "cpu", tempo: dict[str, Any]) -> 
         soll = set(_soll(modell))
         mtp_wahl, mtp_grund = mtp_vorgabe(tempo.get("ggml_mtp"), gguf_metadaten(modell), soll, art)
         n_mtp, n_mtp_grund = mtp_n_vorgabe(tempo.get("ggml_mtp_n"), gguf_metadaten(modell))
-        if mtp_wahl == "eigen" and mtp_grund != "vorgegeben":   # automatisch: ohne Bibliothek uds7_spec ohne Spekulation, mit Grund
-            try:
-                spek_bibliothek(lib, tempo.get("ggml_spec"))
-            except Uds7ModellFehler as f:
-                mtp_wahl, mtp_grund = None, f"aus: {f}"
+        mtp_wahl, mtp_grund = mtp_mit_bibliothek(mtp_wahl, mtp_grund, lambda: spek_bibliothek(lib, tempo.get("ggml_spec")))
         if mtp_wahl == "eigen":
             # nextn-Schicht im Modell selbst (etwa qwen4exp aus Ollama): kein zweites Modell, nur load_mtp und die Spekulation
             mtp_schicht = mtp_schicht_eigen(gguf_metadaten(modell), modell.name)
@@ -1593,19 +1988,28 @@ def laden(ordner: Path | str, *, geraet: Any = "cpu", tempo: dict[str, Any]) -> 
         if art == "cpu":
             cpu_pruefen(k)
         elif karte >= len(k):
-            raise Uds7ModellFehler(f"Rechenweg ggml: Karte {karte} nicht vorhanden (ggml sieht {len(k)} GPU)")
+            grund = getattr(lib, "_cuda_grund", "") if art == "cuda" else ""
+            raise Uds7ModellFehler(f"Rechenweg ggml: Karte {karte} nicht vorhanden (ggml sieht {len(k)} GPU)" + (f". {grund}" if grund else ""))
         cpu_moe = tempo.get("ggml_cpu_moe")
         if art == "cpu" and cpu_moe is None:   # ohne Karte liegt ohnehin alles im RAM
             cpu_moe = 0
 
-        def _cpu_moe_auto() -> int:   # aus den Tensorgrößen und dem freien Kartenspeicher (11.12.2026: vorher 0 ohne Expertenablage)
+        def _cpu_moe_auto(t: dict[str, Any] | None = None) -> int:   # aus den Tensorgrößen und dem freien Kartenspeicher
+            t = tempo if t is None else t   # eigene Vorgaben zum Prüfen, sonst die geltenden (11.12.2026: vorher 0 ohne Ablage)
             groessen = {n: int(e["bytes"]) for n, e in _soll(modell).items()}
             if mtp is not None:
                 groessen.update({n: int(e["bytes"]) for n, e in _soll(mtp).items() if n.startswith("blk.") and int(n.split(".")[1]) >= mtp_schicht})
             ab = mtp_info["schicht"] if mtp_info else nextn_ab(gguf_metadaten(modell))
+            # 23.12.2026 (Inkling-2-Mini, Karte 1): ohne den Kontext (K/V-Cache samt Schleifenplätzen, Zustände) in der Reserve wählte
+            # die Vorgabe cpu_moe 3, die Karte lief über (Spitze 16292 MiB, 3,2 Token/s); gemessen passt 6 (15998 MiB, 56,4 Token/s).
+            # Mit ggml_reserve_gb gilt die Angabe des Aufrufers allein.
+            kontext_gb = 0.0 if t.get("ggml_reserve_gb") else kontext_bedarf(
+                gguf_metadaten(modell), int(t.get("ggml_ctx") or 4096), t.get("ggml_kv"), n_mtp if spek is not None else 0,
+                swa_ubatch(lib, t)) / 1e9
             return cpu_moe_waehlen(groessen, k[karte][0],
-                                   float(tempo.get("ggml_reserve_gb") or reserve_gb(int(tempo.get("ggml_batch") or BATCH))),
-                                   mtp_ab=ab, mtp_geladen=mtp_info is not None, mtp_ram=bool(tempo.get("ggml_mtp_ram")))
+                                   float(t.get("ggml_reserve_gb") or reserve_gb(int(t.get("ggml_batch") or BATCH),
+                                                                                ubatch_vorgabe(t)[0]) + kontext_gb),
+                                   mtp_ab=ab, mtp_geladen=mtp_info is not None, mtp_ram=bool(t.get("ggml_mtp_ram")))
 
         # Vorgabe des Expertencaches: ohne Angabe nach der Bandbreite des Kartenbusses, und nur, wenn Experten im RAM
         # liegen müssten; Grund im Ladestand (moe_cache.wahl)
@@ -1621,8 +2025,38 @@ def laden(ordner: Path | str, *, geraet: Any = "cpu", tempo: dict[str, Any]) -> 
         elif tempo.get("ggml_moe_cache") is None and cache_wert is not None:
             cache_wert, cache_grund = None, "aus: Modell ohne Expertentensoren"
         cache_mib, cache_reserve = moe_cache_vorgabe({**tempo, "ggml_moe_cache": cache_wert})
+        tempo, cache_teilschritt = cache_teilschritt_vorgaben(tempo, cache_mib, k[karte][1] if art != "cpu" and karte < len(k) else 0)
+        if cache_teilschritt["gesetzt"]:
+            cache_mib, cache_reserve = moe_cache_vorgabe({**tempo, "ggml_moe_cache": cache_wert})
+        # 22.12.2026: ohne Cache und ganz auf der Karte batch/ubatch 1024. Seit 23.12.2026 nur, wenn das Modell auch mit der größeren
+        # Reserve ganz auf der Karte bleibt, sonst 256, wenn das passt: Qwen3.6-35B-A3B UD-Q3_K_S, Karte 0: 1024 legte 2 Schichten
+        # Experten in den RAM, lange Prompts 81/87 statt 98 Token/s beim Erzeugen, 22 statt 24 von 24 Aufgaben richtig
+        if art != "cpu" and schichten_mit_exps(soll):
+            tempo, ganz_teilschritt = ganz_teilschritt_vorgaben(tempo, cache_mib, k[karte][1] if karte < len(k) else 0,
+                                                                lambda: _cpu_moe_auto({**tempo, **GANZ_TEILSCHRITT_VORGABEN}),
+                                                                lambda: _cpu_moe_auto({**tempo, **GANZ_TEILSCHRITT_KLEIN}))
+            if ganz_teilschritt["gesetzt"]:
+                cpu_moe = None
+        elif art != "cpu":
+            # 23.12.2026 (Karte 1, 7 dichte Modelle, abwaegen rentabel): ganz auf der Karte auch für dichte Modelle batch/ubatch 1024 --
+            # Prefill langer Prompts 1,10-2,09 ×, Decode gleich oder schneller, VRAM +172 bis +1.460 MiB; geprüft wird mit der
+            # größeren Reserve und dem Kontext (die Schichtteilung muss alle Schichten auf die Karte legen)
+            tempo, ganz_teilschritt = ganz_teilschritt_vorgaben(
+                tempo, cache_mib, k[karte][1] if karte < len(k) else 0,
+                lambda: dicht_ganz(modell, mtp, mtp_info, tempo, art, k[karte][0], n_mtp if spek is not None else 0, lib))
+        else:
+            ganz_teilschritt = {"gesetzt": False, "grund": "Gerät cpu"}
         if art == "cpu" and cache_mib:
             raise Uds7ModellFehler("Rechenweg ggml: Expertencache (ggml_moe_cache) braucht eine Karte, Gerät cpu")
+        cpu_anteil, cpu_anteil_grund = moe_cpu_anteil_vorgabe(tempo, cache_mib)
+        ubatch, ubatch_grund = ubatch_vorgabe(tempo)
+        promptweg, promptweg_grund = promptweg_vorgabe(tempo, cache_mib)
+        if promptweg and not hasattr(lib, "u7g_promptweg_setzen"):
+            raise Uds7ModellFehler(f"ggml_promptweg {promptweg}: Host {lib._pfad} kennt u7g_promptweg_setzen nicht")
+        if ubatch and not hasattr(lib, "u7g_ubatch_setzen"):
+            raise Uds7ModellFehler(f"ggml_ubatch {ubatch}: Host {lib._pfad} kennt u7g_ubatch_setzen nicht")
+        if cpu_anteil > 0.0 and not hasattr(lib, "u7g_moe_cache_cpu_anteil_setzen"):
+            raise Uds7ModellFehler(f"ggml_moe_cpu_anteil {cpu_anteil}: Host {lib._pfad} ohne u7g_moe_cache_cpu_anteil_setzen")
         quelle = None
         if cache_mib:   # Fassung 10: Experten aller Stammschichten gepinnt im RAM, die Karte rechnet sie aus ihrem Cache
             if cpu_moe is None:
@@ -1634,7 +2068,7 @@ def laden(ordner: Path | str, *, geraet: Any = "cpu", tempo: dict[str, Any]) -> 
             cpu_moe = _cpu_moe_auto()
         # Fassung 17 (12.12.2026): Schichtteilung statt Überladen, wenn das Modell trotz cpu_moe nicht auf die Karte passt
         gpu_schichten, kontext_b = _teilung(modell, mtp, mtp_info, tempo, art, k[karte][0] if art != "cpu" else 0, int(cpu_moe),
-                                            bool(cache_mib), n_mtp if spek is not None else 0)
+                                            bool(cache_mib), n_mtp if spek is not None else 0, swa_ubatch(lib, tempo))
         lib.u7g_gpu_schichten_setzen(int(gpu_schichten))
         # Fassung 9, Bit 3: roh abgelegte Tensoren kopieren statt abbilden; Vorgabe (12.12.2026) über `abbild_waehlen`
         abbild_b, abbild_archive = abbild_bytes(modell.manifest["tensoren"], int(cpu_moe)) if art != "cpu" and not cache_mib else (0, [])
@@ -1657,7 +2091,8 @@ def laden(ordner: Path | str, *, geraet: Any = "cpu", tempo: dict[str, Any]) -> 
             mtp.close()
             mtp = None
         if handle < 0:
-            raise Uds7ModellFehler(f"ggml laden: {lib.u7g_fehler().decode('utf-8', 'replace')} ({handle})")
+            art_fehler = IntegrityError if handle == -7 else Uds7ModellFehler   # -7: Archiv beschädigt
+            raise art_fehler(f"ggml laden: {lib.u7g_fehler().decode('utf-8', 'replace')} ({handle})")
         lade_s = time.perf_counter() - t1
         ram_phasen.append(ram_probe("nach_modell"))
         gepinnt = (c.c_uint64 * 3)()
@@ -1671,19 +2106,37 @@ def laden(ordner: Path | str, *, geraet: Any = "cpu", tempo: dict[str, Any]) -> 
         lib.u7g_gesetzt(handle, puffer, n + 1)
         gesetzt = [z for z in puffer.value.decode("utf-8").split("\n") if z]
         n_ctx = int(tempo.get("ggml_ctx") or lader.NUM_CTX_VORGABE)
-        faeden = faeden_vorgabe(tempo.get("ggml_faeden"), int(gpu_schichten), 0 if cache_mib else int(cpu_moe), art == "cpu")
+        # mit CPU-Anteil rechnet die CPU Experten wie ohne Cache: Fäden wie bei Experten im RAM (sonst 4 Fäden aus llama.cpp)
+        faeden = faeden_vorgabe(tempo.get("ggml_faeden"), int(gpu_schichten), 0 if cache_mib and not cpu_anteil else int(cpu_moe),
+                                art == "cpu")
         n_rs, n_out = (n_mtp, 1 + n_mtp) if spek is not None else (0, 0)
         lib.u7g_spur_setzen(1 if tempo.get("ggml_spur") else 0)
         z_modus, z_grenzen = zeit_modus(tempo)
         lib.u7g_zeit_setzen(z_modus, z_grenzen.encode("utf-8"))
         lib.u7g_moe_cache_setzen(cache_mib, cache_reserve)
+        if hasattr(lib, "u7g_moe_cache_cpu_anteil_setzen"):
+            lib.u7g_moe_cache_cpu_anteil_setzen(c.c_float(cpu_anteil))
         offload, offload_grund = op_offload_auto(tempo, link, int(cpu_moe), cache_mib)
         lib.u7g_op_offload_setzen(offload)
+        if hasattr(lib, "u7g_ubatch_setzen"):
+            lib.u7g_ubatch_setzen(ubatch)
+        if hasattr(lib, "u7g_promptweg_setzen"):
+            lib.u7g_promptweg_setzen(promptweg)
+        if hasattr(lib, "u7g_swa_full_setzen"):
+            lib.u7g_swa_full_setzen(1 if tempo.get("ggml_swa_full") else 0)
         kontext = int(lib.u7g_kontext_ex(handle, n_ctx, int(tempo.get("ggml_batch") or BATCH), faeden,
                                          int(tempo.get("ggml_flash", -1)), kv_typ(tempo.get("ggml_kv")), n_rs, n_out, n_out))
         ram_phasen.append(ram_probe("nach_kontext"))
         lib.u7g_moe_cache_setzen(0, cache_reserve)   # nur dieser Kontext; der MTP-Kontext und spätere bleiben ohne Cache
+        if hasattr(lib, "u7g_moe_cache_cpu_anteil_setzen"):
+            lib.u7g_moe_cache_cpu_anteil_setzen(c.c_float(0.0))
         lib.u7g_op_offload_setzen(-1)
+        if hasattr(lib, "u7g_ubatch_setzen"):
+            lib.u7g_ubatch_setzen(0)
+        if hasattr(lib, "u7g_promptweg_setzen"):
+            lib.u7g_promptweg_setzen(0)
+        if hasattr(lib, "u7g_swa_full_setzen"):
+            lib.u7g_swa_full_setzen(-1)
         if kontext < 0:
             raise Uds7ModellFehler(f"ggml Kontext: {lib.u7g_fehler().decode('utf-8', 'replace')} ({kontext})")
         if spek is not None:
@@ -1696,7 +2149,9 @@ def laden(ordner: Path | str, *, geraet: Any = "cpu", tempo: dict[str, Any]) -> 
                 rm = int(spek.u7s_modus(spek_handle, breite, int(bool(tempo.get("ggml_mtp_bezug")))))
                 if rm < 0:
                     raise Uds7ModellFehler(f"MTP-Modus: {spek.u7s_fehler().decode('utf-8', 'replace')} ({rm})")
-        if modell.datei("tokenizer.json") is None and gguf_metadaten(modell).get("tokenizer.ggml.tokens"):
+        if (zusatz := lader.zusatz_tokenizer(modell)) is not None:
+            tok = zusatz
+        elif modell.datei("tokenizer.json") is None and gguf_metadaten(modell).get("tokenizer.ggml.tokens"):
             tok = GgufTokenizer(lib, kopf, gguf_metadaten(modell)["tokenizer.ggml.tokens"])
         else:
             tok = lader.Tokenizer(modell)
@@ -1716,6 +2171,12 @@ def laden(ordner: Path | str, *, geraet: Any = "cpu", tempo: dict[str, Any]) -> 
              "gpu_schichten": int(gpu_schichten), "kontext_bedarf_bytes": int(kontext_b), "faeden": faeden, "mtp_grund": mtp_grund,
              "mtp_n_grund": n_mtp_grund,
              "op_offload": {"wert": offload, "grund": offload_grund},
+             "ubatch": {"wert": ubatch or min(int(tempo.get("ggml_batch") or BATCH), 512), "grund": ubatch_grund},
+             "promptweg": {"wert": promptweg, "grund": promptweg_grund}, "cache_teilschritt": cache_teilschritt,
+             "prompt_wieder": dict(zip(("wert", "grund"), prompt_wieder_vorgabe(tempo, lib), strict=True)),
+             "swa_full": ("voll (Tempo ggml_swa_full)" if tempo.get("ggml_swa_full") else "klein wie llama-server/Ollama")
+             if hasattr(lib, "u7g_swa_full_setzen") else "voll (Host ohne u7g_swa_full_setzen)",
+             "ganz_teilschritt": ganz_teilschritt,
              "abbild_grund": abbild_grund, "abbild_bytes_gewaehlt": int(abbild_b), "abbild_vorwaermen": vorwaerm,
              "kopf": kopf_info, "host": {"bibliothek": lib._pfad, "llama": lib._llama, "udisco": lib._udisco}, "ram_phasen": ram_phasen,
              "geladen": {"tensoren": int(zeiten[3]), "bytes": int(zeiten[2]), "lese_s": round(zeiten[0], 3), "setz_s": round(zeiten[1], 3),
@@ -1729,6 +2190,7 @@ def laden(ordner: Path | str, *, geraet: Any = "cpu", tempo: dict[str, Any]) -> 
                          "gesetzt_namen": len(gesetzt), "nicht_gerechnet": sorted(soll - set(gesetzt))},
              "bibliothek": nativ.info()["bibliothek"], "mtp": mtp_info and {**mtp_info, "spec": spek._pfad},
              "moe_cache": {"vorgabe_mib": cache_mib, "reserve_mib": cache_reserve, "quelle": quelle,
+                           "cpu_anteil": {"wert": cpu_anteil, "grund": cpu_anteil_grund},
                            "wahl": {"wert": cache_wert, "grund": cache_grund, "link": link},
                            "experten_gepinnt": bool(schalter & 16), "experten_abbild": bool(schalter & 32),
                            "abbild_gepinnt_bytes": int(gepinnt[0]), "abbild_gepinnt_tensoren": int(gepinnt[1]),
@@ -1736,6 +2198,12 @@ def laden(ordner: Path | str, *, geraet: Any = "cpu", tempo: dict[str, Any]) -> 
                            "ring_direkt": bool(schalter & 128), "ring_bytes": int(ring[0]), "ring_tensoren": int(ring[1]),
                            "ring_archive": int(ring[2])}}
     gm = GgmlModell(modell, lib, handle, kontext, tok, stand, time.perf_counter() - t0)
+    if spek is not None and spek_handle and promptweg:   # Weg je Prompt-Länge auch im MTP-Weg (Prompt rechnet dort uds7_spec)
+        if not hasattr(spek, "u7s_promptweg_setzen"):
+            raise Uds7ModellFehler(f"ggml_promptweg {promptweg}: uds7_spec ohne u7s_promptweg_setzen (MTP-Weg)")
+        r = int(spek.u7s_promptweg_setzen(c.c_int64(spek_handle), promptweg))
+        if r != 0:
+            raise Uds7ModellFehler(f"ggml_promptweg {promptweg}: u7s_promptweg_setzen {r} (llama.cpp ohne llama_set_moe_bypass)")
     gm.spek, gm.spek_handle = spek, spek_handle
     n_vor = vorlauf_token(tempo)
     if n_vor:
@@ -1757,28 +2225,38 @@ __all__ = [
     "ABBILD_RESERVE_GB",
     "ABLAGE_ROH",
     "BATCH",
+    "CACHE_TEILSCHRITT_KARTE_GIB",
+    "CACHE_TEILSCHRITT_VORGABEN",
     "FAEDEN_ABZUG",
+    "GANZ_TEILSCHRITT_VORGABEN",
     "GERAETE",
+    "GgmlModell",
+    "GgufTokenizer",
     "KOPF_ARCHIV",
     "KOPF_BEGLEIT",
     "KV_BYTES",
     "MOE_CACHE_RESERVE_MIB",
+    "MOE_CPU_ANTEIL_SYMBOLE",
     "MOE_QUELLEN",
-    "MOE_VORWAERM_TEXT",
     "MOE_SCHALTER",
+    "MOE_VORWAERM_TEXT",
+    "PROMPTWEG_SYMBOLE",
     "RESERVE_GB",
     "RING_VORGABEN",
     "RING_VORGABE_GRUND",
     "SCHEMA_KOPF",
-    "GgmlModell",
-    "GgufTokenizer",
+    "SWA_SYMBOLE",
+    "UBATCH_SYMBOLE",
     "abbild_bytes",
     "abbild_vorwaermen",
     "abbild_waehlen",
     "backend_pruefen",
+    "cache_teilschritt_vorgaben",
     "cpu_moe_waehlen",
     "cpu_pruefen",
+    "dicht_ganz",
     "faeden_vorgabe",
+    "ganz_teilschritt_vorgaben",
     "geraet_lesen",
     "gguf_metadaten",
     "gpu_schichten_vorgabe",
@@ -1788,6 +2266,8 @@ __all__ = [
     "kontext_bedarf",
     "kopf_aus_gguf",
     "kopf_ergaenzen",
+    "kopf_kompat",
+    "kopf_kompat_tabelle",
     "kopf_laden",
     "kopf_tabelle",
     "kv_typ",
@@ -1796,19 +2276,23 @@ __all__ = [
     "moe_cache_ram_schichten",
     "moe_cache_vorgabe",
     "moe_cache_zaehler_lesen",
+    "moe_cpu_anteil_vorgabe",
     "moe_quelle",
     "moe_vorwaermen",
     "moe_vorwaermen_token",
-    "mtp_schicht_eigen",
     "mtp_n_vorgabe",
+    "mtp_schicht_eigen",
     "mtp_vorgabe",
     "nextn_ab",
     "op_offload_auto",
     "plan",
+    "promptweg_vorgabe",
     "ram_probe",
     "reserve_gb",
     "ring_vorgaben",
     "schichten_mit_exps",
+    "swa_ubatch",
     "tabelle_pruefen",
+    "ubatch_vorgabe",
     "vorlauf_token",
 ]

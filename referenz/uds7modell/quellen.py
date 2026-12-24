@@ -4,6 +4,7 @@ der Konverter liest die Quelle bitgleich und verändert sie nie. Kein Code aus d
 `trust_remote_code`, kein Pickle); gelesen werden nur der JSON-Kopf von safetensors bzw. der GGUF-Kopf und die Rohbytes."""
 from __future__ import annotations
 
+import io
 import json
 import math
 import struct
@@ -33,6 +34,20 @@ GGUF_TYPEN = {0: "F32", 1: "F16", 30: "BF16", 24: "I8", 25: "I16", 26: "I32", 27
 GGUF_METADATEN = "gguf_metadaten.json"
 #: Rohbytes des GGUF-Kopfs als Begleitdatei (ab uds7modell 0.9.0): der Rechenweg ggml baut daraus das Modell typgetreu
 GGUF_KOPF = "gguf_kopf.bin"
+
+
+def _tokenizer_begleit() -> tuple[str, ...]:
+    """Begleitdateien optionaler Tokenizer-Module (Haken): das interne Tokenizer-Modul des Eigenmodells ist nicht
+    Teil des öffentlichen Laders; fehlt es, gibt es keine solche Begleitdatei."""
+    try:
+        from uds7modell import byte_bpe
+    except ImportError:
+        return ()
+    return (byte_bpe.DATEI,)
+
+
+#: Begleitdateien, die einen Tokenizer bringen, wenn der GGUF-Kopf keinen hat (PlanQuelle); aus den optionalen Tokenizer-Modulen
+TOKENIZER_BEGLEIT = _tokenizer_begleit()
 #: `__metadata__` einer safetensors-Quelle als erzeugte Begleitdatei
 ST_METADATEN = "safetensors_metadaten.json"
 
@@ -416,6 +431,119 @@ class GgufQuelle:
         self._abbild = None
 
 
+class PlanQuelle(GgufQuelle):
+    """Quelle aus GGUF-Kopf und Host-Plan (Zeilen `T name archiv mitglied bytes`, `E name archiv rolle n bytes`, wie `ggml.plan` sie
+    schreibt): ein Modell, das schon als UDS7-Archive mit Plan für den Rechenweg ggml vorliegt (etwa eigene Q-Fassungen
+    als Kopfdatei und Plantext), ohne GGUF-Datei auf der Platte. Die Tensoren werden aus den Archiven gelesen (native
+    Bibliothek, SHA-256 je Chunk und Datei), ein E-Tensor setzt sich aus den Mitgliedern `e<jjjj>.<rolle>` zusammen (Experte j als j-ter
+    Block). Nur lesend. Ein Kopf ohne Tokenizer (`tokenizer.ggml.model` none) ist erlaubt, wenn `begleit` einen Tokenizer bringt
+    (`TOKENIZER_BEGLEIT`); `begleit` geht als Begleitdatei mit (`quelle/<name>`). Plan-Zeilen anderer Art (U, S, V): Fehler."""
+
+    art = "gguf"
+
+    def __init__(self, kopf: Path | str, plan: Path | str, *, begleit: dict[str, bytes] | None = None) -> None:
+        self.kopf_pfad, self.plan_pfad = Path(kopf), Path(plan)
+        for p in (self.kopf_pfad, self.plan_pfad):
+            if p.is_symlink() or not p.is_file():
+                raise QuellFehler(f"Quelle {p} ist keine gewöhnliche Datei")
+        self.pfad = self.plan_pfad
+        self.ordner = self.plan_pfad.parent
+        self.quantisiert = True
+        kopf_roh = self.kopf_pfad.read_bytes()
+        if len(kopf_roh) > KOPF_GRENZE:
+            raise QuellFehler(f"{self.kopf_pfad.name}: Kopf über {KOPF_GRENZE} B")
+        le = _Leser(io.BytesIO(kopf_roh), len(kopf_roh))
+        if le.lies(4) != b"GGUF":
+            raise QuellFehler(f"{self.kopf_pfad.name}: kein GGUF-Kopf")
+        self.version = le.zahl("<I")
+        if self.version not in (2, 3):
+            raise QuellFehler(f"{self.kopf_pfad.name}: GGUF-Fassung {self.version} nicht unterstützt")
+        n_t, n_kv = le.zahl("<Q"), le.zahl("<Q")
+        md: dict[str, Any] = {}
+        for _ in range(n_kv):
+            k = le.text()
+            md[k] = le.wert(le.zahl("<I"))
+        infos = []
+        for _ in range(n_t):
+            name = le.text()
+            ne = [le.zahl("<Q") for _ in range(le.zahl("<I"))]
+            infos.append((name, ne, le.zahl("<I"), le.zahl("<Q")))
+        self.metadaten = md
+        self._zeilen: dict[str, tuple[str, ...]] = {}
+        self._dateien: dict[str, Path] = {}
+        for zeile in self.plan_pfad.read_text(encoding="utf-8").splitlines():
+            if not zeile.strip():
+                continue
+            felder = zeile.split("\t")
+            if not ((felder[0] == "T" and len(felder) == 5) or (felder[0] == "E" and len(felder) == 6)):
+                raise QuellFehler(f"{self.plan_pfad.name}: Zeile {felder[:2]} -- nur T und E (U, S, V nicht als Quelle)")
+            name, a = felder[1], Path(felder[2])
+            if name in self._zeilen:
+                raise QuellFehler(f"Plan: Tensor {name} doppelt")
+            datei = f"{a.parent.name}/{a.name}"
+            if self._dateien.setdefault(datei, a) != a:
+                raise QuellFehler(f"Plan: zwei Archive mit dem Kurznamen {datei}")
+            self._zeilen[name] = (*felder, datei)
+        self.tensoren: dict[str, TensorEintrag] = {}
+        for name, ne, typ, _versatz in infos:
+            dtype = GGUF_TYPEN.get(int(typ)) or (quanten.BLOECKE[int(typ)][0] if int(typ) in quanten.BLOECKE else None)
+            if dtype is None:
+                raise QuellFehler(f"{name}: ggml-Typ {typ} hat keine Entpackung in uds7modell.quanten")
+            werte = math.prod(int(x) for x in ne)
+            n = quanten.bytes_fuer(dtype, werte) if dtype in quanten.NACH_NAME else werte * DTYPES[dtype][1]
+            z = self._zeilen.get(name)
+            if z is None:
+                raise QuellFehler(f"{name}: steht im Kopf, nicht im Plan")
+            plan_bytes = int(z[4]) if z[0] == "T" else int(z[4]) * int(z[5])
+            if plan_bytes != n:
+                raise QuellFehler(f"{name}: Plan {plan_bytes} B, Kopf {n} B")
+            self.tensoren[name] = TensorEintrag(name, dtype, tuple(int(x) for x in reversed(ne)), z[-1], n)
+        ueber = sorted(set(self._zeilen) - set(self.tensoren))
+        if ueber:
+            raise QuellFehler(f"Plan: {len(ueber)} Tensoren nicht im Kopf (etwa {ueber[0]})")
+        arch = md.get("general.architecture")
+        self.familie = str(arch) if isinstance(arch, str) and arch else None
+        zusatz = dict(begleit or {})
+        if not isinstance(md.get("tokenizer.ggml.tokens"), list) and not (set(zusatz) & set(TOKENIZER_BEGLEIT)):
+            raise QuellFehler(f"{self.kopf_pfad.name}: Tokenizer fehlt (weder tokenizer.ggml.tokens noch eine Begleitdatei "
+                              f"{', '.join(TOKENIZER_BEGLEIT)})")
+        self.begleit_erzeugt = {GGUF_METADATEN, GGUF_KOPF}
+        self.begleit = {GGUF_METADATEN: json.dumps({"version": self.version, "metadaten": md}, ensure_ascii=False).encode("utf-8"),
+                        GGUF_KOPF: kopf_roh, **zusatz}
+        self.konfiguration = {k: v for k, v in md.items() if not (isinstance(v, list) and len(v) > 64)}
+        self._abbild = None
+
+    def datei_pfad(self, datei: str) -> Path:
+        return self._dateien[datei]
+
+    def roh(self, name: str) -> np.ndarray:
+        """Bytes des Tensors als eigene Kopie. Das Archiv wird je Aufruf geöffnet und gleich geschlossen: der native Leser bildet die
+        Datei ab, offen gehaltene Abbilder blieben mit allen gelesenen Seiten im Arbeitssatz (Befund 20.12.2026: 18,8 GB beim Umlegen
+        einer 19,7-GB-Fassung, Rundreise liest jeden Tensor ein zweites Mal)."""
+        from uds7modell import nativ
+
+        z = self._zeilen[name]
+        with nativ.Archiv(self._dateien[z[-1]]) as a:
+            return self._roh_aus(a, z, name)
+
+    def _roh_aus(self, a: Any, z: tuple[str, ...], name: str) -> np.ndarray:
+        if z[0] == "T":
+            aus = np.empty(int(z[4]), dtype=np.uint8)
+            a.lesen_in(z[3], aus)
+            return aus
+        rolle, n, je = z[3], int(z[4]), int(z[5])
+        aus = np.empty(n * je, dtype=np.uint8)
+        for j in range(n):
+            mitglied = f"e{j:04d}.{rolle}"
+            if a.groesse(mitglied) != je:
+                raise QuellFehler(f"{name}: {mitglied} hat {a.groesse(mitglied)} statt {je} Bytes")
+            a.lesen_in(mitglied, aus[j * je:(j + 1) * je])
+        return aus
+
+    def close(self) -> None:
+        self._abbild = None
+
+
 def _ist_gguf(p: Path) -> bool:
     if p.suffix.lower() == ".gguf":
         return True
@@ -438,7 +566,9 @@ __all__ = [
     "BEGLEITDATEIEN",
     "DTYPES",
     "ST_METADATEN",
+    "TOKENIZER_BEGLEIT",
     "GgufQuelle",
+    "PlanQuelle",
     "QuellFehler",
     "SafetensorsDatei",
     "SafetensorsQuelle",

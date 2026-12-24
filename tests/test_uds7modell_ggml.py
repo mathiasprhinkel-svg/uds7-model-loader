@@ -223,7 +223,7 @@ def test_rechenweg_fehlerwege(probe: dict, monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.setattr(ggml, "_HOST", {})
     with pytest.raises(Uds7ModellFehler, match="Ordner von llama.cpp"):
         lader.laden(probe["modell"], geraet="cuda:0", tempo={"rechenweg": "ggml"})
-    monkeypatch.setattr(ggml, "host_kandidaten", lambda pfad=None: [Path(probe["basis"]) / "fehlt.dll"])
+    monkeypatch.setattr(ggml, "host_kandidaten", lambda pfad=None, ordner=None: [Path(probe["basis"]) / "fehlt.dll"])
     with pytest.raises(Uds7ModellFehler, match="nicht gefunden"):
         lader.laden(probe["modell"], geraet="cuda:0", tempo={"rechenweg": "ggml", "ggml_ordner": str(probe["basis"])})
 

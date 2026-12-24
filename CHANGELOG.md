@@ -1,5 +1,36 @@
 # Änderungen
 
+## 0.4.0
+
+- **Geschwindigkeit neu gemessen** am 24.12.2026 auf Karte 0 gegen Ollama 0.40.25, beide Reihenfolgen: Qwen4 Q4_K_M +105,0 % / +65,1 %, Qwen4 mit
+  Ringpuffer +55,8 % / +56,8 %, Qwen3.6 UD-Q3_K_S +19,0 % / +17,5 %, Qwen3.8-27B +81,1 % / +80,6 %, Qwen3.6 BF16
+  +22,7 % / +25,8 %; BF16 ohne MTP-Spekulation 103,5 % / 105,1 % von Ollama.
+- **Schrittgröße für MoE-Modelle ohne Expertencache auf 16-GB-Karten:** 1024, wenn das Modell damit ganz auf der Karte bleibt, sonst
+  256, wenn das passt, sonst 128. Qwen3.6-35B-A3B UD-Q3_K_S mit rund 7.630 Token Eingabe auf Karte 0: Einlesen 2262 / 2244 statt
+  1705 / 1717 Token/s, Erzeugen gleich schnell.
+- **Warnung bei fehlender Bibliothek `uds7_spec`:** Kann ein Modell MTP-Spekulation und fehlt die Bibliothek, meldet der Lader das
+  jetzt auf stderr. Bisher stand der Grund nur im Ladestand.
+- **Bauanleitung:** `llama-common` und `uds7_spec` gehören zum normalen Bau und sind nicht mehr als experimentell geführt. Der
+  vierte Patch (`llama-b13146-moe-bypass.patch`) steht jetzt in der Patchliste.
+- **OpenMP unter Windows:** Die Bauanleitung bindet jetzt gegen die LLVM-Laufzeit. Vorher konnte CMake unbemerkt die nicht
+  weitergebbare `libomp140.x86_64.dll` von Visual Studio wählen.
+- **Ein Ordner genügt:** Der Host `uds7_ggml` wird auch im Ordner von llama.cpp gesucht (`UDS7_GGML_LLAMA`).
+- **Fehlende CUDA-Laufzeit:** Der Lader nennt die fehlenden Dateien und ihre Quelle, statt nur keine Karte zu sehen.
+- **Linux und macOS:** Der Lader lädt `llama-common` vor `uds7_spec` selbst aus dem Ordner von llama.cpp (UNVERIFIED).
+- **Bild, Video und Audio auf dem eigenen Rechenweg:** eigene ggml-Graphen direkt aus UDS7 für `vae_kl`, `vae_wan`, `clip_text`,
+  `clip_vision` und `oobleck_vae`, dazu Whisper. Alle rechnen auf der CPU und auf der Karte (CUDA).
+- Jede Matrixmultiplikation dieser Graphen akkumuliert in F32, auch auf der Karte.
+- Beim Audio-VAE (`oobleck_vae`) rechnet die Karte die transponierte Faltung als Matrixmultiplikation.
+- **Genauigkeit auf der Karte:**
+  - Der Bezug ist torch mit TF32 auf derselben Karte, und die Grenze liegt bei rel ≤ 5e-3.
+  - Bei Whisper müssen argmax gleich sein, und die Logits müssen rel ≤ 5e-3 erreichen.
+  - Auf der CPU bleibt es bei 1e-4 (Whisper 1e-3) gegen float32.
+- **Messweg `medien-tempo`:** ein Rechenweg je Prozess gegen diffusers bzw. transformers auf demselben Gerät, mit Zeit- und
+  VRAM-Wache. Dazu gibt es die Reihe `medien-tempo-reihe` und den Vergleich `medien-tempo-vergleich`.
+- README: Abschnitt „Bild, Video und Audio“ mit den Messungen auf CPU und Karte und den offenen Punkten.
+- Abhängigkeit `tokenizers` auf `>=0.20,<1.0` begrenzt (Extras `chat` und `pruefen`). Mit der Vorabfassung 1.0.0 fehlt
+  `pre_tokenizers.ByteLevel`.
+
 ## 0.3.0 – Vorschau
 
 Diese Fassung ist der Release-Kandidat 0.2.5rc1 mit unverändertem Programmcode; eine Fassung 0.2.5 erscheint nicht.

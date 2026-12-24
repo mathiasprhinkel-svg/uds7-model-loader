@@ -209,7 +209,8 @@ def test_host_abbild_gegen_gepinnt_gleiche_ids() -> None:
     """Cache 1024 MiB: Fehlgriffe aus dem an Ort und Stelle gepinnten Datei-Abbild (Bit 5) und der Rückfall C1 (Bit 4) liefern dieselben
     gierigen IDs (beide mit Suche im Graphen); der Ringweg (Bit 6, Suche des Hosts) liefert dieselben IDs und Zähler wie C1 mit
     LLAMA_MOE_CACHE_IN_GRAPH=0. Suche im Graphen und Suche des Hosts ersetzen bei kleinem Cache anders (Fenster 25/26, 11.12.2026: ab
-    Index 10 andere IDs, ring = gepinnt ohne Graphensuche, Zähler gleich). Im Kindprozess."""
+    Index 10 andere IDs, ring = gepinnt ohne Graphensuche, Zähler gleich). Vorwärmen aus: sonst zählt beim Ringweg dessen Vorgabe
+    (512 Token seit 15.12.2026) mit. Im Kindprozess."""
     import subprocess
     import sys
 
@@ -219,7 +220,7 @@ def test_host_abbild_gegen_gepinnt_gleiche_ids() -> None:
         "for quelle in ('abbild', 'gepinnt', 'gepinnt_host', 'ring'):\n"
         "    os.environ['LLAMA_MOE_CACHE_IN_GRAPH'] = '0' if quelle == 'gepinnt_host' else '1'\n"
         "    quelle = 'gepinnt' if quelle == 'gepinnt_host' else quelle\n"
-        "    t = {'ggml_ctx': 256, 'ggml_moe_cache': 1024, 'ggml_moe_quelle': quelle}\n"
+        "    t = {'ggml_ctx': 256, 'ggml_moe_cache': 1024, 'ggml_moe_quelle': quelle, 'ggml_moe_vorwaermen': 'aus'}\n"
         "    g = ggml.laden(sys.argv[1], geraet='cuda:0', tempo=t)\n"
         "    try:\n"
         "        e = g.erzeugen([1, 5, 9, 17, 33], optionen={'num_ctx': 256, 'num_predict': 12, 'temperature': 0})\n"

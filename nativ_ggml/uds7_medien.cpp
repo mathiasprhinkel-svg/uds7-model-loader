@@ -84,9 +84,29 @@ struct G {
     decltype(&ggml_backend_buffer_is_host) buffer_is_host = nullptr;
     decltype(&ggml_backend_tensor_set) tensor_set = nullptr;
     decltype(&ggml_backend_tensor_get) tensor_get = nullptr;
+    // Kartenweg (Medienfassung 3)
+    decltype(&ggml_backend_dev_count) dev_count = nullptr;
+    decltype(&ggml_backend_dev_get) dev_get = nullptr;
+    decltype(&ggml_backend_dev_type) dev_type = nullptr;
+    decltype(&ggml_backend_supports_op) supports_op = nullptr;
+    decltype(&ggml_graph_n_nodes) graph_n_nodes = nullptr;
+    decltype(&ggml_graph_node) graph_node = nullptr;
+    decltype(&ggml_op_desc) op_desc = nullptr;
+    decltype(&ggml_gallocr_get_buffer_size) gallocr_buffer_size = nullptr;
 };
 G g;
 std::mutex g_g_sperre;
+
+// Karten-Genauigkeit: jede Matrixmultiplikation verlangt einen F32-Akkumulator (ggml_prec_set_acc). Ohne diese Angabe
+// rechnet ggml-cuda F16-Gewichte über cuBLAS mit F16-Akkumulator (CUBLAS_COMPUTE_16F); in der Karten-Reihe vom 20.12.2026
+// wich der Whisper-Kodierer in der f16-Fassung dadurch um rel 0.49 ab. Auf der CPU ändert die Angabe nichts.
+decltype(&ggml_mul_mat) g_mul_mat_roh = nullptr;
+bool (*g_prec_set_acc)(ggml_tensor *, enum ggml_prec) = nullptr;
+ggml_tensor * g_mul_mat_f32acc(ggml_context * c, ggml_tensor * a, ggml_tensor * b) {
+    ggml_tensor * y = g_mul_mat_roh(c, a, b);
+    if (y && g_prec_set_acc) g_prec_set_acc(y, GGML_PREC_F32);
+    return y;
+}
 
 bool g_binden(std::string & grund) {
     std::lock_guard<std::mutex> l(g_g_sperre);
@@ -112,11 +132,17 @@ bool g_binden(std::string & grund) {
     HOLE(backend_free, "ggml_backend_free") HOLE(default_buffer_type, "ggml_backend_get_default_buffer_type")
     HOLE(buffer_free, "ggml_backend_buffer_free") HOLE(buffer_is_host, "ggml_backend_buffer_is_host")
     HOLE(tensor_set, "ggml_backend_tensor_set") HOLE(tensor_get, "ggml_backend_tensor_get")
+    HOLE(dev_count, "ggml_backend_dev_count") HOLE(dev_get, "ggml_backend_dev_get") HOLE(dev_type, "ggml_backend_dev_type")
+    HOLE(supports_op, "ggml_backend_supports_op") HOLE(graph_n_nodes, "ggml_graph_n_nodes") HOLE(graph_node, "ggml_graph_node")
+    HOLE(op_desc, "ggml_op_desc") HOLE(gallocr_buffer_size, "ggml_gallocr_get_buffer_size")
 #undef HOLE
     if (!gut) {
         grund = "ggml-Funktionen fehlen (u7g_oeffnen vorher? Fassung b13146?): " + grund;
         return false;
     }
+    g_prec_set_acc = reinterpret_cast<decltype(g_prec_set_acc)>(u7g_intern_sym("ggml_prec_set_acc"));
+    g_mul_mat_roh = g.mul_mat;
+    g.mul_mat = g_mul_mat_f32acc;
     g.da = true;
     return true;
 }
@@ -162,8 +188,9 @@ struct Schicht {
 
 struct Whisper {
     int64_t n_mels = 0, d = 0, n_kopf = 0, n_kod = 0, n_dek = 0, n_vocab = 0, n_audio = 0, n_text = 0;
-    int faeden = 4;
+    int faeden = 4, geraet = -1;
     bool f32 = false;
+    uint64_t rechenpuffer = 0;
     ggml_backend_t backend = nullptr;
     ggml_context * ctx_w = nullptr;
     ggml_backend_buffer_t puffer_w = nullptr;
@@ -227,11 +254,39 @@ ggml_tensor * faltung(ggml_context * c, ggml_tensor * kern, ggml_tensor * x, int
 }
 
 bool rechnen(Whisper * w, ggml_cgraph * gf, std::string & grund) {
+    // Auf der Karte vorher jeden Knoten prüfen: eine fehlende Operation wird mit Namen gemeldet statt im Backend abzubrechen
+    if (w->geraet >= 0) {
+        for (int i = 0; i < g.graph_n_nodes(gf); ++i) {
+            ggml_tensor * k = g.graph_node(gf, i);
+            if (!g.supports_op(w->backend, k)) {
+                grund = std::string("Karte kann ") + g.op_desc(k) + " nicht rechnen (Knoten " + std::to_string(i) + ")";
+                return false;
+            }
+        }
+    }
     if (!g.gallocr_alloc_graph(w->galloc, gf)) {
         grund = "Rechenpuffer nicht belegbar (ggml_gallocr_alloc_graph)";
         return false;
     }
+    w->rechenpuffer = std::max<uint64_t>(w->rechenpuffer, g.gallocr_buffer_size(w->galloc, 0));
     return true;
+}
+
+// Gerät wählen: geraet < 0 CPU, sonst die Karte mit dieser Nummer unter den GPU-Geräten (wie u7g_medien_laden)
+ggml_backend_dev_t geraet_waehlen(int geraet, std::string & grund) {
+    if (geraet < 0) {
+        ggml_backend_dev_t dev = g.dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        if (!dev) grund = "CPU-Backend nicht verfügbar (ggml-cpu im Ordner?)";
+        return dev;
+    }
+    int n = 0;
+    for (size_t i = 0; i < g.dev_count(); ++i) {
+        ggml_backend_dev_t d = g.dev_get(i);
+        if (g.dev_type(d) != GGML_BACKEND_DEVICE_TYPE_GPU) continue;
+        if (n++ == geraet) return d;
+    }
+    grund = "Karte " + std::to_string(geraet) + " nicht gefunden (" + std::to_string(n) + " GPU-Geräte; ggml-cuda im Ordner?)";
+    return nullptr;
 }
 
 bool compute(Whisper * w, ggml_cgraph * gf, std::string & grund) {
@@ -354,8 +409,9 @@ ggml_tensor * anlegen(Whisper * w, const PlanTensor & p) {
 
 }  // namespace
 
-// Laden: Plan (K + W-Zeilen), faeden (CPU), f32 (0: Matrizen F16, 1: alles F32); Rückgabe Handle > 0 oder < 0 (u7g_fehler)
-U7M_EXPORT int64_t u7g_whisper_laden(const char * plan, int faeden, int f32) {
+// Laden: Plan (K + W-Zeilen), faeden (CPU), f32 (0: Matrizen F16, 1: alles F32), geraet (< 0 CPU, sonst die Karte mit dieser Nummer
+// unter den GPU-Geräten, Medienfassung 3); Rückgabe Handle > 0 oder < 0 (u7g_fehler)
+U7M_EXPORT int64_t u7g_whisper_laden_geraet(const char * plan, int faeden, int f32, int geraet) {
     std::string grund;
     if (!g_binden(grund)) {
         u7g_intern_fehler(grund);
@@ -365,6 +421,7 @@ U7M_EXPORT int64_t u7g_whisper_laden(const char * plan, int faeden, int f32) {
     auto * w = new Whisper();
     w->faeden = faeden > 0 ? faeden : 4;
     w->f32 = f32 != 0;
+    w->geraet = geraet < 0 ? -1 : geraet;
     std::vector<PlanTensor> plan_t;
     if (!plan_lesen(w, plan, plan_t, grund)) {
         u7g_intern_fehler("Whisper-Plan: " + grund);
@@ -385,14 +442,14 @@ U7M_EXPORT int64_t u7g_whisper_laden(const char * plan, int faeden, int f32) {
         delete w;
         return -3;
     }
-    ggml_backend_dev_t dev = g.dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    ggml_backend_dev_t dev = geraet_waehlen(w->geraet, grund);
     w->backend = dev ? g.dev_init(dev, nullptr) : nullptr;
     if (!w->backend) {
-        u7g_intern_fehler("Whisper: CPU-Backend nicht verfügbar (ggml-cpu im Ordner?)");
+        u7g_intern_fehler("Whisper: " + (grund.empty() ? std::string("Backend nicht startbar") : grund));
         delete w;
         return -4;
     }
-    if (auto * reg = g.dev_backend_reg(dev)) {
+    if (auto * reg = w->geraet < 0 ? g.dev_backend_reg(dev) : nullptr) {
         auto setzen = reinterpret_cast<ggml_backend_set_n_threads_t>(g.reg_get_proc_address(reg, "ggml_backend_set_n_threads"));
         if (setzen) setzen(w->backend, w->faeden);
     }
@@ -542,6 +599,9 @@ U7M_EXPORT int64_t u7g_whisper_laden(const char * plan, int faeden, int f32) {
     return reinterpret_cast<int64_t>(w);
 }
 
+// Laden wie bisher (Fassung 19): immer CPU
+U7M_EXPORT int64_t u7g_whisper_laden(const char * plan, int faeden, int f32) { return u7g_whisper_laden_geraet(plan, faeden, f32, -1); }
+
 // Kodieren: mel [n_mels][n_frames] float32 (n_frames = 2 * n_audio); aus [n_audio][d] float32 (aus_n Werte, darf nullptr sein).
 // Rechnet zugleich K/V der Kreuzaufmerksamkeit aller Dekodiererschichten vor. 0 = gut.
 U7M_EXPORT int u7g_whisper_kodieren(int64_t h, const float * mel, int n_mels, int n_frames, float * aus, int64_t aus_n) {
@@ -665,7 +725,8 @@ U7M_EXPORT int u7g_whisper_dekodieren(int64_t h, const int32_t * ids, int n, flo
     return r;
 }
 
-// Zahlen des geladenen Modells: lade_s, lese_s, bytes_gelesen, gewichte_bytes, faeden, f32 (n Werte, höchstens 6); Rückgabe Anzahl
+// Zahlen des geladenen Modells: lade_s, lese_s, bytes_gelesen, gewichte_bytes, faeden, f32, geraet, rechenpuffer_bytes (größter
+// bisher belegter Rechenpuffer; n Werte, höchstens 8); Rückgabe Anzahl
 U7M_EXPORT int u7g_whisper_zahlen(int64_t h, double * aus, int n) {
     auto * w = reinterpret_cast<Whisper *>(h);
     uint64_t gw = 0;
@@ -675,8 +736,9 @@ U7M_EXPORT int u7g_whisper_zahlen(int64_t h, double * aus, int n) {
              return v;
          }())
         gw += g.nbytes(t);
-    const double z[6] = {w->lade_s, w->lese_s, double(w->bytes_gelesen), double(gw), double(w->faeden), w->f32 ? 1.0 : 0.0};
-    const int k = std::min(n, 6);
+    const double z[8] = {w->lade_s, w->lese_s, double(w->bytes_gelesen), double(gw), double(w->faeden), w->f32 ? 1.0 : 0.0,
+                         double(w->geraet), double(w->rechenpuffer)};
+    const int k = std::min(n, 8);
     for (int i = 0; i < k; ++i) aus[i] = z[i];
     return k;
 }

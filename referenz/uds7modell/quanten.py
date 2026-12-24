@@ -18,9 +18,11 @@ import numpy as np
 TYPEN: dict[int, tuple[str, int, int]] = {8: ("Q8_0", 32, 34), 14: ("Q6_K", 256, 210), 18: ("IQ3_XXS", 256, 98),
                                          21: ("IQ3_S", 256, 110), 23: ("IQ4_XS", 256, 136), 12: ("Q4_K", 256, 144)}
 #: Blocktypen ohne Entpackung im Modul: werden bitgleich übernommen und nur über den Rechenweg ggml gerechnet (qwen4 Q4_K_M aus
-#: Ollama, 11.12.2026); Bytes je Block nach ggml-common.h
+#: Ollama, 11.12.2026; IQ4_NL und NVFP4 für inkling2_loop, 22.12.2026); Bytes je Block nach ggml-common.h und gguf-py/gguf/constants.py
+#: GGML_QUANT_SIZES der Fassung b13146
 NUR_BLOECKE: dict[int, tuple[str, int, int]] = {2: ("Q4_0", 32, 18), 3: ("Q4_1", 32, 20), 6: ("Q5_0", 32, 22), 7: ("Q5_1", 32, 24),
-                                               10: ("Q2_K", 256, 84), 11: ("Q3_K", 256, 110), 13: ("Q5_K", 256, 176)}
+                                               10: ("Q2_K", 256, 84), 11: ("Q3_K", 256, 110), 13: ("Q5_K", 256, 176),
+                                               20: ("IQ4_NL", 32, 18), 40: ("NVFP4", 64, 36)}
 BLOECKE: dict[int, tuple[str, int, int]] = {**TYPEN, **NUR_BLOECKE}
 NACH_NAME: dict[str, tuple[int, int, int]] = {n: (t, w, b) for t, (n, w, b) in BLOECKE.items()}
 ENTPACKBAR: frozenset[str] = frozenset(n for n, _, _ in TYPEN.values())

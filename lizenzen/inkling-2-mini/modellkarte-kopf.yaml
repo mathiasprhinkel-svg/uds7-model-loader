@@ -1,0 +1,12 @@
+---
+license: apache-2.0
+license_link: https://www.apache.org/licenses/LICENSE-2.0
+pipeline_tag: image-text-to-text
+tags:
+- conversational
+- image-text-to-text
+- moe
+library_name: transformers
+base_model: thinkingmachines/Inkling-2-Mini-Base
+base_model_relation: finetune
+---

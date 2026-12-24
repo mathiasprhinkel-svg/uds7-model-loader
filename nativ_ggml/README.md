@@ -40,6 +40,7 @@ Die Patches liegen mit LF-Zeilenenden im Repository (`.gitattributes`). Reihenfo
 | 1 | `patches/llama-b13146-init-from-user-optional.patch` | `d3d989614084d372cff771ca2a54ab6a7325d7bb72a78d02d0e86d28b1224655` |
 | 2 | `patches/ggml-b13146-cuda-graph-key-stapel.patch` | `0a7100953b4eb444e17670a6035ddfe8e4626864cd6dc3b28f90c8f1cb7540cc` |
 | 3 | `patches/ggml-b13146-cache-fill-registriert.patch` | `251f01bc24dc86fd216af822e5e524fc7de99d9238dd64fea6e751612d7f3cff` |
+| 4 | `patches/llama-b13146-moe-bypass.patch` | `2cf251d714502e7aed92771695fb1b22ea033e6512afe40a1549bef0c9404fd6` |
 
 ```text
 cd llama.cpp-b13146
@@ -47,10 +48,11 @@ git apply --check -p1 <repo>/nativ_ggml/patches/llama-b13146-init-from-user-opti
 git apply -p1 <repo>/nativ_ggml/patches/llama-b13146-init-from-user-optional.patch
 git apply -p1 <repo>/nativ_ggml/patches/ggml-b13146-cuda-graph-key-stapel.patch
 git apply -p1 <repo>/nativ_ggml/patches/ggml-b13146-cache-fill-registriert.patch
+git apply -p1 <repo>/nativ_ggml/patches/llama-b13146-moe-bypass.patch
 ```
 
-(`git apply` arbeitet auch in einem entpackten Ordner ohne Git-Repository; `patch -p1 < datei` geht ebenso.) Alle drei Patches
-greifen auf einen unveränderten b13146-Stand ohne Versatz; sie berühren 11 Dateien (254 Zeilen hinzu, 18 entfernt).
+(`git apply` arbeitet auch in einem entpackten Ordner ohne Git-Repository; `patch -p1 < datei` geht ebenso.) Alle vier Patches
+greifen in dieser Reihenfolge auf einen unveränderten b13146-Stand; sie berühren 13 Dateien (293 Zeilen hinzu, 19 entfernt).
 
 ### Was die Patches ändern (Stellen 1–10)
 
@@ -68,6 +70,7 @@ greifen auf einen unveränderten b13146-Stand ohne Versatz; sie berühren 11 Dat
 | 9 | 1 | `include/llama.h`, `src/llama-context.{h,cpp}`, `src/llama-moe-cache.{h,cpp}` | `llama_moe_cache_get_reader_stats`: Zähler des Lesers; Fäden, Plätze und Stückgröße über `LLAMA_MOE_CACHE_READER_THREADS`, `_SLOTS`, `_PIECE_KIB` (Vorgaben wie upstream 8 / 32 / 2048) |
 | 10 | 1 | `src/llama-moe-cache.cpp` (`build_lookup`) | `LLAMA_MOE_CACHE_ONE_PASS=1`: die Experten rechnen in einem Durchgang nach den Kopien der Fehlgriffe; Vorgabe aus (zwei Durchgänge wie upstream) |
 | – | 2 | `ggml/src/ggml-cuda/ggml-cuda.cu` (`ggml_cuda_graph_get_key`) | Prefill und Erzeugung teilen sich nicht mehr den Schlüssel des CUDA-Graph-Speichers (Schlüssel nach Stapelgröße 1–8 getrennt, größere teilen einen); vermeidet die Neuaufzeichnung nach jedem Prefill |
+| – | 4 | `ggml/include/ggml-backend.h`, `ggml/src/ggml-backend.cpp`, `include/llama.h`, `src/llama-context.{h,cpp}` | `llama_set_moe_bypass`: kurze Prompts ohne Expertencache und ohne `op_offload` rechnen; wirkt nur mit dem Schalter `ggml_promptweg` (Vorgabe aus), Tempo UNVERIFIED |
 
 Ohne die Stellen 5–10 läuft der Host weiter; die zugehörigen Schalter melden dann ihren Grund. Ohne Stelle 1 legt llama.cpp für
 Qwen3.5/3.6-MoE überzählige Tensoren an und das Laden scheitert.
@@ -78,39 +81,54 @@ Qwen3.5/3.6-MoE überzählige Tensoren an und das Laden scheitert.
 
 Benutzt wurden Visual Studio Build Tools (MSVC und clang-cl), CMake, Ninja und CUDA 13.5.0.
 
-```text
-rem CPU-Teil und llama (clang-cl, alle CPU-Varianten, OpenMP)
-cmake -G Ninja -S llama.cpp-b13146 -B bau-llama -DCMAKE_BUILD_TYPE=Release ^
-      -DCMAKE_TOOLCHAIN_FILE=cmake/x64-windows-llvm.cmake ^
-      -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON -DGGML_OPENMP=ON -DBUILD_SHARED_LIBS=ON
-cmake --build bau-llama --target llama
+**Achtung, OpenMP:** Ohne die Angabe `OpenMP_libomp_LIBRARY` findet CMake oft die `libomp.lib` von Visual Studio. Die Bibliotheken
+verlangen dann `libomp140.x86_64.dll`. Microsoft erlaubt deren Weitergabe nicht, und auf Rechnern ohne Visual Studio fehlt sie meist:
+`ggml-base.dll` und `llama.dll` laden dort nicht. Deshalb wird gegen den Namen `libiomp5md.dll` gebunden; `nativ_ggml/libiomp5md.def`
+nennt die Funktionen, die Datei selbst ist eine umbenannte Kopie der `libomp.dll` von LLVM.
 
-rem CUDA-Backend (MSVC als Wirtscompiler; Architektur passend zur Karte, hier RTX 50: 120a-real)
-cmake -G Ninja -S llama.cpp-b13146 -B bau-cuda -DCMAKE_BUILD_TYPE=Release ^
-      -DGGML_CUDA=ON -DGGML_CPU=OFF -DGGML_BACKEND_DL=ON -DBUILD_SHARED_LIBS=ON -DCMAKE_CUDA_ARCHITECTURES=120a-real
+```text
+rem <basis> = voller Pfad mit Schrägstrichen; er steht später in den Bibliotheken, also ohne Benutzernamen wählen
+rem Eingabeaufforderung x64 von Visual Studio, LLVM vorn im PATH
+set PATH=C:\Program Files\LLVM\bin;%PATH%
+lib /def:<repo>\nativ_ggml\libiomp5md.def /machine:x64 /out:<basis>/libiomp5md.lib
+
+rem CPU-Teil und llama (clang, alle CPU-Varianten, OpenMP)
+cmake -G Ninja -S <basis>/llama.cpp-b13146 -B bau-llama -DCMAKE_BUILD_TYPE=Release ^
+      -DCMAKE_TOOLCHAIN_FILE=<basis>/llama.cpp-b13146/cmake/x64-windows-llvm.cmake ^
+      -DGGML_NATIVE=OFF -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON -DGGML_OPENMP=ON -DBUILD_SHARED_LIBS=ON ^
+      -DOpenMP_libomp_LIBRARY=<basis>/libiomp5md.lib -DLLAMA_BUILD_COMMON=ON -DLLAMA_OPENSSL=OFF ^
+      -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_APP=OFF
+cmake --build bau-llama --target llama llama-common
+
+rem CUDA-Backend (MSVC als Wirtscompiler): RTX 20 = 75, RTX 30 = 86, RTX 40 = 89, RTX 50 = 120a
+cmake -G Ninja -S <basis>/llama.cpp-b13146 -B bau-cuda -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl ^
+      -DGGML_NATIVE=OFF -DGGML_CUDA=ON -DGGML_CPU=OFF -DGGML_BACKEND_DL=ON -DBUILD_SHARED_LIBS=ON -DLLAMA_BUILD_COMMON=OFF ^
+      "-DCMAKE_CUDA_ARCHITECTURES=75-real;86-real;89-real;120a-real" -DLLAMA_OPENSSL=OFF ^
+      -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_APP=OFF
 cmake --build bau-cuda --target ggml-cuda
 ```
 
-Alle erzeugten DLLs (`llama.dll`, `ggml.dll`, `ggml-base.dll`, `ggml-cpu-*.dll`, `ggml-cuda.dll`) kommen in **einen** Ordner,
-dazu die CUDA-Laufzeit (cudart, cuBLAS) der Fassung, mit der gebaut wurde. Mit neuerem MSVC verlangt nvcc
+Alle erzeugten DLLs (`llama.dll`, `llama-common.dll`, `ggml.dll`, `ggml-base.dll`, `ggml-cpu-*.dll`, `ggml-cuda.dll`) kommen in **einen** Ordner,
+dazu `libomp.dll` von LLVM unter dem Namen `libiomp5md.dll` und die CUDA-Laufzeit (cudart, cuBLAS) der Fassung, mit der gebaut wurde.
+Gemessen ist nur eine RTX 50; der Code für RTX 20, 30 und 40 ist gebaut, aber **ungetestet**. Mit neuerem MSVC verlangt nvcc
 `-DCMAKE_CUDA_FLAGS=-allow-unsupported-compiler`.
 
 **OpenMP im selben Prozess wie torch:** torch bringt unter Windows die Intel-OpenMP-Laufzeit `libiomp5md.dll` mit. Werden die
-ggml-Bibliotheken gegen eine andere OpenMP-Laufzeit gelinkt, laufen zwei Laufzeiten im Prozess (OMP Error #15). Abhilfe beim
-Bau: gegen eine Importbibliothek mit dem Namen `libiomp5md` linken (`-DOpenMP_libomp_LIBRARY=<libiomp5md.lib>`), dann benutzt ggml
-die bereits geladene Laufzeit. Ohne OpenMP (`-DGGML_OPENMP=OFF`) rechnet ggml auf der Messmaschine langsamer.
+ggml-Bibliotheken gegen eine andere OpenMP-Laufzeit gelinkt, laufen zwei Laufzeiten im Prozess (OMP Error #15). Mit dem Namen
+`libiomp5md` aus dem Bau oben benutzt ggml die bereits geladene Laufzeit. Ohne OpenMP (`-DGGML_OPENMP=OFF`) rechnet ggml auf der Messmaschine langsamer.
 
 ### Linux (UNVERIFIED)
 
 ```text
 cmake -S llama.cpp-b13146 -B bau-llama -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON \
-      -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON -DGGML_CUDA=ON
+      -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON -DGGML_CUDA=ON -DLLAMA_BUILD_COMMON=ON
 cmake --build bau-llama -j
 ```
 
-Die `.so`-Dateien (`libllama.so`, `libggml*.so`) kommen in einen Ordner. Dieser Weg ist nicht gebaut und nicht gelaufen.
+Die `.so`-Dateien (`libllama.so`, `libllama-common.so`, `libggml*.so`) kommen in einen Ordner. `llama-common` lädt der Lader
+von dort selbst vor, `LD_LIBRARY_PATH` ist nicht nötig. Dieser Weg ist nicht gebaut und nicht gelaufen.
 
-## 4. Host `uds7_ggml` bauen
+## 4. Host `uds7_ggml` und Bibliothek `uds7_spec` bauen
 
 Der Host braucht beim Bau nur die Kopfdateien von llama.cpp b13146 (`include/llama.h`, `ggml/include/*.h`); die Funktionen der
 Patchstellen sucht er erst zur Laufzeit in den gebauten Bibliotheken. Er übersetzt keinen fremden Quelltext. Unter Windows (Visual
@@ -118,19 +136,22 @@ Studio Build Tools, Ninja) baut er gegen die gepatchte und gegen die unveränder
 
 ```text
 rem Windows (Developer-Eingabeaufforderung x64 von Visual Studio)
-cmake -G Ninja -S nativ_ggml -B bau-ggml -DCMAKE_BUILD_TYPE=Release -DLLAMA_CPP_QUELLE=<llama.cpp-b13146 mit Patchsatz>
+cmake -G Ninja -S nativ_ggml -B bau-ggml -DCMAKE_BUILD_TYPE=Release -DLLAMA_CPP_QUELLE=<llama.cpp-b13146 mit Patchsatz> ^
+      -DLLAMA_CPP_BAU=<voller Pfad von bau-llama>
 cmake --build bau-ggml
 
 # Linux (UNVERIFIED)
-cmake -S nativ_ggml -B bau-ggml -DCMAKE_BUILD_TYPE=Release -DLLAMA_CPP_QUELLE=<llama.cpp-b13146 mit Patchsatz>
+cmake -S nativ_ggml -B bau-ggml -DCMAKE_BUILD_TYPE=Release -DLLAMA_CPP_QUELLE=<llama.cpp-b13146 mit Patchsatz> \
+      -DLLAMA_CPP_BAU=<voller Pfad von bau-llama>
 cmake --build bau-ggml -j
 ```
 
-Ergebnis: `uds7_ggml.dll` (Windows) bzw. `libuds7_ggml.so` (Linux). Die Fassung des Hosts (`u7g_fassung`) muss zur Python-Seite
+Ergebnis: `uds7_ggml.dll` und `uds7_spec.dll` (Windows) bzw. `libuds7_ggml.so` und `libuds7_spec.so` (Linux). Die Fassung des Hosts (`u7g_fassung`) muss zur Python-Seite
 passen (`uds7modell.ggml.HOST_FASSUNG`); beide kommen aus demselben Repository-Stand.
 
-Optional (experimentell, MTP-Spekulation): `-DLLAMA_CPP_BAU=<Bauordner von llama.cpp mit -DLLAMA_BUILD_COMMON=ON>` baut zusätzlich
-`uds7_spec` gegen `llama-common`.
+`uds7_spec` rechnet die MTP-Spekulation und ist gegen `llama-common` aus `bau-llama` gebunden. Beide Dateien gehören in denselben
+Ordner. Ohne `LLAMA_CPP_BAU` entsteht nur der Host: Der Lader warnt dann bei Modellen mit MTP-Schicht (Qwen4, Qwen3.8, Qwen3.6 BF16),
+rechnet ohne Spekulation weiter und erreicht die im README genannten Tempowerte dieser Modelle nicht.
 
 ## 5. Umgebung
 

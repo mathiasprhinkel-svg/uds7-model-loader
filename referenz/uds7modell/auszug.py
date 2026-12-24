@@ -69,15 +69,57 @@ def _skalar(k: str, roh: bytes, w: Any) -> tuple[bytes, int]:
     return roh[:kopf] + struct.pack("<I", elem) + int(werte[0]).to_bytes(_GANZ[elem], "little", signed=elem in (1, 3, 5, 11)), werte[0]
 
 
+def _liste_i32(k: str, werte: Sequence[int]) -> bytes:
+    """Rohbytes eines neuen Listenschlüssels (Name, Typ 9, Elementtyp int32 wie gguf-py `add_array`, Anzahl, Werte)."""
+    b = k.encode("utf-8")
+    return struct.pack("<Q", len(b)) + b + struct.pack("<IIQ", 9, 5, len(werte)) + b"".join(struct.pack("<i", int(x)) for x in werte)
+
+
+def _ergaenzt(kv: list[tuple[str, bytes, Any]], ergaenzen: dict[str, Sequence[int] | int], quelle_text: str | None,
+              regeln: dict[str, int]) -> list[dict[str, Any]]:
+    """Fehlende Listenschlüssel anhängen (nach `regeln` auf feste Länge mit 0). Ein schon vorhandener Schlüssel wird nie
+    überschrieben; er, leere oder negative Werte und eine fehlende Quellangabe sind ein Uds7ModellFehler (nichts geraten; Anlass:
+    Ollama qwen3vl ohne `qwen3vl.rope.dimension_sections`, den llama.cpp b13146 verlangt)."""
+    if not ergaenzen:
+        return []
+    if not (quelle_text or "").strip():
+        raise Uds7ModellFehler("ergaenzen: Quellangabe fehlt (woher stammt der Wert?) -- nichts geraten")
+    da = {k for k, _, _ in kv}
+    aus = []
+    for k, werte in ergaenzen.items():
+        if k in da:
+            raise Uds7ModellFehler(f"{k}: Schlüssel schon in der Quelle -- nichts überschrieben")
+        if isinstance(werte, int) and not isinstance(werte, bool):
+            # Einzelwert als u32 (gguf-py `add_uint32`), etwa qwen3vl.n_deepstack_layers für ein mmproj mit deepstack
+            if not 0 <= werte < 2**32:
+                raise Uds7ModellFehler(f"{k}: Wert {werte!r}, erwartet 0 .. 2^32-1")
+            b = k.encode("utf-8")
+            kv.append((k, struct.pack("<Q", len(b)) + b + struct.pack("<II", 4, werte), werte))
+            aus.append({"schluessel": k, "vorher": None, "nachher": werte, "quelle": quelle_text.strip()})
+            continue
+        if (isinstance(werte, (bool, str, bytes)) or not isinstance(werte, Sequence) or not werte
+                or any(isinstance(x, bool) or not isinstance(x, int) or not 0 <= x < 2**31 for x in werte)):
+            raise Uds7ModellFehler(f"{k}: Werte {werte!r}, erwartet ganze Zahlen 0 .. 2^31-1")
+        laenge = next((n for ende, n in regeln.items() if k.endswith(ende)), len(werte))
+        if len(werte) > laenge:
+            raise Uds7ModellFehler(f"{k}: {len(werte)} Werte, höchstens {laenge}")
+        w = [*(int(x) for x in werte), *([0] * (laenge - len(werte)))]
+        kv.append((k, _liste_i32(k, w), w))
+        aus.append({"schluessel": k, "vorher": None, "nachher": w, "quelle": quelle_text.strip()})
+    return aus
+
+
 def nur_text(quelle: Path | str, ziel: Path | str, *, weglassen: Sequence[str] = WEGLASSEN,
              umbenennen: Sequence[tuple[str, str]] = UMBENENNEN, auffuellen: dict[str, int] | None = None,
-             skalar: Sequence[str] = ZU_SKALAR,
+             skalar: Sequence[str] = ZU_SKALAR, ergaenzen: dict[str, Sequence[int] | int] | None = None,
+             ergaenzen_quelle: str | None = None,
              pruefen: bool = True) -> dict[str, Any]:
     """Nur-Text-GGUF `ziel` aus `quelle` schreiben (Tensoren mit einem Präfix aus `weglassen` entfallen, Namen nach den Mustern in
     `umbenennen`, erstes passendes gilt; Zahlenlisten nach `auffuellen`, Vorgabe `AUFFUELLEN`, mit 0 auf feste Länge, Listen mit
     einem Schlüsselende aus `skalar` als eine Zahl); liefert die
-    Herkunft (Schema `SCHEMA`, geänderte Schlüssel mit Wert vorher und nachher). Uds7ModellFehler, wenn das Ziel schon da ist, kein
-    Tensor bleibt oder ein Name im Ziel doppelt wäre."""
+    Herkunft (Schema `SCHEMA`, geänderte Schlüssel mit Wert vorher und nachher). `ergaenzen`: fehlende Listenschlüssel (Name ->
+    ganze Zahlen) mit der Pflichtquelle `ergaenzen_quelle` anlegen, in der Herkunft mit `vorher` None und `quelle`. Uds7ModellFehler, wenn
+    das Ziel schon da ist, kein Tensor bleibt, ein Name im Ziel doppelt wäre oder ein zu ergänzender Schlüssel schon da ist."""
     quelle, ziel = Path(quelle), Path(ziel)
     if ziel.exists():
         raise Uds7ModellFehler(f"{ziel}: Ziel vorhanden -- nichts überschrieben")
@@ -95,6 +137,7 @@ def nur_text(quelle: Path | str, ziel: Path | str, *, weglassen: Sequence[str] =
             neu_w = [*w, *([0] * (laenge - len(w)))]
             kv[i] = (k, _aufgefuellt(k, roh, w, laenge), neu_w)
             geaendert.append({"schluessel": k, "vorher": list(w), "nachher": neu_w})
+    geaendert += _ergaenzt(kv, dict(ergaenzen or {}), ergaenzen_quelle, regeln)
     info = {t["name"]: t for t in ggml.kopf_tabelle(kopf)}
     muster = [(re.compile(m), e) for m, e in umbenennen]
     gewaehlt: list[tuple[str, str, list[int], int, int]] = []
