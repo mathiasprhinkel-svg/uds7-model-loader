@@ -353,6 +353,12 @@ Seiten.
 
 Stand, offene Punkte und Testergebnisse: [docs/STATUS-UND-RELEASES.md](docs/STATUS-UND-RELEASES.md).
 
+## Artikel
+
+**[Can AI model weights be compressed without losing information?](https://buildforpeople.dev/articles/compress-ai-model-weights-without-losing-information)** (Gastbeitrag auf BuildForPeople, englisch, 24.12.2026)
+
+Warum ein verlustfreies Archiv und eine quantisierte Datei verschiedene Aufgaben haben, und wie sich prüfen lässt, dass jedes Byte zurückkommt. Der Beitrag behandelt die Ablage der Gewichte, nicht das Tempo des Laders. Von Mathias P.R. Hinkel, Entwickler von UDiSCo; die Messwerte sind eigene Messungen von ThreadCore.
+
 ## Dokumente
 
 | Thema | Datei |
