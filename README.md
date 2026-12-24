@@ -1,3 +1,7 @@
+> **Artikel:** [Can AI model weights be compressed without losing information?](https://buildforpeople.dev/articles/compress-ai-model-weights-without-losing-information)  
+> Gastbeitrag auf BuildForPeople (englisch, 24.12.2026) von Mathias P.R. Hinkel, Entwickler von UDiSCo: was verlustfreie Kompression von
+> Modellgewichten wirklich spart und wie man eine Kopie Byte für Byte prüft. Die Messwerte sind eigene Messungen von ThreadCore.
+
 ![UDS7 Model Loader 0.4.0: Qwen4-35B-A3B Q4_K_M 87,75 Token/s (Median, RTX 5060 Ti), bis zu +81,1 % gegen Ollama (Qwen3.8-27B), rund 2.425 MiB RAM und 15.908 MiB VRAM](docs/titelbild.jpg)
 
 # uds7-model-loader
@@ -352,12 +356,6 @@ Seiten.
   bitgenaue Läufe.
 
 Stand, offene Punkte und Testergebnisse: [docs/STATUS-UND-RELEASES.md](docs/STATUS-UND-RELEASES.md).
-
-## Artikel
-
-**[Can AI model weights be compressed without losing information?](https://buildforpeople.dev/articles/compress-ai-model-weights-without-losing-information)** (Gastbeitrag auf BuildForPeople, englisch, 24.12.2026)
-
-Warum ein verlustfreies Archiv und eine quantisierte Datei verschiedene Aufgaben haben, und wie sich prüfen lässt, dass jedes Byte zurückkommt. Der Beitrag behandelt die Ablage der Gewichte, nicht das Tempo des Laders. Von Mathias P.R. Hinkel, Entwickler von UDiSCo; die Messwerte sind eigene Messungen von ThreadCore.
 
 ## Dokumente
 
