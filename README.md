@@ -370,6 +370,13 @@ Stand, offene Punkte und Testergebnisse: [docs/STATUS-UND-RELEASES.md](docs/STAT
 | Änderungen | [CHANGELOG.md](CHANGELOG.md) |
 | SDK (Python-Beispiel) | [docs/sdk/README.md](docs/sdk/README.md) |
 
+## Forschung
+
+[H2I – How to Influence Inference](https://github.com/mathiasprhinkel-svg/h2i) ist ein Forschungsprogramm von KAI ZENITH zur Steuerung einer laufenden Inferenz
+bei unveränderten Gewichten. Der Lader ist dort als Ort gedacht, an dem solche Eingriffe zur Laufzeit ansetzen können, und
+UDS7 als verlustfreie Ablage für Zustände und Steuerungsprofile. Es ist ein Programm aus Fragen und Versuchsaufbauten;
+gebaut oder gemessen ist davon in diesem Repository nichts.
+
 ## Lizenz
 
 Konverter, Lader, Host und Tests stehen unter der **Apache License 2.0** ([LICENSE](LICENSE)). Die Patches unter
