@@ -112,6 +112,41 @@ Archiven:
 
 Modelle im UDS7-Format tragen den Zusatz `uds7` im Namen, etwa `qwen3.6-35b-a3b-bf16-uds7`.
 
+## Versionsvergleich
+
+Alle Fassungen seit 0.2.2, Token/s mit den jeweiligen Vorgaben auf Karte 0 (RTX 5060 Ti 16 GB, PCIe 5.0 ×8). Je Zelle zwei
+Werte aus den beiden Reihenfolgen gegen Ollama, Mittel aller 6 Antworten. Mehr ist besser.
+
+| Fassung | Gemessen | Qwen4-35B-A3B Q4_K_M | Qwen3.6-35B-A3B Q3_K_S | Qwen3.8-27B Q4_K_M | Qwen3.6-35B-A3B BF16 |
+|---|---|---:|---:|---:|---:|
+| 0.2.2 | 12.12.2026 | 68,42 / 69,06 | 97,96 / 98,34 | – | – |
+| 0.2.3 | 12.12.2026 | 92,63 / 92,13 | 101,14 / 100,79 | 38,59 / 38,54 | 27,43 / 27,53 |
+| 0.2.4 | 14.12.2026 | 82,77 / 83,10 | 103,93 / 102,66 | 37,24 / 37,17 | 23,28 / 23,51 |
+| 0.3.0 | 19.12.2026 | 96,68 / 98,00 | 106,35 / 104,83 | 40,53 / 40,42 | 27,79 / 28,81 |
+| 0.4.0 | 24.12.2026 | 95,27 / 93,29 | 105,93 / 105,13 | 40,55 / 40,61 | 27,90 / 28,36 |
+| **0.4.0 gegen 0.3.0** | | **−3,1 %** | **−0,1 %** | **+0,3 %** | **−0,6 %** |
+| **0.4.0 gegen 0.2.3** | | **+2,1 %** | **+4,5 %** | **+5,2 %** | **+2,4 %** |
+
+Die Reihen entstanden an verschiedenen Tagen: 0.2.4 und 0.3.0 liefen neben anderer Last, 0.2.2 zählt das Ende-Token nicht mit.
+Kleine Unterschiede sagen deshalb wenig aus. Die Vergleiche gegen Ollama stehen unter [Geschwindigkeit](#geschwindigkeit) und
+[Belegte Messwerte](#belegte-messwerte).
+
+### Vorschau: zwei Grafikkarten
+
+**Noch nicht veröffentlicht.** Die nächste Fassung verteilt ein Modell auf mehrere Karten. Gemessen am 26.12.2026 mit
+Qwen4-35B-A3B Q4_K_M, Kontext 4096, je drei Läufe im Wechsel, zweite Karte RTX 5060 Ti an PCIe 4.0 ×4.
+
+| Messgröße | 0.4.0, eine Karte | Entwicklungsstand, zwei Karten | Änderung (Median) |
+|---|---:|---:|---:|
+| Erzeugen, Token/s | 97,9 / 101,8 / 102,1 | 115,4 / 114,9 / 116,3 | **+13,3 %** |
+| Prompt mit 3.429 Token, s | 4,84 / 4,46 / 4,47 | 1,03 / 1,03 / 1,03 | **4,3× schneller** |
+| Laden, s | 13,6 / 13,2 / 13,1 | 14,7 / 14,4 / 14,4 | **9,3 % länger** |
+
+Beim Erzeugen steht je Lauf der Median aus 6 Antworten, die Werte sind daher nicht mit der oberen Tabelle vergleichbar.
+Das Laden dauert länger. Der allererste Start misst einmalig die beste Verteilung und brauchte 73,6 s. Ein Modell, das ganz auf eine Karte passt,
+wird verteilt langsamer: Qwen3.6-35B-A3B Q3_K_S rund 87 statt 100 Token/s. Beim langen Prompt wechselt der Wortlaut der
+Antwort zwischen Läufen, auch mit 0.4.0 auf einer Karte; die Ursache ist offen.
+
 ## Weniger Arbeitsspeicher für Qwen4
 
 Der optionale Ringpuffer für MoE-Experten verwendet das Archiv als Speicherabbild.
