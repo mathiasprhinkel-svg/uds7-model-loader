@@ -1,3 +1,7 @@
+> **Fachartikel:** [Running Qwen4 from UDS7 on a 16 GB GPU](docs/artikel/running-qwen4-from-uds7-16-gb-gpu.md) · [PDF](https://threadcore.de/udisco/assets/running-qwen4-from-uds7-16-gb-gpu-3b6c3476e0.pdf)  
+> Englisch, 26.12.2026, von Mathias P.R. Hinkel: was der Ringpuffer für Expertengewichte an Arbeitsspeicher spart, was er an Tempo kostet
+> und wann eine zweite Grafikkarte hilft. Eigene Messungen von ThreadCore.
+
 > **Artikel:** [Can AI model weights be compressed without losing information?](https://buildforpeople.dev/articles/compress-ai-model-weights-without-losing-information)  
 > Gastbeitrag auf BuildForPeople (englisch, 24.12.2026) von Mathias P.R. Hinkel, Entwickler von UDiSCo: was verlustfreie Kompression von
 > Modellgewichten wirklich spart und wie man eine Kopie Byte für Byte prüft. Die Messwerte sind eigene Messungen von ThreadCore.
