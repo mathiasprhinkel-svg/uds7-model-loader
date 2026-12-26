@@ -182,6 +182,41 @@ bleibt die Ablage; eine GGUF-Datei entsteht nicht, auch nicht als Zwischenschrit
 6. **Erzeugen:** `GgmlModell` hat den Vertrag von `GeladenesModell` (antworten, tok, tempo, pager, close); Tokenizer und Vorlage
    bleiben die des Moduls, Prefill und Schritte rechnet llama.cpp (gierig: argmax im Host; sonst Ziehung wie `lader.naechstes`).
 
+### Verteilung auf mehrere Karten
+
+Mit dem Gerät `cuda` oder `vulkan` ohne Nummer und mindestens zwei Karten wählt `ggml.laden` selbst:
+
+1. **Rechnen** (`kartenwahl.kandidaten`): Schichtgrößen, freier Speicher und gemessenes Speichertempo je Karte ergeben höchstens drei
+   Kandidaten: eine Karte, alles auf mehreren Karten, mehrere Karten mit Expertencache. llama.cpp teilt schichtweise, die Karten rechnen
+   nacheinander; deshalb wird die schnellste zuerst gefüllt. Karten, auf denen ein anderes Programm rechnet, bleiben außen vor.
+2. **Messen** (`kartenwahl.waehlen`): je Kandidat laden, eine Aufwärmrunde und drei Proben, entladen. Mehrere Karten gewinnen nur
+   oberhalb der Streuung (2,5 × Median der Abweichungen, mindestens 3 %; eine einzelne gestörte Probe zählt nicht). Ein gescheiterter Kandidat ist mit Grund verworfen. Strg+C oder 600 s beenden die Wahl, dann
+   gilt die gerechnete. Dauer, Proben und Vergleich der Token mit einer Karte stehen im Ladestand `kartenwahl`.
+3. **Merken**: je Modell, Kartensatz, Treiber, Host und Tempo im Cache-Ordner des Benutzers (`UDS7MODELL_CACHE`). Fremde oder beschädigte
+   Dateien und weniger freier Speicher führen zu einer neuen Messung. **Ausnahme von der KIZ-Regel:** die Datei ist JSON, weil sie ein
+   kleiner, jederzeit neu erzeugbarer Zwischenspeicher ist und das öffentliche Paket keinen KIZ-Schreiber mitbringt. Sie nennt keine Pfade.
+
+Liegt das Modell verteilt ganz auf Karten der 16-GB-Klasse, gilt der größte Teilschritt, der noch passt (1024, sonst 256;
+`ggml.verteilt_teilschritt`), wie bei einer Karte. Gemessen am 26.12.2026 auf zwei RTX 5060 Ti (Gen5 x8 und Gen4 x4), Kontext 4096,
+je drei Läufe im Wechsel, eine Karte mit dem Host 0.4.0:
+
+| Qwen4-35B-A3B Q4_K_M | eine Karte | zwei Karten |
+|---|---:|---:|
+| Erzeugen, Median aus 6 Antworten je Lauf | 97,9 / 101,8 / 102,1 Token/s | 115,4 / 114,9 / 116,3 Token/s |
+| Prompt mit 3429 Token | 4,84 / 4,46 / 4,47 s | 1,03 / 1,03 / 1,03 s |
+| Laden (verteilt mit gemerkter Wahl) | 13,6 / 13,2 / 13,1 s | 14,7 / 14,4 / 14,4 s |
+| Aufgabensatz am 24.12.2026 (24, zeigt nur grobe Schäden) | 21 richtig | 22 richtig |
+
+Am 24.12.2026 lag das Erzeugen bei 97,1 / 96,9 gegen 101,0 / 107,1 Token/s. Das erste Laden mit der Wahl dauerte 73,6 s. Qwen3.6-35B-A3B UD-Q3_K_S passt ganz auf eine Karte: verteilt langsamer (rund 87 statt 100 Token/s),
+bei gleichem Teilschritt in 6 von 6 Antworten Token für Token gleich. Qwen4 antwortet verteilt in anderem Wortlaut. Dort unterscheiden
+sich auch der Teilschritt und der Ort der Experten (auf einer Karte zum Teil im RAM); was davon den Ausschlag gibt, ist nicht gemessen. Bei
+3429 Token Prompt wiederholt sich Qwen4 auch auf einer Karte und mit 0.4.0 nicht Token für Token, ebenso mit `ggml_mtp=aus` und ohne
+Expertencache; Ursache offen. Drei Karten, ungleiche
+Karten und Linux: UNVERIFIED.
+
+Mit nur einer Karte entfällt all das, der Lader lädt genau einmal wie bisher. Ein gepinntes Datei-Abbild (`ggml_moe_quelle abbild`) gilt
+nur für die Karte, die es angemeldet hat, und geht deshalb nicht mit einer Verteilung.
+
 Fremder Quelltext liegt nicht im Modul: llama.cpp (MIT) wird extern gebaut bzw. als Release bezogen; die Patches liegen unter
 `nativ_ggml/patches/` (siehe THIRD-PARTY-NOTICES).
 

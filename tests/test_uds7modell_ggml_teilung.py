@@ -6,6 +6,7 @@ Schichtzahl ist eine reine Funktion (`ggml.gpu_schichten_waehlen`), der Host set
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, ClassVar
 
 import pytest
@@ -227,6 +228,31 @@ def test_abbild_vorwaermen_liest_jede_datei_ganz(tmp_path: Path) -> None:
     erg = ggml.abbild_vorwaermen([tmp_path / "a.uds7", tmp_path / "b.uds7", tmp_path / "fehlt.uds7"], faeden=2, block=2**20)
     assert erg["bytes"] == 3 * 2**20 + 5 + 17 and erg["dateien"] == 2 and erg["fehlend"] == [str(tmp_path / "fehlt.uds7")]
     assert erg["s"] >= 0
+
+
+def test_zwei_entwurfslaengen() -> None:
+    """qwen35: Grundlänge 4, Höchstlänge 7; eine vorgegebene Länge bleibt fest; eine ältere uds7_spec rechnet weiter."""
+    dicht, moe = {"general.architecture": "qwen35"}, {"general.architecture": "qwen35moe"}
+    assert ggml.mtp_n_vorgabe(None, dicht)[0] == 7 and ggml.mtp_grund_vorgabe(None, None, dicht) == 4
+    assert ggml.mtp_n_vorgabe(3, dicht) == (3, "vorgegeben") and ggml.mtp_grund_vorgabe(None, 3, dicht) == 0
+    assert ggml.mtp_grund_vorgabe(None, None, moe) == ggml.mtp_grund_vorgabe(None, None, {}) == 0
+    assert ggml.mtp_grund_vorgabe("4", 7, moe) == 4 and ggml.mtp_grund_vorgabe(0, None, dicht) == 0
+    for w, n in ((8, None), (4, 3), (-1, 7), (True, 7)):
+        with pytest.raises(Uds7ModellFehler, match="ggml_mtp_grund"):
+            ggml.mtp_grund_vorgabe(w, n, dicht)
+    rufe: list[tuple[int, int]] = []
+    neu = SimpleNamespace(u7s_laengen_setzen=lambda h, g: rufe.append((h, g)) or 0)
+    assert ggml.mtp_laengen_setzen(neu, 5, 4) == "Grundlänge 4" and rufe == [(5, 4)]
+    assert ggml.mtp_laengen_setzen(neu, 5, 0) == "eine feste Länge" and rufe == [(5, 4)]
+    assert "Höchstlänge" in ggml.mtp_laengen_setzen(SimpleNamespace(), 5, 4)
+    with pytest.raises(Uds7ModellFehler, match="MTP-Längen: zu lang"):
+        ggml.mtp_laengen_setzen(SimpleNamespace(u7s_laengen_setzen=lambda h, g: -1, u7s_fehler=lambda: b"zu lang"), 5, 4)
+
+
+def test_zwei_laengen_nur_ganz_auf_karten() -> None:
+    assert ggml.mtp_zwei_nur_ganz(True, 7, "g", 4) == (7, "g", 4)
+    n, grund, g = ggml.mtp_zwei_nur_ganz(False, 7, "g", 4)
+    assert (n, g) == (ggml.MTP_N, 0) and "nicht alle Schichten" in grund
 
 
 def test_mtp_n_vorgabe_je_architektur() -> None:

@@ -73,16 +73,22 @@ TEMPO_VORGABE: dict[str, Any] = {"ram_anteil": 0.4, "ram_hoechstens_gb": 24.0, "
                                  "experten_tabelle": "aus", "fest_schichten": None, "graph": "aus", "einbettung": "karte",
                                  "rechenweg": None, "ggml_ordner": None, "ggml_host": None, "ggml_kopf": None, "ggml_cpu_moe": None,
                                  "ggml_reserve_gb": None, "ggml_ctx": None, "ggml_batch": None, "ggml_faeden": None, "ggml_flash": -1, "ggml_kv": None,
-                                 "ggml_mtp": None, "ggml_mtp_n": None, "ggml_mtp_ram": None, "ggml_spec": None,
+                                 "ggml_mtp": None, "ggml_mtp_n": None, "ggml_mtp_grund": None, "ggml_mtp_ram": None, "ggml_spec": None,
                                  "ggml_mtp_breite": None, "ggml_mtp_bezug": None,
                                  "ggml_spec_typen": None, "ggml_spur": None, "ggml_zeit": None, "ggml_zeit_grenzen": None,
                                  "ggml_abbild": None, "ggml_abbild_reserve_gb": None,
                                  "ggml_moe_cache": None, "ggml_moe_cache_reserve_mib": None, "ggml_moe_quelle": None,
                                  "ggml_gpu_schichten": None, "ggml_op_offload": None,
                                  "ggml_vorlauf": None, "ggml_moe_vorwaermen": None, "ggml_moe_cpu_anteil": None, "ggml_ubatch": None,
-                                 "ggml_promptweg": None, "ggml_prompt_wieder": None}
+                                 "ggml_promptweg": None, "ggml_prompt_wieder": None, "ggml_karten": None,
+                                 "drosselung": None}
+#: drosselung = Windows-Energiedrosselung des eigenen Prozesses (Modul `drossel`, Rechenweg ggml): None/"aus" = abschalten, "an" = Windows
+#:   überlassen (Akkubetrieb); auch Umgebungsvariable UDS7MODELL_DROSSELUNG; ein Fehlschlag hält das Laden nie an
+#: ggml_karten = Verteilung auf mehrere Karten (Host-Symbol u7g_karten_setzen): None/"auto" = mit Gerät "cuda" oder "vulkan" ohne Nummer wählt
+#:   der Lader selbst (kartenwahl: rechnen, kurz messen, merken), mit Nummer ("cuda:0") bleibt es bei genau dieser Karte; "neu" verwirft
+#:   die gemerkte Wahl und misst noch einmal, "eine" schaltet die Verteilung ab, eine Liste wie "0,1" verteilt fest auf diese Karten; Grund im Ladestand kartenwahl
 #: ggml_mtp = Ordner eines UDS7-Modells nur mit der MTP-/NextN-Schicht (verlustfreie Spekulation, nur temperature 0), ggml_mtp_n =
-#: Entwurfslänge (Vorgabe ggml.MTP_N), ggml_mtp_ram = Experten der MTP-Schicht im RAM, ggml_spec = Pfad der Bibliothek uds7_spec
+#: Entwurfslänge (Vorgabe ggml.MTP_N), ggml_mtp_grund = Grundlänge bei zwei Längen (0 = immer ggml_mtp_n), ggml_mtp_ram = Experten der MTP-Schicht im RAM, ggml_spec = Pfad der Bibliothek uds7_spec
 #: ggml_mtp_breite = feste Stapelbreite jedes Prüfschritts (1 .. 1 + ggml_mtp_n; ggml rechnet je Breite mit anderen Kernen),
 #: ggml_mtp_bezug = Bezugslauf R_breite ohne Entwürfe
 #: ggml_spec_typen = Bitmaske der Entwerfer (1 MTP, 2/4/8/16/32 n-gram simple/map-k/map-k4v/mod/cache; n-gram hat Vorrang)

@@ -41,7 +41,35 @@ static void fehler_setzen(const std::string & t) {
     g_fehler = t;
 }
 
+// Zwei Entwurfslängen (26.12.2026, Qwen3.8-27B auf zwei Karten): Grundlänge, und die Höchstlänge erst nach VOLL vollen Annahmen in
+// Folge; zurück, sobald das gleitende Mittel der angenommenen Token unter ZURUECK fällt. Hängt nur von den Token ab, nie von gemessener
+// Zeit. Ein Wechsel der Stapelbreite kostet einen neuen Rechengraphen (rund 9 ms), deshalb nur zwei Längen und selten. Liegen beide
+// Stapelbreiten in derselben Rechenklasse von ggml (gemessen 5 bis 8), ändert das Umschalten den Wortlaut nicht.
+struct ZweiLaengen {
+    static constexpr int VOLL = 3;
+    static constexpr double ZURUECK = 3.0, GEDAECHTNIS = 0.5;
+    int grund, hoechst, jetzige, folge = 0;
+    double mittel = 0.0;
+    ZweiLaengen(int g, int h) : grund(std::min(g, h)), hoechst(h), jetzige(std::min(g, h)) {}
+    void lernen(int entworfen, int angenommen) {
+        if (jetzige == grund) {
+            folge = entworfen >= grund && angenommen >= entworfen ? folge + 1 : 0;
+            if (folge >= VOLL) {
+                jetzige = hoechst;
+                mittel = hoechst;
+            }
+        } else {
+            mittel = GEDAECHTNIS * mittel + (1.0 - GEDAECHTNIS) * angenommen;
+            if (mittel < ZURUECK) {
+                jetzige = grund;
+                folge = 0;
+            }
+        }
+    }
+};
+
 struct Spek {
+    int grund = 0;                  // > 0: zwei Entwurfslängen, Grundlänge und params.draft.n_max (u7s_laengen_setzen)
     llama_model * modell = nullptr;
     llama_context * ctx_tgt = nullptr;
     llama_context * ctx_dft = nullptr;
@@ -203,6 +231,17 @@ U7S_EXPORT void u7s_freigeben(int64_t h) {
     delete s;
 }
 
+// Zwei Entwurfslängen: grund 0 = aus (immer n_max), sonst 1 .. n_max; siehe ZweiLaengen. Gilt ab der nächsten Antwort.
+U7S_EXPORT int u7s_laengen_setzen(int64_t h, int grund) {
+    auto * s = reinterpret_cast<Spek *>(h);
+    if (!s || grund < 0 || grund > int(s->params.draft.n_max)) {
+        fehler_setzen("u7s_laengen_setzen: grund ungültig (0 oder 1 .. n_max)");
+        return -1;
+    }
+    s->grund = grund;
+    return 0;
+}
+
 // Ein gieriger Lauf: prompt (n Token), höchstens grenze Ausgabetoken, Halt vor einem Token aus ende. Ausgabe in aus (aus_max).
 // werte: [0] prompt_s (Prompt ohne letztes Token), [1] erzeugen_s, [2] entworfen, [3] angenommen, [4] Prüfschritte, [5] Token
 // Rückgabe: Zahl der Ausgabetoken oder < 0 (u7s_fehler)
@@ -255,12 +294,14 @@ U7S_EXPORT int u7s_erzeugen(int64_t h, const int32_t * prompt, int n, int grenze
         int n_aus = 0, n_entworfen = 0, n_angenommen = 0;
         bool fertig = false;
         const int n_ctx = int(llama_n_ctx(s->ctx_tgt));
+        ZweiLaengen laengen(std::max(1, s->grund), int(s->params.draft.n_max));   // je Antwort neu
         while (!fertig) {
             const llama_pos pos_max = llama_memory_seq_pos_max(llama_get_memory(s->ctx_tgt), seq);
             ckpt.update_pos(prompt_tgt.size(), llama_memory_seq_pos_min(llama_get_memory(s->ctx_tgt), seq), pos_max);
             if (s->ckpt_dft) ckpt.update_dft(s->ctx_dft, seq, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
             int n_draft_max = std::min(n_ctx - n_past - 2, grenze - n_aus - 1);
             n_draft_max = std::min(n_draft_max, int(s->params.draft.n_max));   // n-gram-Entwürfe nicht länger als der Zielkontext prüft
+            if (s->grund > 0) n_draft_max = std::min(n_draft_max, laengen.jetzige);
             n_draft_max = std::max(n_draft_max, 0);
             draft.clear();
             common_speculative_get_draft_params(s->spec, seq) = {
@@ -315,6 +356,7 @@ U7S_EXPORT int u7s_erzeugen(int64_t h, const int32_t * prompt, int n, int grenze
             const int acc = int(ids.size()) - 1;
             if (!s->bezug) common_speculative_accept(s->spec, seq, uint16_t(acc));
             n_past += acc;
+            laengen.lernen(int(n_pruef), acc);
             n_entworfen += int(n_pruef);
             n_angenommen += acc;
             s->entwurf.push_back(int32_t(n_pruef));

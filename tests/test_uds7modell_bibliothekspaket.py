@@ -51,6 +51,7 @@ def test_laden_warnt_nur_bei_cuda(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     aufrufe = []
     monkeypatch.setattr(ggml, "host", lambda *_a: SimpleNamespace(_llama=str(tmp_path)))
     monkeypatch.setattr(ggml, "backend_pruefen", lambda *_a: None)
+    monkeypatch.setattr(ggml, "karten", lambda _lib: [])
     monkeypatch.setattr(ggml, "cuda_warnen", aufrufe.append)
     monkeypatch.setattr(ggml.A, "Uds7Modell", halt)
     with pytest.raises(HaltError):

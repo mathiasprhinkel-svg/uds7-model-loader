@@ -1,5 +1,23 @@
 # Änderungen
 
+## 0.5.0
+
+- **Mehrere Grafikkarten:** Mit `--geraet cuda` verteilt der Lader ein Modell auf alle sichtbaren Karten. Er rechnet mögliche Aufteilungen durch,
+  misst die besten beim ersten Start kurz nach und merkt sich die Wahl. Mit Kartennummer (`cuda:0`), mit nur einer Karte oder mit eigenen
+  Kartenwerten bleibt alles wie in 0.4.0.
+- **Zwei Entwurfslängen für Qwen3.8-27B (MTP):** Liegt das Modell ganz auf den Karten, rät der Lader je Schritt 4 Token voraus und nach drei
+  vollen Treffern in Folge 7. Gegen feste 3 Token auf zwei RTX 5060 Ti (40 Fragen, je zweimal): Code und Rechnen 76,81 statt 63,90 Token/s,
+  Text 47,64 statt 48,30 Token/s, also dort etwas langsamer. Rechnet die CPU mit, bleibt es bei 3 Token wie in 0.4.0.
+- **Geänderte Antworten:** 15 der 40 Antworten haben auf zwei Karten einen anderen Wortlaut als mit festen 3 Token, bei gleicher Frage aber
+  jedes Mal denselben. `--tempo ggml_mtp_n=3` stellt die frühere Länge ein, `--tempo ggml_mtp=aus` schaltet das Vorausraten ab.
+- **Energiedrosselung unter Windows:** Windows 11 bremst Programme ohne sichtbares Fenster. Der Lader schaltet das für den eigenen Prozess ab.
+  `--tempo drosselung=an` oder `UDS7MODELL_DROSSELUNG=an` lässt die Drosselung zu, etwa im Akkubetrieb.
+- **Kartenwahl:** Eine einzelne gestörte Messung beim ersten Start führt nicht mehr zur falschen Aufteilung.
+- Neues Tempo `ggml_mtp_grund`, neue Funktion `u7s_laengen_setzen` in `uds7_spec`, fünfter Patch an llama.cpp
+  (`llama-b13146-mtp-entwurfslaenge.patch`).
+- Neues Tempo `ggml_karten`, neue Host-Funktionen `u7g_karten_setzen`, `u7g_karten_belegung` und `u7g_karte_tempo`.
+- Drei und ungleiche Karten sowie Linux mit mehreren Karten sind UNVERIFIED.
+
 ## 0.4.0
 
 - **Geschwindigkeit neu gemessen** am 24.12.2026 auf Karte 0 gegen Ollama 0.40.25, beide Reihenfolgen: Qwen4 Q4_K_M +105,0 % / +65,1 %, Qwen4 mit

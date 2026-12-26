@@ -68,6 +68,10 @@ MTP_N = 3
 #: 82,82 gegen 75,10, aber Frage 1 (Annahme 0,30) und die kurze Antwort langsamer als ohne. qwen35moe (Qwen3.6-35B-A3B BF16, Karte 0)
 #: bleibt bei n 3: 27,55 gegen n 2 27,37 und n 1 26,38 (ohne 21,86-22,00).
 MTP_N_JE_ARCH = {"qwen4exp": 1}
+#: Zwei Entwurfslängen (Grundlänge, Höchstlänge) je GGUF-Architektur: die Höchstlänge gilt erst nach drei vollen Annahmen in Folge
+#: (uds7_spec, ZweiLaengen). qwen35 (dichtes Modell, Qwen3.8-27B, zwei RTX 5060 Ti, 26.12.2026, 40 Fragen x 2): 51,55 Token/s gegen
+#: 50,71 mit festem n 3, Code und Rechnen 77,02 gegen 63,90, Text 47,87 gegen 48,30; Wortlaut gleich festem n 4 in 40 von 40 Antworten
+MTP_ZWEI_JE_ARCH = {"qwen35": (4, 7)}
 #: Typen des K/V-Caches (Tempo ggml_kv) als ggml_type
 KV_TYPEN = {"f16": 1, "q8_0": 8, "q4_0": 2}
 #: Teilungsgröße (n_batch; n_ubatch = min(n_batch, 512)) des Rechenwegs: gemessen am 10.12.2026 (Qwen3.6-35B-A3B UD-Q3_K_S, RTX 5060 Ti
@@ -600,7 +604,7 @@ def host(pfad: str | os.PathLike[str] | None = None, llama_ordner: str | os.Path
                                   ("u7g_op_offload_setzen", None, [c.c_int])):
             f = getattr(lib, name)
             f.restype, f.argtypes = rueck, args
-        for name, rueck, args in MOE_CPU_ANTEIL_SYMBOLE + UBATCH_SYMBOLE + PROMPTWEG_SYMBOLE + SWA_SYMBOLE + WIEDER_SYMBOLE:   # ohne neue Fassung: optional, Abfrage über das Symbol
+        for name, rueck, args in MOE_CPU_ANTEIL_SYMBOLE + UBATCH_SYMBOLE + PROMPTWEG_SYMBOLE + SWA_SYMBOLE + WIEDER_SYMBOLE + KARTEN_SYMBOLE:   # ohne neue Fassung: optional, Abfrage über das Symbol
             if hasattr(lib, name):
                 f = getattr(lib, name)
                 f.restype, f.argtypes = rueck, args
@@ -675,6 +679,8 @@ def spek_bibliothek(lib: Any, pfad: str | os.PathLike[str] | None = None) -> Any
             f.restype, f.argtypes = rueck, args
         if hasattr(s, "u7s_promptweg_setzen"):   # ohne neue Fassung: optional (Weg je Prompt-Länge)
             s.u7s_promptweg_setzen.restype, s.u7s_promptweg_setzen.argtypes = c.c_int, [I64, c.c_int]
+        if hasattr(s, "u7s_laengen_setzen"):   # ohne neue Fassung: optional (zwei Entwurfslängen)
+            s.u7s_laengen_setzen.restype, s.u7s_laengen_setzen.argtypes = c.c_int, [I64, c.c_int]
         if s.u7s_fassung() != SPEC_FASSUNG:
             raise Uds7ModellFehler(f"uds7_spec {k}: Fassung {s.u7s_fassung()} statt {SPEC_FASSUNG}")
         s._pfad, s._common = str(k), common
@@ -1432,6 +1438,10 @@ def ubatch_vorgabe(tempo: dict[str, Any]) -> tuple[int, str]:
 
 PROMPTWEG_SYMBOLE = (("u7g_promptweg_setzen", None, [c.c_int]), ("u7g_promptweg", c.c_int, []))
 SWA_SYMBOLE = (("u7g_swa_full_setzen", None, [c.c_int]), ("u7g_swa_full", c.c_int, []))
+#: Verteilung auf mehrere Karten (24.12.2026, ohne neue Fassung): Liste mit Anteilen, Belegung nach dem Laden, Speichertempo je Karte
+KARTEN_SYMBOLE = (("u7g_karten_setzen", c.c_int, [c.c_void_p, c.c_void_p, c.c_int]),
+                  ("u7g_karten_belegung", c.c_int, [c.c_int64, c.c_void_p, c.c_void_p, c.c_int]),
+                  ("u7g_karte_tempo", c.c_double, [c.c_int]))
 #: gemeinsamer Prompt-Anfang (23.12.2026, ohne neue Fassung): u7g_prefill_wieder(kontext, ids, n), u7g_prefill_wieder_info(kontext, aus, 3)
 WIEDER_SYMBOLE = (("u7g_prefill_wieder", c.c_int, [c.c_int64, c.c_void_p, c.c_int]),
                   ("u7g_prefill_wieder_info", c.c_int, [c.c_int64, c.c_void_p, c.c_int]),
@@ -1853,7 +1863,7 @@ def mtp_vorgabe(w: Any, md: dict[str, Any], namen: Iterable[str], art: str) -> t
     if schichten_mit_exps(namen):
         return "eigen", ("eigen: MoE-Modell mit nextn-Schicht (Abweichung ohne/mit Spekulation nur an Gleichständen, Qwen3.6-35B-A3B "
                          "BF16 12.12.2026; ggml_mtp=aus für bitgenaue Läufe)")
-    return "eigen", "eigen: dichtes Modell mit nextn-Schicht (Token gleich ohne/mit Spekulation belegt an qwen3.8:27b, n_max 3)"
+    return "eigen", "eigen: dichtes Modell mit nextn-Schicht (Abweichung ohne/mit Spekulation nur an Gleichständen, qwen3.8:27b 26.12.2026; ggml_mtp=aus für bitgenaue Läufe)"
 
 
 def mtp_mit_bibliothek(wahl: Any, grund: str, laden: Callable[[], Any]) -> tuple[Any, str]:
@@ -1874,15 +1884,51 @@ def mtp_mit_bibliothek(wahl: Any, grund: str, laden: Callable[[], Any]) -> tuple
 
 
 def mtp_n_vorgabe(w: Any, md: dict[str, Any]) -> tuple[int, str]:
-    """(Entwurfslänge, Grund): Tempo ggml_mtp_n vorgegeben, sonst je Architektur (`MTP_N_JE_ARCH`, gemessen), sonst `MTP_N`."""
+    """(Höchste Entwurfslänge, Grund): Tempo ggml_mtp_n vorgegeben, sonst je Architektur (`MTP_ZWEI_JE_ARCH`, `MTP_N_JE_ARCH`,
+    gemessen), sonst `MTP_N`."""
     if w is not None:
         if isinstance(w, bool) or int(w) < 1:
             raise Uds7ModellFehler(f"ggml_mtp_n {w!r}: eine Zahl ab 1")
         return int(w), "vorgegeben"
     arch = md.get("general.architecture")
+    if arch in MTP_ZWEI_JE_ARCH:
+        g, h = MTP_ZWEI_JE_ARCH[arch]
+        return h, f"{arch}: n {g}, nach drei vollen Annahmen {h} (gemessen 26.12.2026)"
     if arch in MTP_N_JE_ARCH:
         return MTP_N_JE_ARCH[arch], f"{arch}: n {MTP_N_JE_ARCH[arch]} gemessen schneller als n {MTP_N} (12.12.2026)"
     return MTP_N, f"Vorgabe n {MTP_N} (llama.cpp)"
+
+
+def mtp_grund_vorgabe(w: Any, n: Any, md: dict[str, Any]) -> int:
+    """Grundlänge der Spekulation (Tempo ggml_mtp_grund), 0 = eine feste Länge: vorgegeben 0 bis zur Höchstlänge; ohne Angabe fest, wenn
+    ggml_mtp_n vorgegeben ist, sonst je Architektur (`MTP_ZWEI_JE_ARCH`)."""
+    if w is None:
+        return 0 if n is not None else MTP_ZWEI_JE_ARCH.get(str(md.get("general.architecture")), (0, 0))[0]
+    hoechst = mtp_n_vorgabe(n, md)[0]
+    if isinstance(w, bool) or not 0 <= int(w) <= hoechst:
+        raise Uds7ModellFehler(f"ggml_mtp_grund {w!r}: 0 (eine feste Länge) bis {hoechst} (ggml_mtp_n)")
+    return int(w)
+
+
+def mtp_zwei_nur_ganz(ganz: bool, n: int, grund: str, grundlaenge: int) -> tuple[int, str, int]:
+    """(Höchstlänge, Grund, Grundlänge): zwei Längen nur, wenn alle Schichten auf Karten liegen. Rechnet die CPU mit, kostet jedes geprüfte
+    Token mehr, und die Zustände der größeren Höchstlänge verdrängen eine weitere Schicht von der Karte (Qwen3.8-27B, eine Karte,
+    26.12.2026: 61 statt 62 Schichten, 37,3 statt 40,6 Token/s)."""
+    if ganz:
+        return n, grund, grundlaenge
+    return MTP_N, f"n {MTP_N}: nicht alle Schichten auf der Karte", 0
+
+
+def mtp_laengen_setzen(spek: Any, handle: int, grund: int) -> str:
+    """Zwei Entwurfslängen einschalten; Rückgabe: Hinweis für den Ladestand. Eine ältere uds7_spec kennt sie nicht und rechnet mit der
+    Höchstlänge weiter -- gleiche Antworten, anderes Tempo."""
+    if not grund:
+        return "eine feste Länge"
+    if not hasattr(spek, "u7s_laengen_setzen"):
+        return "uds7_spec ohne u7s_laengen_setzen: immer die Höchstlänge"
+    if int(spek.u7s_laengen_setzen(handle, grund)) < 0:
+        raise Uds7ModellFehler(f"MTP-Längen: {spek.u7s_fehler().decode('utf-8', 'replace')}")
+    return f"Grundlänge {grund}"
 
 
 def gpu_schichten_vorgabe(w: Any) -> int | None:
@@ -1935,16 +1981,305 @@ def dicht_ganz(modell: A.Uds7Modell, mtp: A.Uds7Modell | None, mtp_info: dict[st
     return 0 if g == -1 else 1
 
 
+#: Tempowerte, mit denen der Aufrufer selbst über die Karte entscheidet: dann keine automatische Verteilung
+KARTEN_HANDWERTE = ("ggml_cpu_moe", "ggml_gpu_schichten", "ggml_moe_cache", "ggml_moe_quelle", "ggml_moe_cpu_anteil")
+KARTEN_PROBE_TOKEN = 96
+KARTEN_PROBEN = 3
+
+
+def karten_vorgabe(w: Any) -> str | list[int]:
+    """Tempo ggml_karten: None/"auto", "neu", "eine" oder mindestens zwei verschiedene Kartennummern (Liste oder "0,1")."""
+    if w is None or w in ("auto", "neu", "eine"):
+        return w or "auto"
+    teile = w.split(",") if isinstance(w, str) else w
+    try:
+        nrs = [int(x) for x in teile if not isinstance(x, bool)]
+    except (TypeError, ValueError):
+        nrs = []
+    if len(nrs) < 2 or len(set(nrs)) != len(nrs) or min(nrs) < 0:
+        raise Uds7ModellFehler(f"Tempo ggml_karten {w!r}: auto, neu, eine oder mindestens zwei Kartennummern wie 0,1")
+    return nrs
+
+
+def fremde_rechner() -> dict[str, str]:
+    """PCI-Kennung -> Grund für Karten, auf denen ein anderes Programm rechnet (nvidia-smi pmon, Typ C; Fenster und Spiele mit C+G zählen
+    nicht). Ohne nvidia-smi leer."""
+    import subprocess
+
+    def smi(*args: str) -> str:
+        return subprocess.run(["nvidia-smi", *args], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20,
+                              check=False).stdout
+
+    aus: dict[str, str] = {}
+    try:
+        nr = dict(z.split(", ")[:2] for z in smi("--query-gpu=index,pci.bus_id", "--format=csv,noheader").strip().splitlines())
+        for z in smi("pmon", "-c", "1").splitlines():
+            f = z.split()
+            if len(f) >= 4 and not z.startswith("#") and f[2] == "C" and f[1] != str(os.getpid()) and f[0] in nr:
+                aus[nr[f[0]].lower()[-12:]] = f"Prozess {f[1]} ({f[-1]}) rechnet auf dieser Karte"
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return {}
+    return aus
+
+
+def _treiber() -> str:
+    import subprocess
+
+    try:
+        return subprocess.run(["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"], capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", timeout=20, check=False).stdout.split("\n")[0].strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def verteilt_teilschritt(rechne: Callable[[dict[str, Any]], list[dict[str, Any]]], tempo: dict[str, Any],
+                         ks: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Kandidaten aus `rechne` (Tempo -> Liste); liegt das Modell verteilt ganz auf Karten der 16-GB-Klasse, bekommt dieser Kandidat den
+    größten Teilschritt (1024, sonst 256), mit dem es auf gleich vielen Karten ganz bleibt -- dieselbe Vorgabe wie auf einer Karte
+    (`ganz_teilschritt_vorgaben`). Sie steht als `tempo` im Kandidaten. Eigene Werte des Aufrufers bleiben."""
+    liste = rechne(tempo)
+    alt = next((k for k in liste if k["art"] == "ganz"), None)
+    if alt is None or any(tempo.get(k) is not None for k in ("ggml_batch", "ggml_ubatch", "ggml_reserve_gb")):
+        return liste
+    gib = {k["nr"]: k["gesamt"] / 2**30 for k in ks}
+    for vorgabe in (GANZ_TEILSCHRITT_VORGABEN, GANZ_TEILSCHRITT_KLEIN):
+        neu = next((k for k in rechne({**tempo, **vorgabe}) if k["art"] == "ganz" and len(k["karten"]) == len(alt["karten"])), None)
+        if neu and all(CACHE_TEILSCHRITT_KARTE_GIB[0] <= gib[n] < CACHE_TEILSCHRITT_KARTE_GIB[1] for n in neu["karten"]):
+            return [{**neu, "tempo": dict(vorgabe)} if k is alt else k for k in liste]
+    return liste
+
+
+def _modell_kennung(ordner: Path | str, kopf: Any = None) -> str:
+    """Kennung des Modells für die gemerkte Kartenwahl: Prüfsumme des Manifests und eines beigelegten GGUF-Kopfs, ohne ihn zu lesen."""
+    m = A.Uds7Modell(ordner)
+    try:
+        teile = [json.dumps(m.manifest, sort_keys=True, default=str).encode("utf-8")]
+    finally:
+        m.close()
+    beilage = Path(kopf) if kopf else Path(ordner) / KOPF_ARCHIV
+    if beilage.is_file():
+        teile.append(beilage.read_bytes())
+    return "".join(A.sha(x) for x in teile)
+
+
+def _karten_kandidaten(ordner: Path | str, lib: Any, tempo: dict[str, Any], nur: list[int] | None,
+                       ) -> tuple[Callable[[bool], list[dict[str, Any]]], list[dict[str, Any]], str, dict[str, float]]:
+    """(Kandidaten(messen), Karten, Kennung des Modells, Zeiten in s) für die Kartenwahl; `nur` = feste Auswahl des Aufrufers. Das
+    Speichertempo der Karten wird erst mit `messen` True bestimmt: eine gemerkte Wahl braucht es nicht."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from uds7modell import kartenwahl
+
+    zeiten: dict[str, float] = {}
+
+    def gestoppt(name: str, f: Callable[..., Any], *a: Any) -> Any:
+        t = time.perf_counter()
+        try:
+            return f(*a)
+        finally:
+            zeiten[name] = round(zeiten.get(name, 0.0) + time.perf_counter() - t, 3)
+
+    alle = karten(lib)
+    if nur and max(nur) >= len(alle):
+        raise Uds7ModellFehler(f"Tempo ggml_karten {nur}: ggml sieht {len(alle)} Karten")
+    nummern = [nr for nr in range(len(alle)) if not nur or nr in nur]
+    # nvidia-smi antwortet langsam: fremde Rechner und Busdaten gleichzeitig fragen
+    with ThreadPoolExecutor(len(nummern) + 1) as pool:
+        fremd = None if nur else pool.submit(gestoppt, "fremde_rechner_s", fremde_rechner)
+        links = gestoppt("kartenbus_s", lambda: list(pool.map(lambda nr: karte_link(lib, nr), nummern)))
+        belegt = fremd.result() if fremd else {}
+    ks: list[dict[str, Any]] = []
+    for nr, link in zip(nummern, links, strict=True):
+        kennung = str(link.get("kennung") or "")
+        ks.append({"nr": nr, "frei": alle[nr][0], "gesamt": alle[nr][1], "tempo": None,
+                   "belegt": belegt.get(kennung.lower()[-12:], "") if kennung else "", "link": link})
+    def lasten_lesen() -> Callable[[dict[str, Any]], list[dict[str, Any]]]:
+        m = A.Uds7Modell(ordner)
+        try:
+            kopf, _ = kopf_laden(m, tempo.get("ggml_kopf"))
+            if m.datei("gguf_metadaten.json") is None:
+                m._kopf_md = {k: v for k, _, v in _kopf_teile(kopf)[1] if not k.startswith("tokenizer.")}
+            md = gguf_metadaten(m)
+            groessen = {n: int(e["bytes"]) for n, e in _soll(m).items()}
+            ab = nextn_ab(md)
+            wahl, _ = mtp_vorgabe(tempo.get("ggml_mtp"), md, set(groessen), "cuda")
+            if wahl and wahl != "eigen":
+                mtp = A.Uds7Modell(wahl)
+                try:
+                    extra = {n: int(e["bytes"]) for n, e in _soll(mtp).items() if n.startswith("blk.")}
+                finally:
+                    mtp.close()
+                ab = min(int(n.split(".")[1]) for n in extra)
+                groessen.update(extra)
+            arch = md.get("general.architecture")
+            n_schichten = max([int(md.get(f"{arch}.block_count") or 0), *(int(n.split(".")[1]) + 1 for n in groessen if n.startswith("blk."))])
+            n_rs = mtp_n_vorgabe(tempo.get("ggml_mtp_n"), md)[0] if wahl else 0
+            gesamt_e, benutzt = (int(md.get(f"{arch}.expert_{x}") or 0) for x in ("count", "used_count"))
+
+        finally:
+            m.close()
+
+        def rechne(t: dict[str, Any]) -> list[dict[str, Any]]:
+            kontext = kontext_bedarf(md, int(t.get("ggml_ctx") or 4096), t.get("ggml_kv"), n_rs, swa_ubatch(lib, t))
+            dicht, exps, ausgabe = kartenwahl.schichtlasten(groessen, n_schichten=n_schichten, kontext=kontext, mtp_ab=ab, mtp_geladen=bool(wahl),
+                                                            host_eingabe=HOST_EINGABE)
+            reserve = int(float(t.get("ggml_reserve_gb") or reserve_gb(int(t.get("ggml_batch") or BATCH), ubatch_vorgabe(t)[0])) * 1e9)
+            return kartenwahl.kandidaten(ks, dicht, exps, ausgabe, reserve=reserve,
+                                         experten_anteil=benutzt / gesamt_e if gesamt_e and benutzt else 1.0,
+                                         cache_reserve=int(t.get("ggml_moe_cache_reserve_mib") or MOE_CACHE_RESERVE_MIB) << 20, alle=bool(nur))
+
+        return rechne
+
+    rechner: list[Callable[[dict[str, Any]], list[dict[str, Any]]]] = []      # Kopf und Tensoren erst lesen, wenn gerechnet wird
+
+    def kandidaten(messen: bool) -> list[dict[str, Any]]:
+        if not rechner:
+            rechner.append(gestoppt("modellkopf_s", lasten_lesen))
+        if messen and sum(not k["belegt"] for k in ks) > 1:        # eine einzige freie Karte: nichts zu vergleichen
+            for k in ks:
+                if not k["belegt"]:
+                    v = float(gestoppt("speichertempo_s", lib.u7g_karte_tempo, k["nr"]))
+                    k["tempo"] = round(v, 1) if v > 0 else None
+        return verteilt_teilschritt(rechner[0], tempo, ks)
+
+    return kandidaten, ks, gestoppt("modellkennung_s", _modell_kennung, ordner, tempo.get("ggml_kopf")), zeiten
+
+
+def _probe(gm: GgmlModell) -> tuple[list[float], list[int]]:
+    """Token/s aus KARTEN_PROBEN gierigen Antworten auf denselben Text (eine Aufwärmrunde davor) und die Token der letzten."""
+    ids = list(gm.tok.kodieren(MOE_VORWAERM_TEXT))[:max(2, int(gm.tempo["n_ctx"]) - KARTEN_PROBE_TOKEN - 1)]
+    werte, aus = [], []
+    for i in range(KARTEN_PROBEN + 1):
+        r = gm.erzeugen(ids, optionen={"temperature": 0, "num_predict": KARTEN_PROBE_TOKEN, "num_ctx": int(gm.tempo["n_ctx"])})
+        aus = r["ids"]
+        if i:
+            werte.append(len(aus) / r["erzeugen_s"] if r["erzeugen_s"] > 0 else 0.0)
+    return werte, aus
+
+
 def laden(ordner: Path | str, *, geraet: Any = "cpu", tempo: dict[str, Any]) -> GgmlModell:
+    """Modell laden; ohne Kartennummer ("cuda", "vulkan") wählt der Lader bei mehreren Karten selbst zwischen einer Karte und einer
+    Verteilung (Tempo ggml_karten, Modul `kartenwahl`). Mit Nummer, mit einer Karte oder mit eigenen Kartenwerten im Tempo lädt `_laden`
+    wie bisher auf eine Karte."""
+    from uds7modell import kartenwahl
+
+    art, _ = geraet_lesen(geraet)
+    vorgabe = karten_vorgabe(tempo.get("ggml_karten"))
+    fest = vorgabe if isinstance(vorgabe, list) else None
+    if fest and (art == "cpu" or ":" in str(geraet)):
+        raise Uds7ModellFehler(f"Tempo ggml_karten {fest} braucht das Gerät cuda oder vulkan ohne Nummer, nicht {geraet}")
+    hand = [k for k in KARTEN_HANDWERTE if tempo.get(k) is not None]
+    if fest and hand:
+        raise Uds7ModellFehler(f"Tempo ggml_karten {fest} geht nicht zusammen mit {', '.join(hand)}")
+
+    def eine(grund: str, nr: int | None = None) -> GgmlModell:
+        gm = _laden(ordner, geraet=geraet if nr is None else f"{art}:{nr}", tempo=tempo)
+        gm.tempo["kartenwahl"] = {"art": "eine", "grund": grund}
+        return gm
+
+    if art == "cpu" or ":" in str(geraet):
+        return eine("Gerät vorgegeben")
+    if vorgabe == "eine" or hand:
+        return eine("vorgegeben: " + (", ".join(hand) or "eine Karte"))
+    lib = host(tempo.get("ggml_host"), tempo.get("ggml_ordner"))
+    backend_pruefen(art, lib._llama)
+    if len(karten(lib)) < 2:
+        return eine("nur eine Karte sichtbar")
+    if not all(hasattr(lib, s[0]) for s in KARTEN_SYMBOLE):
+        if fest:
+            raise Uds7ModellFehler(f"Tempo ggml_karten {fest}: Host {lib._pfad} kann nicht verteilen")
+        return eine("Host ohne Verteilung")
+    t_wahl = time.perf_counter()
+    kandidaten, ks, modell_id, zeiten = _karten_kandidaten(ordner, lib, tempo, fest)
+    if fest:
+        liste = kandidaten(True)
+        k = next((k for k in liste if sorted(k["karten"]) == sorted(fest)), None)
+        if k is None:
+            raise Uds7ModellFehler(f"Tempo ggml_karten {fest}: das Modell passt so nicht auf diese Karten")
+        gm = _laden(ordner, geraet=f"{art}:{k['karten'][0]}", tempo=tempo, verteilung=k)
+        gm.tempo["kartenwahl"] = {**k, "grund": "vorgegeben", "karten_stand": ks}
+        return gm
+    if all(k["belegt"] for k in ks):
+        return eine("jede Karte ist von anderen Programmen belegt: " + "; ".join(k["belegt"] for k in ks))
+
+    def holen(k: dict[str, Any]) -> GgmlModell:
+        return _laden(ordner, geraet=f"{art}:{k['karten'][0]}", tempo=tempo, verteilung=None if k["art"] == "eine" else k)
+
+    kennung = kartenwahl.schluessel({
+        "modell": modell_id, "llama": str(lib._llama), "host": A.sha(Path(lib._pfad).read_bytes()), "treiber": _treiber(), "art": art,
+        "karten": [[k["nr"], k["link"].get("kennung"), k["gesamt"], k["link"].get("gbs"), bool(k["belegt"])] for k in ks],
+        "tempo": {k: v for k, v in tempo.items() if k != "ggml_karten"}})
+    frei = {k["nr"]: k["frei"] for k in ks}
+    if vorgabe == "neu":
+        kartenwahl.vergessen(kennung)
+        wahl, woher = None, "neu verlangt"
+    else:
+        wahl, woher = kartenwahl.lesen(kennung, frei)
+    liste = kandidaten(True) if wahl is None else []
+    if len(liste) == 1:
+        gm = holen(liste[0])
+        gm.tempo["kartenwahl"] = {**liste[0], "grund": "keine Verteilung möglich: " + liste[0]["grund"], "karten_stand": ks,
+                                  "vorlauf_s": zeiten}
+        return gm
+    zeiten["gesamt_s"] = round(time.perf_counter() - t_wahl, 3)          # bis hier braucht jeder Start mit gemerkter Wahl
+    if wahl is None:
+        token: dict[str, list[int]] = {}
+
+        def messen(k: dict[str, Any]) -> list[float]:
+            gm = holen(k)
+            try:
+                werte, token[str(k["karten"])] = _probe(gm)
+            finally:
+                gm.close()
+            return werte
+
+        wahl = kartenwahl.waehlen(liste, messen, melden=lambda t: print(t, file=sys.stderr, flush=True))
+        bezug = next((token.get(str(k["karten"])) for k in liste if k["art"] == "eine"), None)
+        for k in wahl["kandidaten"]:
+            ist = token.get(str(k["karten"]))
+            k["token_gleich_wie_eine_karte"] = None if ist is None or bezug is None else ist == bezug
+        if wahl["vollstaendig"]:
+            try:
+                kartenwahl.schreiben(kennung, wahl, frei)
+            except OSError as f:
+                woher += f"; nicht gemerkt ({type(f).__name__})"
+    # der gewählte Weg zuerst; scheitert er jetzt, die übrigen und zuletzt die eine Karte
+    offen = [wahl["gewaehlt"]]
+    gescheitert: list[str] = []
+    for i, k in enumerate(offen):
+        try:
+            gm = holen(k)
+        except IntegrityError:
+            raise                                        # beschädigtes Archiv: kein Kartenproblem
+        except Uds7ModellFehler as f:
+            gescheitert.append(f"Karten {k['karten']}: {f}")
+            if not i:
+                rest = [x for x in liste or kandidaten(False) if x["karten"] != k["karten"]]
+                offen += sorted(rest, key=lambda x: x["art"] == "eine")
+            if i + 1 == len(offen):
+                raise
+            continue
+        gm.tempo["kartenwahl"] = {**wahl, "gewaehlt": k, "woher": woher, "gescheitert": gescheitert, "karten_stand": ks,
+                                  "vorlauf_s": zeiten}
+        return gm
+    raise Uds7ModellFehler("Kartenwahl: kein Weg übrig")
+
+
+def _laden(ordner: Path | str, *, geraet: Any = "cpu", tempo: dict[str, Any], verteilung: dict[str, Any] | None = None) -> GgmlModell:
     """Modell über den Host laden: Kopf (geprüft), Plan, Tensoren aus UDS7 direkt in die ggml-Puffer, Kontext. `geraet`: cuda[:N],
-    vulkan[:N] (Ordner von llama.cpp mit ggml-vulkan, ohne ggml-cuda) oder cpu (nur wenn ggml keine Karte sieht), `geraet_lesen`."""
-    from uds7modell import lader
+    vulkan[:N] (Ordner von llama.cpp mit ggml-vulkan, ohne ggml-cuda) oder cpu (nur wenn ggml keine Karte sieht), `geraet_lesen`.
+    `verteilung` (kartenwahl.kandidaten): Karten und Schichten je Karte; "ganz" ohne Experten im RAM, "cache" mit Expertencache je Karte."""
+    from uds7modell import drossel, lader
 
     t0 = time.perf_counter()
     ram_phasen = [ram_probe("vor_laden")]
     geraet = str(geraet)
     art, nr = geraet_lesen(geraet)
+    drosselung = drossel.abschalten(tempo.get("drosselung"))   # vor dem Lesen: auch das Laden rechnet auf der CPU
     tempo_ein = tempo
+    if verteilung:
+        tempo = {**tempo, **verteilung.get("tempo", {}), "ggml_gpu_schichten": -1, **({"ggml_cpu_moe": 0, "ggml_moe_cache": "aus"} if verteilung["art"] == "ganz" else
+                                                    {"ggml_moe_cache": "frei", "ggml_moe_quelle": "gepinnt"})}
     tempo, ring_vermerk = ring_vorgaben(tempo)   # Ringweg: Vorwärmen und Cache-Reserve als Vorgabe (Reihe 4), Ladestand ring_vorgaben
     n_vorwaermen = moe_vorwaermen_token(tempo)   # vor dem Öffnen prüfen: ein falscher Wert lädt nichts
     karte = nr or 0
@@ -1955,7 +2290,7 @@ def laden(ordner: Path | str, *, geraet: Any = "cpu", tempo: dict[str, Any]) -> 
     modell = A.Uds7Modell(ordner)
     handle = kontext = spek_handle = 0
     mtp = mtp_info = spek = None
-    n_mtp, n_mtp_grund = MTP_N, "Vorgabe"
+    n_mtp, n_mtp_grund, mtp_laengen = MTP_N, "Vorgabe", ""
     schalter = 0
     try:
         kopf, kopf_info = kopf_laden(modell, tempo.get("ggml_kopf"))
@@ -1965,6 +2300,7 @@ def laden(ordner: Path | str, *, geraet: Any = "cpu", tempo: dict[str, Any]) -> 
         soll = set(_soll(modell))
         mtp_wahl, mtp_grund = mtp_vorgabe(tempo.get("ggml_mtp"), gguf_metadaten(modell), soll, art)
         n_mtp, n_mtp_grund = mtp_n_vorgabe(tempo.get("ggml_mtp_n"), gguf_metadaten(modell))
+        mtp_grundlaenge = mtp_grund_vorgabe(tempo.get("ggml_mtp_grund"), tempo.get("ggml_mtp_n"), gguf_metadaten(modell))
         mtp_wahl, mtp_grund = mtp_mit_bibliothek(mtp_wahl, mtp_grund, lambda: spek_bibliothek(lib, tempo.get("ggml_spec")))
         if mtp_wahl == "eigen":
             # nextn-Schicht im Modell selbst (etwa qwen4exp aus Ollama): kein zweites Modell, nur load_mtp und die Spekulation
@@ -1984,6 +2320,10 @@ def laden(ordner: Path | str, *, geraet: Any = "cpu", tempo: dict[str, Any]) -> 
             mtp_info = {**mtp_info, "ordner": str(mtp.ordner), "schicht": mtp_schicht, "n_max": n_mtp,
                         "experten_im_ram": bool(tempo.get("ggml_mtp_ram")), "kopf_gesamt_bytes": len(kopf), "kopf_gesamt_sha256": A.sha(kopf)}
             spek = spek_bibliothek(lib, tempo.get("ggml_spec"))
+        if spek is not None and mtp_grundlaenge and tempo.get("ggml_mtp_n") is None and not hasattr(spek, "u7s_laengen_setzen"):
+            # ältere uds7_spec: lieber die bisherige feste Länge als immer die Höchstlänge
+            n_mtp, n_mtp_grund, mtp_grundlaenge = MTP_N, f"n {MTP_N}: uds7_spec ohne u7s_laengen_setzen", 0
+            mtp_info["n_max"] = n_mtp
         k = karten(lib)
         if art == "cpu":
             cpu_pruefen(k)
@@ -2011,6 +2351,11 @@ def laden(ordner: Path | str, *, geraet: Any = "cpu", tempo: dict[str, Any]) -> 
                                                                                 ubatch_vorgabe(t)[0]) + kontext_gb),
                                    mtp_ab=ab, mtp_geladen=mtp_info is not None, mtp_ram=bool(t.get("ggml_mtp_ram")))
 
+        if spek is not None and mtp_grundlaenge and tempo.get("ggml_mtp_n") is None and tempo.get("ggml_mtp_grund") is None:
+            ganz = art != "cpu" and int(cpu_moe if cpu_moe is not None else _cpu_moe_auto()) == 0 and _teilung(
+                modell, mtp, mtp_info, tempo, art, k[karte][0], 0, False, n_mtp, swa_ubatch(lib, tempo))[0] == -1
+            n_mtp, n_mtp_grund, mtp_grundlaenge = mtp_zwei_nur_ganz(ganz, n_mtp, n_mtp_grund, mtp_grundlaenge)
+            mtp_info["n_max"] = n_mtp
         # Vorgabe des Expertencaches: ohne Angabe nach der Bandbreite des Kartenbusses, und nur, wenn Experten im RAM
         # liegen müssten; Grund im Ladestand (moe_cache.wahl)
         link = karte_link(lib, karte) if art != "cpu" else None
@@ -2085,8 +2430,16 @@ def laden(ordner: Path | str, *, geraet: Any = "cpu", tempo: dict[str, Any]) -> 
         vorwaerm = abbild_vorwaermen([modell.ordner / a for a in abbild_archive]) if vorwaermen else None
         zeiten = (c.c_double * 4)()
         t1 = time.perf_counter()
-        handle = int(lib.u7g_modell_laden_ex(c.c_char_p(kopf), len(kopf), p.encode("utf-8"), int(cpu_moe), karte,
-                                             int(tempo.get("lese_faeden") or 8), zeiten, schalter))
+        if verteilung:
+            nk = len(verteilung["karten"])
+            if lib.u7g_karten_setzen((c.c_int * nk)(*verteilung["karten"]), (c.c_float * nk)(*verteilung["schichten"]), nk) != 0:
+                raise Uds7ModellFehler(f"ggml verteilen: {lib.u7g_fehler().decode('utf-8', 'replace')}")
+        try:
+            handle = int(lib.u7g_modell_laden_ex(c.c_char_p(kopf), len(kopf), p.encode("utf-8"), int(cpu_moe), karte,
+                                                 int(tempo.get("lese_faeden") or 8), zeiten, schalter))
+        finally:
+            if verteilung:
+                lib.u7g_karten_setzen(None, None, 0)
         if mtp is not None:
             mtp.close()
             mtp = None
@@ -2144,6 +2497,7 @@ def laden(ordner: Path | str, *, geraet: Any = "cpu", tempo: dict[str, Any]) -> 
                                               faeden, int(tempo.get("ggml_spec_typen") or 1)))
             if spek_handle <= 0:
                 raise Uds7ModellFehler(f"MTP-Spekulation: {spek.u7s_fehler().decode('utf-8', 'replace')} ({spek_handle})")
+            mtp_laengen = mtp_laengen_setzen(spek, spek_handle, mtp_grundlaenge)
             breite = int(tempo.get("ggml_mtp_breite") or 0)
             if breite or tempo.get("ggml_mtp_bezug"):
                 rm = int(spek.u7s_modus(spek_handle, breite, int(bool(tempo.get("ggml_mtp_bezug")))))
@@ -2169,7 +2523,7 @@ def laden(ordner: Path | str, *, geraet: Any = "cpu", tempo: dict[str, Any]) -> 
     stand = {"vorgabe": tempo_ein, "ring_vorgaben": ring_vermerk, "rechenweg": "ggml", "geraet": geraet, "n_ctx": n_ctx, "cpu_moe": int(cpu_moe),
              "karte_frei_vorher": k[karte][0] if k else None,
              "gpu_schichten": int(gpu_schichten), "kontext_bedarf_bytes": int(kontext_b), "faeden": faeden, "mtp_grund": mtp_grund,
-             "mtp_n_grund": n_mtp_grund,
+             "mtp_n_grund": n_mtp_grund, "mtp_laengen": mtp_laengen, "drosselung": drosselung,
              "op_offload": {"wert": offload, "grund": offload_grund},
              "ubatch": {"wert": ubatch or min(int(tempo.get("ggml_batch") or BATCH), 512), "grund": ubatch_grund},
              "promptweg": {"wert": promptweg, "grund": promptweg_grund}, "cache_teilschritt": cache_teilschritt,
@@ -2197,6 +2551,10 @@ def laden(ordner: Path | str, *, geraet: Any = "cpu", tempo: dict[str, Any]) -> 
                            "abbild_gepinnt_adresse": int(gepinnt[2]), "ring": bool(schalter & 64),
                            "ring_direkt": bool(schalter & 128), "ring_bytes": int(ring[0]), "ring_tensoren": int(ring[1]),
                            "ring_archive": int(ring[2])}}
+    if hasattr(lib, "u7g_karten_belegung"):
+        bk, tk = (c.c_uint64 * 16)(), (c.c_int * 16)()
+        nk = int(lib.u7g_karten_belegung(handle, bk, tk, 16))
+        stand["karten_belegung"] = [{"karte": i, "bytes": int(bk[i]), "tensoren": int(tk[i])} for i in range(nk)]
     gm = GgmlModell(modell, lib, handle, kontext, tok, stand, time.perf_counter() - t0)
     if spek is not None and spek_handle and promptweg:   # Weg je Prompt-Länge auch im MTP-Weg (Prompt rechnet dort uds7_spec)
         if not hasattr(spek, "u7s_promptweg_setzen"):
@@ -2230,8 +2588,8 @@ __all__ = [
     "FAEDEN_ABZUG",
     "GANZ_TEILSCHRITT_VORGABEN",
     "GERAETE",
-    "GgmlModell",
-    "GgufTokenizer",
+    "KARTEN_HANDWERTE",
+    "KARTEN_SYMBOLE",
     "KOPF_ARCHIV",
     "KOPF_BEGLEIT",
     "KV_BYTES",
@@ -2247,6 +2605,8 @@ __all__ = [
     "SCHEMA_KOPF",
     "SWA_SYMBOLE",
     "UBATCH_SYMBOLE",
+    "GgmlModell",
+    "GgufTokenizer",
     "abbild_bytes",
     "abbild_vorwaermen",
     "abbild_waehlen",
@@ -2263,6 +2623,7 @@ __all__ = [
     "gpu_schichten_waehlen",
     "host",
     "karten_bedarf",
+    "karten_vorgabe",
     "kontext_bedarf",
     "kopf_aus_gguf",
     "kopf_ergaenzen",
@@ -2280,9 +2641,12 @@ __all__ = [
     "moe_quelle",
     "moe_vorwaermen",
     "moe_vorwaermen_token",
+    "mtp_grund_vorgabe",
+    "mtp_laengen_setzen",
     "mtp_n_vorgabe",
     "mtp_schicht_eigen",
     "mtp_vorgabe",
+    "mtp_zwei_nur_ganz",
     "nextn_ab",
     "op_offload_auto",
     "plan",

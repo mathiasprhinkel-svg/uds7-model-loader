@@ -46,7 +46,7 @@ def test_vorgabe_ohne_cache_ist_fehler() -> None:
 def test_ladeweg_setzt_nur_fuer_den_hauptkontext() -> None:
     """Im Ladeweg: Anteil vor `u7g_kontext_ex` setzen und danach auf 0 zurück (MTP-Kontext und spätere ohne), Fäden wie bei
     Experten im RAM, Ladestand nennt Wert und Grund."""
-    q = inspect.getsource(ggml.laden)
+    q = inspect.getsource(ggml._laden)
     setzen = q.index("lib.u7g_moe_cache_cpu_anteil_setzen(c.c_float(cpu_anteil))")
     kontext = q.index("kontext = int(lib.u7g_kontext_ex(")
     zurueck = q.index("lib.u7g_moe_cache_cpu_anteil_setzen(c.c_float(0.0))")

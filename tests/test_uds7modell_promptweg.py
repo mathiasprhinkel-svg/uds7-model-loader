@@ -41,7 +41,7 @@ def test_nur_mit_expertencache() -> None:
 
 
 def test_ladeweg_setzt_nur_fuer_den_hauptkontext() -> None:
-    q = inspect.getsource(ggml.laden)
+    q = inspect.getsource(ggml._laden)
     setzen = q.index("lib.u7g_promptweg_setzen(promptweg)")
     kontext = q.index("kontext = int(lib.u7g_kontext_ex(")
     zurueck = q.index("lib.u7g_promptweg_setzen(0)")

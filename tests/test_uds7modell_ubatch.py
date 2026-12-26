@@ -45,7 +45,7 @@ def test_reserve_waechst_mit_dem_teilschritt() -> None:
 
 
 def test_ladeweg_setzt_nur_fuer_den_hauptkontext() -> None:
-    q = inspect.getsource(ggml.laden)
+    q = inspect.getsource(ggml._laden)
     setzen = q.index("lib.u7g_ubatch_setzen(ubatch)")
     kontext = q.index("kontext = int(lib.u7g_kontext_ex(")
     zurueck = q.index("lib.u7g_ubatch_setzen(0)")
@@ -108,7 +108,7 @@ def test_cache_teilschritt_vorgabe_bleibt(tempo: dict, cache: int, gib: int, gru
 
 
 def test_cache_teilschritt_im_ladeweg() -> None:
-    q = inspect.getsource(ggml.laden)
+    q = inspect.getsource(ggml._laden)
     a = q.index("cache_mib, cache_reserve = moe_cache_vorgabe(")
     b = q.index("tempo, cache_teilschritt = cache_teilschritt_vorgaben(")
     assert a < b < q.index("ubatch, ubatch_grund = ubatch_vorgabe(tempo)") < q.index("kontext = int(lib.u7g_kontext_ex(")
@@ -139,7 +139,7 @@ def test_ganz_teilschritt_vorgabe_bleibt(tempo: dict, cache: int, gib: int, auto
 
 
 def test_ganz_teilschritt_im_ladeweg() -> None:
-    q = inspect.getsource(ggml.laden)
+    q = inspect.getsource(ggml._laden)
     a = q.index("tempo, cache_teilschritt = cache_teilschritt_vorgaben(")
     b = q.index("tempo, ganz_teilschritt = ganz_teilschritt_vorgaben(")
     assert a < b < q.index("ubatch, ubatch_grund = ubatch_vorgabe(tempo)") < q.index("handle = int(lib.u7g_modell_laden_ex(")
@@ -190,6 +190,6 @@ def test_dicht_ganz_mit_groesserer_reserve(monkeypatch: pytest.MonkeyPatch) -> N
 
 
 def test_dicht_ganz_im_ladeweg() -> None:
-    q = inspect.getsource(ggml.laden)
+    q = inspect.getsource(ggml._laden)
     assert "lambda: dicht_ganz(modell, mtp, mtp_info, tempo, art, k[karte][0]" in q
     assert '"Modell ohne Expertentensoren"' not in q

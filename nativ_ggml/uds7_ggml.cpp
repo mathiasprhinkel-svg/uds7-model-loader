@@ -166,6 +166,15 @@ struct Llama {
     decltype(&ggml_backend_dev_memory) dev_memory = nullptr;
     decltype(&ggml_backend_dev_type) dev_type = nullptr;
     decltype(&ggml_backend_dev_get_props) dev_get_props = nullptr;
+    // Speichertempo je Karte (u7g_karte_tempo, optional)
+    decltype(&ggml_backend_dev_init) dev_init = nullptr;
+    decltype(&ggml_backend_free) backend_free = nullptr;
+    decltype(&ggml_backend_synchronize) synchronize = nullptr;
+    decltype(&ggml_backend_alloc_ctx_tensors) alloc_ctx_tensors = nullptr;
+    decltype(&ggml_backend_tensor_copy) tensor_copy = nullptr;
+    decltype(&ggml_init) g_init = nullptr;
+    decltype(&ggml_free) g_free = nullptr;
+    decltype(&ggml_new_tensor_1d) new_tensor_1d = nullptr;
     void * sym(const char * n) const {
         for (bib_t b : bibs) {
             if (void * p = bib_sym(b, n)) return p;
@@ -1044,6 +1053,10 @@ struct Modell {
     // fehlende Experten im Graphen direkt aus dem RAM in seine Kartenslots kopiert (llama_moe_cache, Suche im Graphen)
     bool experten_gepinnt = false;
     int haupt_karte = 0;
+    // Verteilung (u7g_karten_setzen): GPU-Indizes und Anteile wie an llama.cpp gegeben; leer = nur haupt_karte
+    std::vector<int> karten;
+    std::vector<float> anteile;
+    std::unordered_map<ggml_backend_dev_t, std::pair<uint64_t, int>> je_karte;   // Gerät -> Bytes und Tensoren im Kartenspeicher
     // C2 (Fassung 11, Schalter Bit 5): Experten (_exps) nur aus dem Datei-Abbild (roh abgelegt), jeder Bereich mit der Registrierung
     // der Karte gepinnt (nur lesend, cudaHostRegisterReadOnly); die Karte liest Fehlgriffe direkt aus dem Abbild. Kein Rückfall:
     // liegt ein Expertentensor nicht roh oder scheitert das Pinnen, scheitert das Laden (Rückfall C1 = Bit 4 ausdrücklich)
@@ -1558,6 +1571,11 @@ static void tensor_setzen_intern(ggml_tensor * t, Modell * m) {
         return;
     }
     const bool host = t->buffer && t->data && L.buffer_is_host(t->buffer);
+    if (!host && t->buffer) {
+        auto & jk = m->je_karte[L.buft_get_device(L.buffer_get_type(t->buffer))];
+        jk.first += n;
+        jk.second++;
+    }
     double t0 = jetzt_s();
     if (e.art == 'S') {   // Fassung 16: Teile nacheinander; Host direkt nach t->data, Karte in Stücken bis STUECK (Doppelpuffer)
         std::string g;
@@ -2184,6 +2202,14 @@ U7G_EXPORT int u7g_oeffnen(const char * llama_ordner, const char * udisco_biblio
     HOLE(dev_type, "ggml_backend_dev_type")
 #undef HOLE
     L.dev_get_props = reinterpret_cast<decltype(L.dev_get_props)>(L.sym("ggml_backend_dev_get_props"));   // fehlt sie: keine Kennung
+    L.dev_init = reinterpret_cast<decltype(L.dev_init)>(L.sym("ggml_backend_dev_init"));
+    L.backend_free = reinterpret_cast<decltype(L.backend_free)>(L.sym("ggml_backend_free"));
+    L.synchronize = reinterpret_cast<decltype(L.synchronize)>(L.sym("ggml_backend_synchronize"));
+    L.alloc_ctx_tensors = reinterpret_cast<decltype(L.alloc_ctx_tensors)>(L.sym("ggml_backend_alloc_ctx_tensors"));
+    L.tensor_copy = reinterpret_cast<decltype(L.tensor_copy)>(L.sym("ggml_backend_tensor_copy"));
+    L.g_init = reinterpret_cast<decltype(L.g_init)>(L.sym("ggml_init"));
+    L.g_free = reinterpret_cast<decltype(L.g_free)>(L.sym("ggml_free"));
+    L.new_tensor_1d = reinterpret_cast<decltype(L.new_tensor_1d)>(L.sym("ggml_new_tensor_1d"));
     L.set_user_ptr_cb = reinterpret_cast<decltype(L.set_user_ptr_cb)>(L.sym("llama_model_set_user_ptr_cb"));   // ohne Patch: nullptr
     L.cpu_buffer_from_ptr = reinterpret_cast<decltype(L.cpu_buffer_from_ptr)>(L.sym("ggml_backend_cpu_buffer_from_ptr"));
     L.moe_cache_get_stats = reinterpret_cast<decltype(L.moe_cache_get_stats)>(L.sym("llama_moe_cache_get_stats"));   // ohne Patch 6: nullptr
@@ -2287,6 +2313,108 @@ U7G_EXPORT void u7g_moe_cache_setzen(int64_t mib, int64_t reserve_mib) {
 static std::atomic<int> g_gpu_schichten{-1};
 U7G_EXPORT void u7g_gpu_schichten_setzen(int n) { g_gpu_schichten = n < 0 ? -1 : n; }
 
+// Verteilung auf mehrere Karten: GPU-Indizes (Reihenfolge wie u7g_karten) und Anteile der folgenden
+// u7g_modell_laden*/u7g_modell_laden_datei. llama.cpp teilt schichtweise (LLAMA_SPLIT_MODE_LAYER) in der Reihenfolge der Liste; mit
+// ganzen Schichtzahlen als Anteilen, deren Summe die Zahl der Kartenschichten (Ausgabeschicht mitgezählt) ist, bekommt jede Karte genau
+// so viele. n <= 1 = aus, nur haupt_karte (Vorgabe). Rückgabe 0, sonst -1 (Grund in u7g_fehler, die bisherige Wahl bleibt).
+// Abfrage über das Symbol selbst (keine neue Fassungsnummer, Kern-)
+static std::mutex g_karten_sperre;
+static std::vector<int> g_karten;
+static std::vector<float> g_anteile;
+U7G_EXPORT int u7g_karten_setzen(const int * karten, const float * anteile, int n) {
+    if (n <= 1) {
+        std::lock_guard<std::mutex> l(g_karten_sperre);
+        g_karten.clear();
+        g_anteile.clear();
+        return 0;
+    }
+    if (!g_offen || !karten || !anteile || n > 16) {
+        fehler_setzen("Verteilung: Host nicht offen, Liste fehlt oder mehr als 16 Karten");
+        return -1;
+    }
+    for (int i = 0; i < n; ++i) {
+        if (!karte_geraet(karten[i]) || !(anteile[i] > 0.0f) || !std::isfinite(anteile[i]) ||
+            std::find(karten, karten + i, karten[i]) != karten + i) {
+            fehler_setzen("Verteilung: Karte " + std::to_string(karten[i]) + " fehlt, ist doppelt oder hat keinen Anteil über 0");
+            return -1;
+        }
+    }
+    std::lock_guard<std::mutex> l(g_karten_sperre);
+    g_karten.assign(karten, karten + n);
+    g_anteile.assign(anteile, anteile + n);
+    return 0;
+}
+
+// Kartenwahl in die Modellparameter; geraete und teilung müssen bis nach dem Laden leben
+struct Kartenwahl {
+    std::vector<ggml_backend_dev_t> geraete;
+    std::vector<float> teilung;
+    void setzen(llama_model_params & mp, Modell * m, int haupt_karte) {
+        {
+            std::lock_guard<std::mutex> l(g_karten_sperre);
+            m->karten = g_karten;
+            m->anteile = g_anteile;
+        }
+        mp.split_mode = LLAMA_SPLIT_MODE_NONE;
+        mp.main_gpu = haupt_karte;
+        if (m->karten.empty()) return;
+        for (int k : m->karten) geraete.push_back(karte_geraet(k));
+        geraete.push_back(nullptr);
+        teilung.assign(128, 0.0f);   // llama.cpp liest llama_max_devices() Einträge
+        std::copy(m->anteile.begin(), m->anteile.end(), teilung.begin());
+        mp.devices = geraete.data();
+        mp.tensor_split = teilung.data();
+        mp.split_mode = LLAMA_SPLIT_MODE_LAYER;
+        mp.main_gpu = 0;             // Index in geraete
+    }
+};
+
+// Speichertempo der n-ten GPU in GB/s, gemessen: Kopie auf der Karte (gelesene plus geschriebene Bytes), bester von fünf Läufen mit
+// 256 MiB. Nur für den Vergleich der Karten untereinander. < 0 = nicht messbar (zu wenig Speicher, Symbole fehlen)
+U7G_EXPORT double u7g_karte_tempo(int karte) {
+    if (!g_offen || !L.dev_init || !L.backend_free || !L.synchronize || !L.alloc_ctx_tensors || !L.tensor_copy || !L.g_init || !L.g_free ||
+        !L.new_tensor_1d) return -1.0;
+    ggml_backend_dev_t d = karte_geraet(karte);
+    ggml_backend_t b = d ? L.dev_init(d, nullptr) : nullptr;
+    if (!b) return -1.0;
+    constexpr int64_t N = int64_t(256) << 20;
+    ggml_init_params ip = {/*mem_size*/ size_t(1) << 16, /*mem_buffer*/ nullptr, /*no_alloc*/ true};
+    ggml_context * g = L.g_init(ip);
+    double bestes = -1.0;
+    if (g) {
+        ggml_tensor * von = L.new_tensor_1d(g, GGML_TYPE_I8, N);
+        ggml_tensor * nach = L.new_tensor_1d(g, GGML_TYPE_I8, N);
+        if (ggml_backend_buffer_t p = L.alloc_ctx_tensors(g, b)) {
+            for (int i = 0; i < 6; ++i) {   // der erste Lauf weckt die Karte und zählt nicht
+                L.synchronize(b);
+                const double t0 = jetzt_s();
+                L.tensor_copy(von, nach);
+                L.synchronize(b);
+                const double s = jetzt_s() - t0;
+                if (i && s > 0) bestes = std::max(bestes, 2.0 * double(N) / s / 1e9);
+            }
+            L.buffer_free(p);
+        }
+        L.g_free(g);
+    }
+    L.backend_free(b);
+    return bestes;
+}
+
+// Belegung nach dem Laden: Gewichte je Karte (Reihenfolge wie u7g_karten), höchstens n Einträge; Rückgabe Anzahl der Karten
+U7G_EXPORT int u7g_karten_belegung(int64_t modell, uint64_t * bytes, int * tensoren, int n) {
+    auto * m = reinterpret_cast<Modell *>(modell);
+    int k = 0;
+    for (; k < n; ++k) {
+        ggml_backend_dev_t d = karte_geraet(k);
+        if (!d) break;
+        const auto it = m->je_karte.find(d);
+        bytes[k] = it == m->je_karte.end() ? 0 : it->second.first;
+        tensoren[k] = it == m->je_karte.end() ? 0 : it->second.second;
+    }
+    return k;
+}
+
 // Freier und gesamter Speicher der GPU-Geräte (Reihenfolge wie ggml), höchstens n Einträge; Rückgabe Anzahl
 U7G_EXPORT int u7g_karten(uint64_t * frei, uint64_t * gesamt, int n) {
     if (!g_offen) return -1;
@@ -2372,8 +2500,9 @@ U7G_EXPORT int64_t u7g_modell_laden_ex(const uint8_t * kopf, uint64_t kopf_bytes
     }
     llama_model_params mp = L.model_default_params();
     mp.n_gpu_layers = g_gpu_schichten.load();   // Fassung 17: Schichtteilung (Vorgabe -1 = alle)
-    mp.split_mode = LLAMA_SPLIT_MODE_NONE;
-    mp.main_gpu = haupt_karte;
+    Kartenwahl kartenwahl;
+    kartenwahl.setzen(mp, m, haupt_karte);
+    if (!m->karten.empty()) haupt_karte = m->karten[0];
     mp.load_mtp = (schalter & 1) != 0;
     const int mtp_ram_schicht = (schalter & 2) ? (schalter >> 8) : -1;   // Bit 1: Experten der MTP-Schicht (Index in Bits 8..) im RAM
     if (n_cpu_moe > 0 || mtp_ram_schicht >= 0) {
@@ -2388,6 +2517,13 @@ U7G_EXPORT int64_t u7g_modell_laden_ex(const uint8_t * kopf, uint64_t kopf_bytes
         if (((schalter & 16) != 0) + ((schalter & 32) != 0) + ((schalter & 64) != 0) > 1 || ((schalter & 128) && !(schalter & 64))) {
             fehler_setzen((schalter & 16) && (schalter & 32) ? "Schalter Bit 4 und Bit 5 schließen sich aus"
                                                              : "Schalter Bit 4, 5 und 6 schließen sich aus (Bit 7 nur mit Bit 6)");
+            L.gguf_free_fn(m->kopf);
+            delete m;
+            return -5;
+        }
+        if ((schalter & 32) && !m->karten.empty()) {
+            // cudaHostRegister ohne PORTABLE gilt nur für die Karte, die registriert hat
+            fehler_setzen("Schalter Bit 5 (gepinntes Datei-Abbild) nur mit einer Karte, nicht mit einer Verteilung");
             L.gguf_free_fn(m->kopf);
             delete m;
             return -5;
@@ -2494,8 +2630,9 @@ U7G_EXPORT int64_t u7g_modell_laden_datei(const char * pfad, int n_cpu_moe, int 
     auto * m = new Modell();
     llama_model_params mp = L.model_default_params();
     mp.n_gpu_layers = g_gpu_schichten.load();   // Fassung 17: Schichtteilung (Vorgabe -1 = alle)
-    mp.split_mode = LLAMA_SPLIT_MODE_NONE;
-    mp.main_gpu = haupt_karte;
+    Kartenwahl kartenwahl;
+    kartenwahl.setzen(mp, m, haupt_karte);
+    if (!m->karten.empty()) haupt_karte = m->karten[0];
     mp.load_mode = mmap ? LLAMA_LOAD_MODE_MMAP : LLAMA_LOAD_MODE_NONE;
     if (n_cpu_moe > 0) {
         ggml_backend_dev_t cpu = L.dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
@@ -2629,9 +2766,24 @@ U7G_EXPORT int64_t u7g_kontext_ex(int64_t modell, int n_ctx, int n_batch, int fa
         cache_bytes = uint64_t(cache_mib) << 20;
     } else if (cache_mib < 0) {   // Vorgabe nach freiem Kartenspeicher
         size_t frei = 0, gesamt = 0;
-        if (ggml_backend_dev_t karte = karte_geraet(m->haupt_karte)) L.dev_memory(karte, &frei, &gesamt);
         const uint64_t reserve = uint64_t(g_moe_cache_reserve_mib.load()) << 20;
-        cache_bytes = frei > reserve ? uint64_t(frei) - reserve : 0;
+        if (m->karten.empty()) {
+            if (ggml_backend_dev_t karte = karte_geraet(m->haupt_karte)) L.dev_memory(karte, &frei, &gesamt);
+            cache_bytes = frei > reserve ? uint64_t(frei) - reserve : 0;
+        } else {   // llama.cpp teilt das Budget nach den Anteilen: so groß, dass jede Karte ihre Reserve behält
+            double summe = 0.0, budget = -1.0;
+            for (float a : m->anteile) summe += a;
+            for (size_t i = 0; i < m->karten.size(); ++i) {
+                size_t f = 0, g = 0;
+                if (ggml_backend_dev_t karte = karte_geraet(m->karten[i])) L.dev_memory(karte, &f, &g);
+                const double platz = f > reserve ? double(f - reserve) / (double(m->anteile[i]) / summe) : 0.0;
+                if (budget < 0.0 || platz < budget) {
+                    budget = platz;
+                    frei = f;
+                }
+            }
+            cache_bytes = uint64_t(std::max(0.0, budget));
+        }
         versuche = 5;
         if (cache_bytes == 0) {   // kein stiller Kontext ohne Cache
             fehler_setzen("Expertencache nach freiem Kartenspeicher: frei " + std::to_string(frei >> 20) + " MiB, Reserve " +

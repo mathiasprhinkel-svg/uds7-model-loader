@@ -1,8 +1,26 @@
 # Stand und Fassungen
 
-Fassung **0.4.0**, veröffentlicht am 24.12.2026, Lizenz Apache-2.0.
+Fassung **0.5.0**, Lizenz Apache-2.0.
 
-Vorher veröffentlicht: **0.3.0** (Release-Kandidat 0.2.5rc1 mit unverändertem Programmcode; eine Fassung 0.2.5 erscheint nicht), **0.2.4**, **0.2.3**, **0.2.2**, **0.2.1**, **0.2.0** und **0.1.0**.
+Vorher veröffentlicht: **0.4.0** (24.12.2026), **0.3.0** (Release-Kandidat 0.2.5rc1 mit unverändertem Programmcode; eine Fassung 0.2.5 erscheint nicht), **0.2.4**, **0.2.3**, **0.2.2**, **0.2.1**, **0.2.0** und **0.1.0**.
+
+## Prüfstand für 0.5.0
+
+Am 26.12.2026 wurden Wheel und Quellpaket aus diesem Stand gebaut (`setuptools.build_meta`, ohne Download) und das Wheel ohne Netz in
+eine frische Umgebung installiert (Python 3.13, Windows 11; `pip install --no-index --no-deps`). `import uds7modell` meldet 0.5.0,
+`uds7modell --help` und `uds7modell bibliothek` (UDiSCo-Werkzeug 1.46.6) laufen. Alle Tests liefen mit ausgeblendeten GPUs
+(`CUDA_VISIBLE_DEVICES=-1`) gegen das installierte Wheel:
+
+| Prüfung | Ergebnis |
+|---|---|
+| `pytest tests` ohne Rechenbibliotheken | 655 bestanden, 152 übersprungen, 0 rot |
+| `pytest tests` mit den Bibliotheken aus dem Windows-Archiv dieses Releases (`UDS7_GGML_HOST`, `UDS7_GGML_LLAMA`) | 697 bestanden, 110 übersprungen, 0 rot |
+
+**Linux (nur CPU):** gebaut am 26.12.2026 auf eigenem Rechner, alle Bibliotheken laden, eine Rechenprobe des Hosts lief mit den CPU-Varianten sandybridge,
+sse42 und x64. Die übrigen elf Varianten und das Vorausraten (`uds7_spec`, `llama-common`) sind dort geladen, aber nicht gerechnet: **UNVERIFIED**.
+
+Die Messungen stehen unter [Geschwindigkeit](../README.md#geschwindigkeit) und [Zwei Grafikkarten](../README.md#zwei-grafikkarten). Nicht geprüft sind
+drei oder ungleiche Karten, Karten der Reihen RTX 20 bis 40, ein Windows-Rechner ohne Visual Studio und Linux mit Karte.
 
 ## Prüfstand für 0.4.0
 

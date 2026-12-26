@@ -120,7 +120,7 @@ def test_falscher_wert_vor_dem_host(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_quellen_ablauf_und_kontext_leeren() -> None:
     """Im Laden: Prüfung vor dem Host, Vorwärmen nach dem Vorlauf mit eigenem Ladestand-Eintrag, bei Fehler wird das Modell geschlossen.
     Die nächste Antwort leert den Kontext (u7g_prefill und u7s_erzeugen), das Vorwärmen ändert also keine Antwort."""
-    q = inspect.getsource(ggml.laden)
+    q = inspect.getsource(ggml._laden)
     assert q.index("n_vorwaermen = moe_vorwaermen_token(tempo)") < q.index("lib = host(")
     i = q.index('stand["moe_vorwaermen"] = moe_vorwaermen(gm, n_vorwaermen, n_ctx, bool(cache_mib))')
     assert q.index('stand["vorlauf"] = {"token": 0, "s": 0.0}') < i < q.index("gm.close()")
@@ -234,7 +234,7 @@ def test_ring_falscher_wert_haelt_vor_dem_host(monkeypatch: pytest.MonkeyPatch) 
 
 def test_ladestand_vorgabe_und_herkunft() -> None:
     """Im Ladestand: `vorgabe` bleibt das Tempo des Aufrufers, `ring_vorgaben` nennt die gesetzten Werte und ihre Herkunft."""
-    q = inspect.getsource(ggml.laden)
+    q = inspect.getsource(ggml._laden)
     assert q.index("tempo_ein = tempo") < q.index("tempo, ring_vermerk = ring_vorgaben(tempo)") < q.index(
         "n_vorwaermen = moe_vorwaermen_token(tempo)") < q.index("lib = host(")
     assert 'stand = {"vorgabe": tempo_ein, "ring_vorgaben": ring_vermerk,' in q

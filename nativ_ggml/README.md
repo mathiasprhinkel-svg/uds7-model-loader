@@ -41,6 +41,7 @@ Die Patches liegen mit LF-Zeilenenden im Repository (`.gitattributes`). Reihenfo
 | 2 | `patches/ggml-b13146-cuda-graph-key-stapel.patch` | `0a7100953b4eb444e17670a6035ddfe8e4626864cd6dc3b28f90c8f1cb7540cc` |
 | 3 | `patches/ggml-b13146-cache-fill-registriert.patch` | `251f01bc24dc86fd216af822e5e524fc7de99d9238dd64fea6e751612d7f3cff` |
 | 4 | `patches/llama-b13146-moe-bypass.patch` | `2cf251d714502e7aed92771695fb1b22ea033e6512afe40a1549bef0c9404fd6` |
+| 5 | `patches/llama-b13146-mtp-entwurfslaenge.patch` | `06b86e22343a5467c857ea050d32d4e32fb505fe7a0fee653be6d4caf37d518e` |
 
 ```text
 cd llama.cpp-b13146
@@ -49,10 +50,11 @@ git apply -p1 <repo>/nativ_ggml/patches/llama-b13146-init-from-user-optional.pat
 git apply -p1 <repo>/nativ_ggml/patches/ggml-b13146-cuda-graph-key-stapel.patch
 git apply -p1 <repo>/nativ_ggml/patches/ggml-b13146-cache-fill-registriert.patch
 git apply -p1 <repo>/nativ_ggml/patches/llama-b13146-moe-bypass.patch
+git apply -p1 <repo>/nativ_ggml/patches/llama-b13146-mtp-entwurfslaenge.patch
 ```
 
-(`git apply` arbeitet auch in einem entpackten Ordner ohne Git-Repository; `patch -p1 < datei` geht ebenso.) Alle vier Patches
-greifen in dieser Reihenfolge auf einen unveränderten b13146-Stand; sie berühren 13 Dateien (293 Zeilen hinzu, 19 entfernt).
+(`git apply` arbeitet auch in einem entpackten Ordner ohne Git-Repository; `patch -p1 < datei` geht ebenso.) Alle fünf Patches
+greifen in dieser Reihenfolge auf einen unveränderten b13146-Stand; sie berühren 14 Dateien (295 Zeilen hinzu, 20 entfernt).
 
 ### Was die Patches ändern (Stellen 1–10)
 
