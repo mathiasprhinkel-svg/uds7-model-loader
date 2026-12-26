@@ -131,12 +131,12 @@ Die Reihen entstanden an verschiedenen Tagen: 0.2.4 und 0.3.0 liefen neben ander
 Kleine Unterschiede sagen deshalb wenig aus. Die Vergleiche gegen Ollama stehen unter [Geschwindigkeit](#geschwindigkeit) und
 [Belegte Messwerte](#belegte-messwerte).
 
-### Vorschau: zwei Grafikkarten
+### Vorschau auf 0.5.0: zwei Grafikkarten
 
-**Noch nicht veröffentlicht.** Die nächste Fassung verteilt ein Modell auf mehrere Karten. Gemessen am 26.12.2026 mit
+**Noch nicht veröffentlicht.** Fassung 0.5.0 verteilt ein Modell auf mehrere Karten. Gemessen am 26.12.2026 mit
 Qwen4-35B-A3B Q4_K_M, Kontext 4096, je drei Läufe im Wechsel, zweite Karte RTX 5060 Ti an PCIe 4.0 ×4.
 
-| Messgröße | 0.4.0, eine Karte | Entwicklungsstand, zwei Karten | Änderung (Median) |
+| Messgröße | 0.4.0, eine Karte | 0.5.0 (Entwicklungsstand), zwei Karten | Änderung (Median) |
 |---|---:|---:|---:|
 | Erzeugen, Token/s | 97,9 / 101,8 / 102,1 | 115,4 / 114,9 / 116,3 | **+13,3 %** |
 | Prompt mit 3.429 Token, s | 4,84 / 4,46 / 4,47 | 1,03 / 1,03 / 1,03 | **4,3× schneller** |
