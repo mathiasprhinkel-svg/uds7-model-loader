@@ -2,7 +2,7 @@
 
 **Mathias P.R. Hinkel** · ThreadCore, Alzey, Germany · 26 December 2026 · [PDF](https://threadcore.de/udisco/assets/running-qwen4-from-uds7-16-gb-gpu-3b6c3476e0.pdf) · [Web version](https://threadcore.de/udisco/publicity/running-qwen4-from-uds7-16-gb-gpu.html)
 
-![UDS7 Model Loader](../titelbild.jpg)
+![UDS7 Model Loader](../titelbild-en.jpg)
 
 *A change in how the loader fetches expert weights cut its peak Windows working set by 89.5% while retaining 93.1% of its generation speed. What did that save, and where did the rest of the model go?*
 
