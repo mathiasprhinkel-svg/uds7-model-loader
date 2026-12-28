@@ -32,8 +32,38 @@ What to know before quoting these numbers:
 - **The default Qwen4 setting needs more RAM than Ollama:** 23,110 MiB against about 9,877 MiB. The ring buffer lowers this to about
   2,427 MiB (peak working set) and costs some speed.
 - **On two cards the lead is smaller.** Qwen3.8-27B is only 1.1 to 1.5 % ahead there, and slower on some questions.
-- A direct comparison with unmodified llama.cpp is not published yet.
+- The comparison with unmodified llama.cpp is [below](#comparison-with-ollama-and-llamacpp).
 - These are our own measurements on one machine, not a promise for other systems.
+
+### Comparison with Ollama and llama.cpp
+
+Tokens/s on the RTX 5060 Ti 16 GB, two runs per cell in both orders, mean of 6 answers each. Higher is better.
+
+| Model | Cards | UDS7 0.5.0 | Ollama 0.40.25 | llama.cpp, automatic | llama.cpp, hand-tuned | ninfer |
+|---|---|---:|---:|---:|---:|---:|
+| Qwen4-35B-A3B Q4_K_M | one | 98.42 / 99.89 | 58.09 / 58.31 | 70.05 / 70.01 | 78.71 / 78.38 | not yet measured |
+| Qwen3.6-35B-A3B UD-Q3_K_S | one | 107.01 / 106.98 | 90.83 / 91.17 | 98.00 / 99.42 | 104.00 / 103.92 | not yet measured |
+| Qwen3.8-27B Q4_K_M | one | 40.25 / 40.67 | 22.75 / 22.83 | 33.48 / 33.34 | 37.65 / 37.48 | not yet measured |
+| Qwen3.6-35B-A3B BF16 | one | 28.90 / 29.37 | 23.40 / 23.27 | 23.85 / 24.03 | 25.05 / 25.03 | not yet measured |
+| Qwen4-35B-A3B Q4_K_M | two | 115.74 / 116.70 | 73.45 / 73.29 | 98.17 / 98.57 | not measured | not yet measured |
+| Qwen3.6-35B-A3B UD-Q3_K_S | two | 106.32 / 107.00 | 98.89 / 99.71 | 98.33 / 99.65 | not measured | not yet measured |
+| Qwen3.8-27B Q4_K_M | two | 51.11 / 52.23 | 50.56 / 51.48 | 51.35 / 51.32 | not measured | not yet measured |
+| Qwen3.6-35B-A3B BF16 | two | 29.26 / 29.49 | 24.95 / 24.94 | 25.18 / 25.42 | not measured | not yet measured |
+
+**On one card, UDS7 was fastest on all four models**, even against hand-tuned llama.cpp. The gap is smallest for UD-Q3_K_S, about 3 %.
+**On two cards**, UDS7 led on three models; Qwen3.8 is a tie with llama.cpp.
+
+- **UDiSCo version:** UDS7 values measured with UDiSCo 1.46.6 on 26 December 2026; a new measurement with the current version will follow.
+- **Not the same session:** UDS7 and Ollama ran on 26 December 2026, llama.cpp on 28 December 2026 on the same computer.
+- **llama.cpp:** unmodified `llama-server` b13146 with the same GGUF file, questions and settings. *Automatic*: llama.cpp places the model
+  itself; the faster path per model is shown, with or without MTP. *Hand-tuned*: only a few settings were tried, others may be faster; on two
+  cards only the automatic mode was run.
+- **BF16:** the GGUF file contains no MTP part, so only UDS7 uses speculation there. Without MTP, UDS7 reaches 24.59 / 24.46 tokens/s,
+  slightly less than hand-tuned llama.cpp.
+- **ninfer:** not yet measured; it runs only on Linux.
+- **Quality:** the three answers per model were of equal quality for UDS7, Ollama and llama.cpp. This is only a sample.
+
+All settings: [German README](README.de.md#vergleich-mit-ollama-und-llamacpp).
 
 All tables, memory figures, two-card results and older versions: [German README](README.de.md#geschwindigkeit).
 

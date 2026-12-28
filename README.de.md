@@ -118,6 +118,38 @@ Archiven:
 
 Modelle im UDS7-Format tragen den Zusatz `uds7` im Namen, etwa `qwen3.6-35b-a3b-bf16-uds7`.
 
+## Vergleich mit Ollama und llama.cpp
+
+Token/s auf der RTX 5060 Ti 16 GB, je Zelle zwei Läufe in beiden Reihenfolgen, Mittel aller 6 Antworten. Mehr ist besser.
+
+| Modell | Karten | UDS7 0.5.0 | Ollama 0.40.25 | llama.cpp, Automatik | llama.cpp, von Hand | ninfer |
+|---|---|---:|---:|---:|---:|---:|
+| Qwen4-35B-A3B Q4_K_M | eine | 98,42 / 99,89 | 58,09 / 58,31 | 70,05 / 70,01 | 78,71 / 78,38 | noch nicht gemessen |
+| Qwen3.6-35B-A3B UD-Q3_K_S | eine | 107,01 / 106,98 | 90,83 / 91,17 | 98,00 / 99,42 | 104,00 / 103,92 | noch nicht gemessen |
+| Qwen3.8-27B Q4_K_M | eine | 40,25 / 40,67 | 22,75 / 22,83 | 33,48 / 33,34 | 37,65 / 37,48 | noch nicht gemessen |
+| Qwen3.6-35B-A3B BF16 | eine | 28,90 / 29,37 | 23,40 / 23,27 | 23,85 / 24,03 | 25,05 / 25,03 | noch nicht gemessen |
+| Qwen4-35B-A3B Q4_K_M | zwei | 115,74 / 116,70 | 73,45 / 73,29 | 98,17 / 98,57 | nicht gemessen | noch nicht gemessen |
+| Qwen3.6-35B-A3B UD-Q3_K_S | zwei | 106,32 / 107,00 | 98,89 / 99,71 | 98,33 / 99,65 | nicht gemessen | noch nicht gemessen |
+| Qwen3.8-27B Q4_K_M | zwei | 51,11 / 52,23 | 50,56 / 51,48 | 51,35 / 51,32 | nicht gemessen | noch nicht gemessen |
+| Qwen3.6-35B-A3B BF16 | zwei | 29,26 / 29,49 | 24,95 / 24,94 | 25,18 / 25,42 | nicht gemessen | noch nicht gemessen |
+
+**Auf einer Karte war UDS7 bei allen vier Modellen am schnellsten**, auch gegen von Hand eingestelltes llama.cpp. Am kleinsten ist der Abstand
+bei UD-Q3_K_S mit rund 3 %. **Auf zwei Karten** lag UDS7 bei drei Modellen vorn, Qwen3.8 ist gegen llama.cpp ein Gleichstand.
+
+- **UDiSCo-Fassung:** UDS7-Werte gemessen mit UDiSCo 1.46.6 am 26.12.2026; Neumessung mit der aktuellen Fassung folgt.
+- **Nicht dieselbe Sitzung:** UDS7 und Ollama wurden am 26.12.2026 gemessen (Werte wie oben), llama.cpp am 28.12.2026 auf demselben Rechner.
+- **llama.cpp:** unveränderter `llama-server` b13146 mit derselben GGUF-Datei, denselben Fragen und Einstellungen (Temperatur 0, höchstens
+  128 Token, Kontext 4096).
+- **Automatik:** llama.cpp verteilt das Modell selbst. Angegeben ist je Modell der schnellere Weg. Qwen4 war ohne MTP schneller (mit MTP
+  56,07 / 57,18, zwei Karten 74,73 / 71,70), Qwen3.8 mit MTP und 4 Token (ohne MTP 15,73 / 15,97, zwei Karten 24,82 / 24,81).
+- **Von Hand:** bei allen `--fit-target 256`, dazu Qwen4 mit MTP, 1 Token und `-t 14`, UD-Q3_K_S und BF16 mit `-t 14`, Qwen3.8 mit MTP und
+  3 Token. Probiert wurden nur wenige Einstellungen; andere können schneller sein. Auf zwei Karten lief nur die Automatik.
+- **BF16:** Die GGUF-Datei enthält keinen MTP-Teil, llama.cpp und Ollama rechnen deshalb ohne Spekulation, UDS7 mit. Ohne MTP erreicht UDS7
+  24,59 / 24,46 Token/s: etwas mehr als llama.cpp mit Automatik, etwas weniger als von Hand eingestellt.
+- **ninfer:** noch nicht gemessen; es läuft nur unter Linux.
+- **Qualität:** Die drei Antworten je Modell waren bei UDS7, Ollama und llama.cpp gleichwertig, die Rechenaufgabe überall richtig. Das ist nur
+  eine Stichprobe.
+
 ## Versionsvergleich
 
 Alle Fassungen seit 0.2.2, Token/s mit den jeweiligen Vorgaben auf Karte 0 (RTX 5060 Ti 16 GB, PCIe 5.0 ×8). Je Zelle zwei
