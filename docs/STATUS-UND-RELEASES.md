@@ -1,8 +1,26 @@
 # Stand und Fassungen
 
-Fassung **0.5.0**, Lizenz Apache-2.0.
+Fassung **0.6.0**, Lizenz Apache-2.0.
 
-Vorher veröffentlicht: **0.4.0** (24.12.2026), **0.3.0** (Release-Kandidat 0.2.5rc1 mit unverändertem Programmcode; eine Fassung 0.2.5 erscheint nicht), **0.2.4**, **0.2.3**, **0.2.2**, **0.2.1**, **0.2.0** und **0.1.0**.
+Vorher veröffentlicht: **0.5.0** (26.12.2026), **0.4.0** (24.12.2026), **0.3.0** (Release-Kandidat 0.2.5rc1 mit unverändertem Programmcode; eine Fassung 0.2.5 erscheint nicht), **0.2.4**, **0.2.3**, **0.2.2**, **0.2.1**, **0.2.0** und **0.1.0**.
+
+## Prüfstand für 0.6.0
+
+Am 29.12.2026 wurden Wheel und Quellpaket aus diesem Stand gebaut (`setuptools.build_meta`, ohne Download) und das Wheel ohne Netz in
+eine frische Umgebung installiert (Python 3.13, Windows 11; `pip install --no-index --no-deps`). `import uds7modell` meldet 0.6.0,
+`uds7modell --help` und `uds7modell bibliothek` (UDiSCo-Werkzeug 1.47.2) laufen. Alle Tests liefen mit ausgeblendeten GPUs
+(`CUDA_VISIBLE_DEVICES=-1`) gegen das installierte Wheel:
+
+| Prüfung | Ergebnis |
+|---|---|
+| `pytest tests` ohne Rechenbibliotheken | 740 bestanden, 153 übersprungen, 0 rot |
+| `pytest tests` mit den Bibliotheken aus dem Windows-Archiv dieses Releases (`UDS7_GGML_HOST`, `UDS7_GGML_LLAMA`) | 782 bestanden, 111 übersprungen, 0 rot |
+
+**Nativer Server:** Die ausgelieferten Dateien liefen unter Windows und unter Linux in WSL auf einer und zwei RTX 5060 Ti: lange Eingaben,
+zwei Anfragen zugleich, Ablehnung zu großer Anfragen (HTTP 413) und bei belegtem Speicher (HTTP 429).
+
+**UNVERIFIED:** Linux ohne WSL, der Python-Lader mit Karte unter Linux, drei oder ungleiche Karten, RTX 20 bis 40, ein Windows-Rechner ohne
+Visual Studio, Streaming und mehr als zwei Anfragen im gemeinsamen Kontextspeicher.
 
 ## Prüfstand für 0.5.0
 
@@ -19,7 +37,7 @@ eine frische Umgebung installiert (Python 3.13, Windows 11; `pip install --no-in
 **Linux (nur CPU):** gebaut am 26.12.2026 auf eigenem Rechner, alle Bibliotheken laden, eine Rechenprobe des Hosts lief mit den CPU-Varianten sandybridge,
 sse42 und x64. Die übrigen elf Varianten und das Vorausraten (`uds7_spec`, `llama-common`) sind dort geladen, aber nicht gerechnet: **UNVERIFIED**.
 
-Die Messungen stehen unter [Geschwindigkeit](../README.md#geschwindigkeit) und [Zwei Grafikkarten](../README.md#zwei-grafikkarten). Nicht geprüft sind
+Die Messungen stehen unter [Geschwindigkeit](../README.de.md#geschwindigkeit) und [Zwei Grafikkarten](../README.de.md#zwei-grafikkarten). Nicht geprüft sind
 drei oder ungleiche Karten, Karten der Reihen RTX 20 bis 40, ein Windows-Rechner ohne Visual Studio und Linux mit Karte.
 
 ## Prüfstand für 0.4.0
@@ -35,7 +53,7 @@ eine frische Umgebung installiert (Python 3.13, Windows 11; `pip install --no-in
 | `pytest tests` mit den Bibliotheken aus dem Windows-Archiv dieses Releases (`UDS7_GGML_HOST`, `UDS7_GGML_LLAMA`) | 658 bestanden, 110 übersprungen, 0 rot |
 
 Übersprungen sind Tests, die eine CUDA-Karte, die Kartenbibliothek `udisco_karte`, `uds7_expertencache` oder ein echtes Modell brauchen,
-ohne Bibliotheken auch die Tests des Hosts. Die Messungen auf der Karte stehen unter [Geschwindigkeit](../README.md#geschwindigkeit). Nicht geprüft sind
+ohne Bibliotheken auch die Tests des Hosts. Die Messungen auf der Karte stehen unter [Geschwindigkeit](../README.de.md#geschwindigkeit). Nicht geprüft sind
 Karten der Reihen RTX 20 bis 40, ein Windows-Rechner ohne Visual Studio, Linux mit Karte und elf der vierzehn CPU-Varianten unter Linux.
 
 ## Prüfstand für 0.3.0
@@ -52,11 +70,11 @@ für die Kartenbibliothek `udisco_karte`, für eine CUDA-Karte und für Host ode
 Die native BF16-Umformung wurde am 17.12.2026 mit dem Export vor der Paketumstellung getestet.
 Windows mit ausgeblendeten GPUs meldete 367 bestandene und 65 übersprungene Tests.
 Unter Ubuntu in WSL ohne PyTorch waren es 167 bestandene und 8 übersprungene Tests.
-Die Testauswahl hängt von den installierten Bibliotheken ab. Der [Qwen4-Test auf CUDA](../README.md#geschwindigkeit) mit dem installierten Wheel
+Die Testauswahl hängt von den installierten Bibliotheken ab. Der [Qwen4-Test auf CUDA](../README.de.md#geschwindigkeit) mit dem installierten Wheel
 und dem Host aus dem Quellpaket ergab am 17.12.2026 in drei Läufen 77,99 bis 81,26 Token/s.
 Die Ladezeiten lagen zwischen 15,082 und 20,841 Sekunden. Für die Textprüfung dienten drei
 Prompts mit je zwei Wiederholungen vom Entwicklungsstand 5282a27 als Referenz.
-Der direkte Vergleich mit Ollama ist am 19.12.2026 gemessen (siehe [Geschwindigkeit](../README.md#geschwindigkeit)); ein Linux-GPU-Lauf steht aus.
+Der direkte Vergleich mit Ollama ist am 19.12.2026 gemessen (siehe [Geschwindigkeit](../README.de.md#geschwindigkeit)); ein Linux-GPU-Lauf steht aus.
 
 Am 19.12.2026 liefen die Tests dieses Repositorys (Stand 1e823e38) unter Windows mit der nativen Bibliothek des veröffentlichten
 UDiSCo-Werkzeugs **1.43.13** und gesperrter Karte: 353 bestanden, 79 übersprungen, 0 rot. Übersprungen sind Tests, die eine CUDA-Karte,

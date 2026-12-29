@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import itertools
 import json
+import math
 import os
 import statistics
 import sys
@@ -31,6 +32,64 @@ HOECHSTENS = 3
 FRIST_S = 600.0
 #: Mindestvorsprung einer Verteilung vor einer Karte, falls die Streuung der Proben kleiner ist
 VORSPRUNG = 0.03
+
+
+def profilwerte(tempo: dict[str, Any]) -> tuple[str, float | None]:
+    name = tempo.get("ggml_profil")
+    profil = "balanced" if name is None else str(name).lower()
+    if profil not in ("balanced", "efficient", "capacity", "performance"):
+        raise Uds7ModellFehler(f"Unbekanntes ggml_profil {profil!r}")
+    ziel = tempo.get("ggml_min_tps")
+    if tempo.get("ggml_ctx_max") is not None:
+        if profil != "capacity":
+            raise Uds7ModellFehler("ggml_ctx_max benötigt ggml_profil=capacity")
+        kontextstufen(tempo)
+    if profil != "efficient":
+        if ziel is not None:
+            raise Uds7ModellFehler("ggml_min_tps benötigt ggml_profil=efficient")
+        return profil, None
+    try:
+        wert = float(ziel)
+    except (ValueError, TypeError, OverflowError):
+        wert = 0.0
+    if isinstance(ziel, bool) or not math.isfinite(wert) or wert <= 0:
+        raise Uds7ModellFehler("Efficient benötigt eine positive, endliche Mindestgeschwindigkeit ggml_min_tps")
+    return profil, wert
+
+
+def kontextstufen(tempo: dict[str, Any], modellgrenze: int | None = None) -> list[int]:
+    """Absteigende Probegrößen, ohne die vom Nutzer verlangte Untergrenze zu verkleinern."""
+    unten = tempo.get("ggml_ctx")
+    unten = 4096 if unten is None else unten
+    oben = tempo["ggml_ctx_max"]
+    if any(type(x) is not int for x in (unten, oben)) or not 1 <= unten <= oben <= 2**31 - 1:
+        raise Uds7ModellFehler("Capacity benötigt ganze Zahlen 1 <= ggml_ctx <= ggml_ctx_max <= 2147483647")
+    if modellgrenze is not None:
+        if modellgrenze < unten:
+            raise Uds7ModellFehler("GGUF-Kontextgrenze fehlt oder liegt unter ggml_ctx")
+        oben = min(oben, modellgrenze)
+    stufen = [unten]
+    while stufen[-1] < oben:
+        stufen.append(min(oben, 2 * stufen[-1]))
+    return stufen[::-1]
+
+
+def kontextwege(tempo: dict[str, Any], grenze: int, rechnen: Callable) -> list[dict[str, Any]]:
+    """Pro Stufe einen vollständig passenden Weg und ggf. einen Cacheweg, plus Basis als Rückfall."""
+    stufen = kontextstufen(tempo, grenze)
+    wege = []
+    for groesse in stufen:
+        if len(wege) >= 6 and groesse != stufen[-1]:
+            continue
+        kandidaten_liste = rechnen({**tempo, "ggml_ctx": groesse})
+        for ganz in (True, False):
+            kandidat = next((k for k in kandidaten_liste if k["ganz"] == ganz and
+                              (ganz or k["art"] == "cache" or groesse == stufen[-1])), None)
+            if kandidat is not None and (len(wege) < 6 or groesse == stufen[-1]):
+                wege.append({**kandidat, "kontext": groesse})
+            if len(wege) >= 7:
+                return wege
+    return wege
 
 
 def schichtlasten(groessen: dict[str, int], *, n_schichten: int, kontext: int = 0, mtp_ab: int | None = None, mtp_geladen: bool = False,
@@ -101,7 +160,8 @@ def _zeit(dicht: Sequence[float], zahl: Sequence[int], tempo: Sequence[float]) -
 
 
 def kandidaten(karten: Sequence[dict[str, Any]], dicht: Sequence[int], exps: Sequence[int], ausgabe: int, *, reserve: int,
-               experten_anteil: float = 1.0, cache_reserve: int = 0, alle: bool = False) -> list[dict[str, Any]]:
+               experten_anteil: float = 1.0, cache_reserve: int = 0, alle: bool = False, profil: str = "balanced",
+               freihalten: int | None = None) -> list[dict[str, Any]]:
     """Vorschläge, der gerechnet beste zuerst. `karten`: {nr, frei, tempo (relatives Speichertempo oder None), belegt (Grund oder leer)}.
     Belegte Karten bleiben außen vor. `experten_anteil`: je Token gelesener Teil der Experten. `alle`: nur Verteilungen über sämtliche
     Karten (feste Auswahl des Aufrufers). Die einzelne Karte steht immer dabei, ihre
@@ -151,6 +211,36 @@ def kandidaten(karten: Sequence[dict[str, Any]], dicht: Sequence[int], exps: Seq
                 cache.append({"art": "cache", "karten": nrs, "schichten": zahl, "ganz": False, "zeit": _zeit(lesen, zahl, t),
                               "gedeckt": round(gedeckt, 4),
                               "grund": f"Experten im RAM, {gedeckt:.0%} davon haben Platz im Cache der Karten"})
+    if profil != "balanced" and not alle:
+        # Bis drei Geräte jede machbare Teilmenge, darüber begrenzte Vorauswahl.
+        einzeln = [{**eine, "karten": [k["nr"]], "ganz": not allein(k)[0],
+                    "zeit": sum(lesen) / tempo[k["nr"]], "grund": "Einzelkarte"} for k in folge]
+        wege = einzeln + ganz + cache
+        for weg in wege:
+            weg["reserve_bytes"] = sum(int(k["frei"]) - reserve for k in frei if k["nr"] in weg["karten"]) - sum(alles)
+            weg["bandbreite_frei"] = bekannt and folge[0]["nr"] not in weg["karten"]
+            if freihalten is not None:
+                weg["wunsch_frei"] = freihalten not in weg["karten"]
+
+        def rang(k):
+            platz = (-int(k["ganz"]), -k.get("gedeckt", 0), -k["reserve_bytes"])
+            if profil == "capacity":
+                return (*platz, k["zeit"])
+            if profil == "efficient":
+                return (not k.get("wunsch_frei", True), len(k["karten"]), not k["bandbreite_frei"], *platz, k["zeit"])
+            return (-int(k["ganz"]), k["zeit"], -k.get("gedeckt", 0))
+        wege.sort(key=rang)
+        if len(wege) > 7:
+            auswahl = [einzeln[0], max(wege, key=lambda k: len(k["karten"]))]
+            if freihalten is not None:
+                # Auch ein Paar ohne die Wunschkarte gegen die schnellste Einzelkarte prüfen.
+                paare = [k for k in wege if len(k["karten"]) == 2 and k["wunsch_frei"]]
+                auswahl.extend(paare[:3])
+            for gruppe in (ganz, cache):
+                if gruppe:
+                    auswahl.append(min(gruppe, key=rang))
+            wege = sorted(sorted(wege, key=lambda k: k not in auswahl)[:7], key=rang)
+        return wege
     aus = []
     if ganz:
         aus.append(min(ganz, key=lambda k: (k["zeit"], len(k["karten"]))))
@@ -170,14 +260,15 @@ def streuung(proben: Sequence[float]) -> float:
 
 def waehlen(liste: Sequence[dict[str, Any]], messen: Callable[[dict[str, Any]], Sequence[float]], *, frist_s: float = FRIST_S,
             abbruch: Callable[[], bool] = lambda: False, melden: Callable[[str], None] = lambda _t: None,
-            uhr: Callable[[], float] = time.perf_counter) -> dict[str, Any]:
+            uhr: Callable[[], float] = time.perf_counter, profil: str = "balanced", min_tps: float | None = None) -> dict[str, Any]:
     """Misst die Kandidaten (`messen` lädt, probt, entlädt und liefert Token/s je Probe) und wählt. Rückgabe: {gewaehlt, grund, dauer_s,
     kandidaten}. `messen` darf jeden Fehler werfen: der Kandidat ist verworfen. Strg+C beendet nur die Wahl."""
+    profil, min_tps = profilwerte({"ggml_profil": profil, "ggml_min_tps": min_tps})
     if not liste:
         raise Uds7ModellFehler("Kartenwahl: keine freie Karte")
     t0, gemessen, ende = uhr(), [], ""
-    melden(f"Mehrere Karten gefunden: Der Lader misst einmalig {len(liste)} Einstellungen und merkt sich die schnellste. "
-           "Strg+C überspringt die Messung.")
+    hinweis = "Strg+C überspringt die Messung." if profil == "balanced" else "Strg+C bricht die Wahl ab."
+    melden(f"Mehrere Karten gefunden: Der Lader misst einmalig {len(liste)} Einstellungen für {profil}. {hinweis}")
     for i, k in enumerate(liste):
         eintrag = {**k, "token_s": None, "proben": [], "verworfen": ""}
         gemessen.append(eintrag)
@@ -188,7 +279,7 @@ def waehlen(liste: Sequence[dict[str, Any]], messen: Callable[[dict[str, Any]], 
         melden(f"  {i + 1} von {len(liste)}: Karte {' und '.join(map(str, k['karten']))} ({k['grund']})")
         try:
             proben = [float(x) for x in messen(k)]
-            if not proben or min(proben) <= 0:
+            if not proben or any(not math.isfinite(x) or x <= 0 for x in proben):
                 raise Uds7ModellFehler("Probe ohne Token")
             eintrag["proben"], eintrag["token_s"] = proben, statistics.median(proben)
             melden(f"     {eintrag['token_s']:.1f} Token/s")
@@ -199,6 +290,8 @@ def waehlen(liste: Sequence[dict[str, Any]], messen: Callable[[dict[str, Any]], 
             eintrag["verworfen"] = f"{type(f).__name__}: {f}"[:400]
     gut = [k for k in gemessen if k["token_s"]]
     dauer = round(uhr() - t0, 3)
+    if profil != "balanced" and (ende or not gut):
+        raise Uds7ModellFehler(f"Kartenwahl {profil}: {ende or 'keine gültige Messung'}")
     if ende or not gut:
         # die gerechnete Wahl, aber nie ein Kandidat, der beim Laden gescheitert ist
         rest = [k for k in gemessen if not k["verworfen"] or k["verworfen"].startswith("nicht gemessen")]
@@ -208,14 +301,27 @@ def waehlen(liste: Sequence[dict[str, Any]], messen: Callable[[dict[str, Any]], 
                 "dauer_s": dauer, "kandidaten": gemessen}
     sieger = max(gut, key=lambda k: k["token_s"])
     grund = "am schnellsten gemessen"
-    for k in sorted(gut, key=lambda x: len(x["karten"])):
+    if profil == "efficient":
+        passend = [k for k in gut if len(k["proben"]) >= 3 and min(k["proben"]) >= min_tps]
+        if not passend:
+            raise Uds7ModellFehler(f"Kartenwahl: Mindesttempo {min_tps} Token/s in drei Proben nicht erreicht")
+        sieger = min(passend, key=lambda k: (not k.get("wunsch_frei", True), len(k["karten"]),
+                                              "wunsch_frei" not in k and not k.get("bandbreite_frei"), -k["token_s"]))
+        grund = f"mindestens {min_tps} Token/s in jeder Probe, möglichst wenige Karten"
+        if "wunsch_frei" in sieger:
+            grund += ", Wunschkarte frei" if sieger["wunsch_frei"] else ", Wunschkarte benötigt"
+    elif profil == "capacity":
+        sieger = max(gut, key=lambda k: (k.get("kontext", 0), k["ganz"], k.get("gedeckt", 0), k["reserve_bytes"], k["token_s"]))
+        grund = "größter erfolgreich geladener Prüfkontext, dann Modellabdeckung und Speicherreserve"
+    for k in sorted(gut, key=lambda x: len(x["karten"])) if profil == "balanced" else ():
         if len(k["karten"]) >= len(sieger["karten"]):
             break
         if sieger["token_s"] <= k["token_s"] * (1.0 + max(VORSPRUNG, streuung(k["proben"]), streuung(sieger["proben"]))):
             sieger, grund = k, "gleich schnell innerhalb der Streuung, weniger Karten"
             break
     melden(f"Gewählt: Karte {' und '.join(map(str, sieger['karten']))} ({grund}). Das Modell wird jetzt geladen.")
-    return {"gewaehlt": sieger, "grund": grund, "vollstaendig": True, "dauer_s": dauer, "kandidaten": gemessen}
+    return {"gewaehlt": sieger, "grund": grund, "profil": profil, "min_tps": min_tps,
+            "vollstaendig": True, "dauer_s": dauer, "kandidaten": gemessen}
 
 
 # --- Merken -------------------------------------------------------------------------------------------------------------------------

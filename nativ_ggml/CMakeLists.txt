@@ -16,6 +16,11 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_VISIBILITY_PRESET hidden)
 
 add_library(uds7_ggml SHARED uds7_ggml.cpp uds7_medien.cpp uds7_medien_graphen.cpp)
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+add_custom_target(check_b13146_nativ_ggml
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/bau.py" "${LLAMA_CPP_QUELLE}" --check
+    VERBATIM)
+add_dependencies(uds7_ggml check_b13146_nativ_ggml)
 target_include_directories(uds7_ggml PRIVATE "${LLAMA_CPP_QUELLE}/include" "${LLAMA_CPP_QUELLE}/ggml/include")
 # LLAMA_SHARED/GGML_SHARED ohne _BUILD: die Kopfdateien deklarieren dllimport; der Host benutzt aber nur Typen und decltype,
 # alle Funktionen kommen über GetProcAddress/dlsym.
@@ -34,6 +39,7 @@ endif()
 set(LLAMA_CPP_BAU "" CACHE PATH "Bauordner von llama.cpp (llama-common, llama, ggml-base) für uds7_spec; leer = nicht bauen")
 if(LLAMA_CPP_BAU)
     add_library(uds7_spec SHARED uds7_spec.cpp)
+    add_dependencies(uds7_spec check_b13146_nativ_ggml)
     target_include_directories(uds7_spec PRIVATE "${LLAMA_CPP_QUELLE}/common" "${LLAMA_CPP_QUELLE}/vendor" "${LLAMA_CPP_QUELLE}/include"
                                "${LLAMA_CPP_QUELLE}/ggml/include")
     target_compile_definitions(uds7_spec PRIVATE LLAMA_SHARED GGML_SHARED)

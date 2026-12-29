@@ -328,7 +328,7 @@ class GgufQuelle:
 
     art = "gguf"
 
-    def __init__(self, pfad: Path | str, *, quantisiert: bool = False) -> None:
+    def __init__(self, pfad: Path | str, *, quantisiert: bool = False, mtp_basis: Path | str | None = None) -> None:
         self.pfad = Path(pfad)
         self.quantisiert = bool(quantisiert)
         if self.pfad.is_symlink() or not self.pfad.is_file():
@@ -382,7 +382,38 @@ class GgufQuelle:
             self._versatz[name] = ab + versatz
         arch = md.get("general.architecture")
         self.familie = str(arch) if isinstance(arch, str) and arch else None
-        if not isinstance(md.get("tokenizer.ggml.tokens"), list):
+        if mtp_basis is not None:
+            # Der native Server hängt den Zusatz an den Kopf der Basis an.
+            # Keine Token oder Lizenz aus einem fremden Kopf in den Zusatz kopieren.
+            from uds7modell.bauarten import qwen4exp
+            basis = GgufQuelle(mtp_basis, quantisiert=True)
+            try:
+                basis_md = basis.metadaten
+                if arch != qwen4exp.GGUF_FAMILIE or basis.familie != arch:
+                    raise QuellFehler("MTP: nur passende qwen4exp-GGUF-Paare")
+                prefix = arch + "."
+                n = basis_md.get(prefix + "block_count")
+                m = md.get(prefix + "nextn_predict_layers")
+                if (type(n) is not int or not 0 < n < 65536 or type(m) is not int or not 0 < m <= 64
+                        or basis_md.get(prefix + "nextn_predict_layers", 0) != 0
+                        or md.get(prefix + "block_count") != n + m
+                        or basis_md.get("general.alignment", 32) != md.get("general.alignment", 32)):
+                    raise QuellFehler("MTP: Blockfolge oder Ausrichtung passt nicht")
+                for feld in ("embedding_length", "expert_count", "expert_feed_forward_length", "expert_used_count"):
+                    wert = basis_md.get(prefix + feld)
+                    if type(wert) is not int or wert <= 0 or md.get(prefix + feld) != wert:
+                        raise QuellFehler(f"MTP: {feld} passt nicht")
+                if "tokenizer.ggml.tokens" in md and md["tokenizer.ggml.tokens"] != basis_md["tokenizer.ggml.tokens"]:
+                    raise QuellFehler("MTP: Tokenizer passt nicht")
+                namen = set(self.tensoren)
+                bloecke = tuple(f"blk.{i}." for i in range(n, n + m))
+                if (namen.intersection(basis.tensoren) or qwen4exp.nextn_schichten(basis.tensoren)
+                        or qwen4exp.nextn_schichten(namen) != set(range(n, n + m))
+                        or not all(name.startswith(bloecke) for name in namen)):
+                    raise QuellFehler("MTP: keine eindeutige NextN-Fortsetzung")
+            finally:
+                basis.close()
+        elif not isinstance(md.get("tokenizer.ggml.tokens"), list):
             # Bild-/Audiomodelle (mmproj, Diffusions-GGUF, TTS) haben keinen Tokenizer: erkannt an Architektur oder Tensornamen
             medien = None if _sprachbauart(self.familie) else _medien_erkennen(self.tensoren, md)
             if medien is None:

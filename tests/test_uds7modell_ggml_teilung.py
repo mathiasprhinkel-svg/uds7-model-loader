@@ -138,8 +138,20 @@ def test_rechenweg_vorgabe_ggml_wenn_host_und_llama_da(tmp_path: Path, monkeypat
     assert weg == "eigen" and "Gerät" in grund
     (llama / "ggml-cuda.dll").write_bytes(b"")
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+    monkeypatch.setattr(ggml, "host", lambda *args: object())
+    monkeypatch.setattr(ggml, "karten", lambda lib: [(8 << 30, 16 << 30)])
     weg, grund = lader.rechenweg_waehlen(tmp_path, {"rechenweg": None}, "cpu")
     assert weg == "eigen" and "ggml-cuda" in grund
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES")
+    monkeypatch.setattr(ggml, "karten", lambda lib: [])
+    assert lader.rechenweg_waehlen(tmp_path, {"rechenweg": None}, "cpu")[0] == "ggml"
+
+    def defekt(*args):
+        raise OSError("kein Host")
+
+    monkeypatch.setattr(ggml, "host", defekt)
+    weg, grund = lader.rechenweg_waehlen(tmp_path, {"rechenweg": None}, "cpu")
+    assert weg == "eigen" and "Geräteprüfung" in grund
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "-1")
     assert lader.rechenweg_waehlen(tmp_path, {"rechenweg": None}, "cpu")[0] == "ggml"
     M.manifest = {}

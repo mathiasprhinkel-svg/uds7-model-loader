@@ -451,6 +451,16 @@ def _ganz(wert: Any) -> int | None:
     return int(wert) if isinstance(wert, int) and not isinstance(wert, bool) and wert >= 0 else None
 
 
+def _uebernommen(e: dict[str, Any]) -> int | None:
+    w = e.get("prompt_wieder")
+    if not isinstance(w, dict):
+        return None
+    alt, neu = _ganz(w.get("uebernommen")), _ganz(w.get("neu_gerechnet"))
+    if alt is None or neu is None or alt + neu != _ganz(e.get("tokens_prompt")):
+        return None
+    return alt
+
+
 def _grund(e: dict[str, Any]) -> str:
     return "length" if str(e.get("fertig_grund") or "") in ("length", "laenge", "länge") else "stop"
 
@@ -568,6 +578,8 @@ def ollama_antworten(reg: Register, k: dict[str, Any], kanal: Kanal, *, generate
     ende = {"done": True, "done_reason": _grund(e), "total_duration": int((time.perf_counter() - beginn) * 1e9)}
     if _ganz(e.get("tokens_prompt")) is not None:
         ende["prompt_eval_count"] = _ganz(e.get("tokens_prompt"))
+    if (alt := _uebernommen(e)) is not None:
+        ende["prompt_cached_count"] = alt
     if _ganz(e.get("tokens_antwort")) is not None:
         ende["eval_count"] = _ganz(e.get("tokens_antwort"))
     if isinstance(e.get("dauer_s"), (int, float)) and not isinstance(e.get("dauer_s"), bool):
@@ -629,6 +641,8 @@ def openai_antworten(reg: Register, k: dict[str, Any], kanal: Kanal) -> None:
         raise
     tp, ta = _ganz(e.get("tokens_prompt")), _ganz(e.get("tokens_antwort"))
     verbrauch = {"prompt_tokens": tp or 0, "completion_tokens": ta or 0, "total_tokens": (tp or 0) + (ta or 0)}
+    if (alt := _uebernommen(e)) is not None:
+        verbrauch["prompt_tokens_details"] = {"cached_tokens": alt}
     if not strom_an:
         kanal.json(200, {**kopf, "object": "chat.completion",
                          "choices": [{"index": 0, "message": {"role": "assistant", "content": e["text"]}, "logprobs": None,

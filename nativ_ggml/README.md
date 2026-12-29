@@ -12,7 +12,8 @@ Gebraucht werden:
 3. die UDiSCo-Bibliothek `udisco_uds7` aus dem UDiSCo-Werkzeug ([threadcore.de/udisco](https://threadcore.de/udisco/)).
 
 Belegt ist dieser Weg unter **Windows mit CUDA** (NVIDIA GeForce RTX 5060 Ti, CUDA 13.5); auf der CPU ist er mit einem kleinen
-Modell geprüft. Vulkan auf einer Karte und der Bau unter Linux sind beschrieben, aber nicht ausgeführt: **UNVERIFIED**.
+Modell geprüft. Unter Linux ist er mit GCC in WSL gebaut und dort mit CUDA gelaufen, auf einem
+eigenen Linux-System nicht (**UNVERIFIED**). Vulkan auf einer Karte ist nicht ausgeführt: **UNVERIFIED**.
 
 ## 1. Quelle llama.cpp b13146
 
@@ -42,6 +43,7 @@ Die Patches liegen mit LF-Zeilenenden im Repository (`.gitattributes`). Reihenfo
 | 3 | `patches/ggml-b13146-cache-fill-registriert.patch` | `251f01bc24dc86fd216af822e5e524fc7de99d9238dd64fea6e751612d7f3cff` |
 | 4 | `patches/llama-b13146-moe-bypass.patch` | `2cf251d714502e7aed92771695fb1b22ea033e6512afe40a1549bef0c9404fd6` |
 | 5 | `patches/llama-b13146-mtp-entwurfslaenge.patch` | `06b86e22343a5467c857ea050d32d4e32fb505fe7a0fee653be6d4caf37d518e` |
+| 6 | `patches/llama-b13146-schicht.patch` | `fac027ea894cf0dd05f94dc7da4c23305ad7226467c7c90920b4fd517039e576` |
 
 ```text
 cd llama.cpp-b13146
@@ -51,10 +53,11 @@ git apply -p1 <repo>/nativ_ggml/patches/ggml-b13146-cuda-graph-key-stapel.patch
 git apply -p1 <repo>/nativ_ggml/patches/ggml-b13146-cache-fill-registriert.patch
 git apply -p1 <repo>/nativ_ggml/patches/llama-b13146-moe-bypass.patch
 git apply -p1 <repo>/nativ_ggml/patches/llama-b13146-mtp-entwurfslaenge.patch
+git apply -p1 <repo>/nativ_ggml/patches/llama-b13146-schicht.patch
 ```
 
-(`git apply` arbeitet auch in einem entpackten Ordner ohne Git-Repository; `patch -p1 < datei` geht ebenso.) Alle fünf Patches
-greifen in dieser Reihenfolge auf einen unveränderten b13146-Stand; sie berühren 14 Dateien (295 Zeilen hinzu, 20 entfernt).
+(`git apply` arbeitet auch in einem entpackten Ordner ohne Git-Repository; `patch -p1 < datei` geht ebenso.) Alle sechs Patches
+greifen in dieser Reihenfolge auf einen unveränderten b13146-Stand; sie berühren 16 Dateien (896 Zeilen hinzu, 45 entfernt).
 
 ### Was die Patches ändern (Stellen 1–10)
 
@@ -73,6 +76,7 @@ greifen in dieser Reihenfolge auf einen unveränderten b13146-Stand; sie berühr
 | 10 | 1 | `src/llama-moe-cache.cpp` (`build_lookup`) | `LLAMA_MOE_CACHE_ONE_PASS=1`: die Experten rechnen in einem Durchgang nach den Kopien der Fehlgriffe; Vorgabe aus (zwei Durchgänge wie upstream) |
 | – | 2 | `ggml/src/ggml-cuda/ggml-cuda.cu` (`ggml_cuda_graph_get_key`) | Prefill und Erzeugung teilen sich nicht mehr den Schlüssel des CUDA-Graph-Speichers (Schlüssel nach Stapelgröße 1–8 getrennt, größere teilen einen); vermeidet die Neuaufzeichnung nach jedem Prefill |
 | – | 4 | `ggml/include/ggml-backend.h`, `ggml/src/ggml-backend.cpp`, `include/llama.h`, `src/llama-context.{h,cpp}` | `llama_set_moe_bypass`: kurze Prompts ohne Expertencache und ohne `op_offload` rechnen; wirkt nur mit dem Schalter `ggml_promptweg` (Vorgabe aus), Tempo UNVERIFIED |
+| – | 6 | `include/llama.h`, `src/llama-context.{h,cpp}`, `src/llama-graph.{h,cpp}`, `src/llama-model.cpp`, `src/models/qwen4exp.cpp`, `ggml/include/ggml-backend.h`, `ggml/src/ggml-backend.cpp` | Schichtweg für lange Eingaben: die Karte rechnet die Eingabe Schicht für Schicht; Grenzen 393.216 Token und 14 GiB Zwischenablage |
 
 Ohne die Stellen 5–10 läuft der Host weiter; die zugehörigen Schalter melden dann ihren Grund. Ohne Stelle 1 legt llama.cpp für
 Qwen3.5/3.6-MoE überzählige Tensoren an und das Laden scheitert.
@@ -119,7 +123,7 @@ Gemessen ist nur eine RTX 50; der Code für RTX 20, 30 und 40 ist gebaut, aber *
 ggml-Bibliotheken gegen eine andere OpenMP-Laufzeit gelinkt, laufen zwei Laufzeiten im Prozess (OMP Error #15). Mit dem Namen
 `libiomp5md` aus dem Bau oben benutzt ggml die bereits geladene Laufzeit. Ohne OpenMP (`-DGGML_OPENMP=OFF`) rechnet ggml auf der Messmaschine langsamer.
 
-### Linux (UNVERIFIED)
+### Linux (in WSL gebaut und gelaufen, eigenes Linux UNVERIFIED)
 
 ```text
 cmake -S llama.cpp-b13146 -B bau-llama -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON \
@@ -128,7 +132,7 @@ cmake --build bau-llama -j
 ```
 
 Die `.so`-Dateien (`libllama.so`, `libllama-common.so`, `libggml*.so`) kommen in einen Ordner. `llama-common` lädt der Lader
-von dort selbst vor, `LD_LIBRARY_PATH` ist nicht nötig. Dieser Weg ist nicht gebaut und nicht gelaufen.
+von dort selbst vor, `LD_LIBRARY_PATH` ist nicht nötig.
 
 ## 4. Host `uds7_ggml` und Bibliothek `uds7_spec` bauen
 
@@ -142,7 +146,7 @@ cmake -G Ninja -S nativ_ggml -B bau-ggml -DCMAKE_BUILD_TYPE=Release -DLLAMA_CPP_
       -DLLAMA_CPP_BAU=<voller Pfad von bau-llama>
 cmake --build bau-ggml
 
-# Linux (UNVERIFIED)
+# Linux
 cmake -S nativ_ggml -B bau-ggml -DCMAKE_BUILD_TYPE=Release -DLLAMA_CPP_QUELLE=<llama.cpp-b13146 mit Patchsatz> \
       -DLLAMA_CPP_BAU=<voller Pfad von bau-llama>
 cmake --build bau-ggml -j

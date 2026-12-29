@@ -1,0 +1,885 @@
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -1217,6 +1217,12 @@
+     // If masked == false, output the embeddings for all tokens in the batch regardless of batch.logits
+     LLAMA_API void llama_set_embeddings_nextn(struct llama_context * ctx, bool value, bool masked);
+ 
++    // Layer-wise prefill of a fresh single-sequence context: the experts of `group` host layers are resident on the device
++    // while every ubatch passes them. The batch may exceed n_batch. keep: leave the first group resident for later decodes.
++    // 0 = ok, != 0 = nothing decoded, the memory is empty and the regular path can be used.
++    LLAMA_API int32_t llama_schicht_prefill(struct llama_context * ctx, const llama_token * tokens, int32_t n_tokens,
++                                            int32_t group, int32_t reserve_mib, bool keep);
++
+     // Select which appended NextN block the DECODER_MTP graph runs (offset past
+     // the trunk: il = n_layer() + offset). Used by the speculative NextN driver to
+     // chain multiple trained NextN heads. Default 0 (first head).
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -1422,6 +1422,45 @@
+     cparams.embeddings = value;
+ }
+ 
++int llama_context::schicht_prefill(const llama_token * tokens, int32_t n_tokens, int32_t group, int32_t reserve_mib, bool keep) {
++    if (!tokens || model.arch != LLM_ARCH_QWEN4EXP || group < 1 || reserve_mib < 0 || n_tokens <= (int32_t) cparams.n_ubatch) {
++        return 1;
++    }
++    synchronize();
++    memory->clear(true);
++    // the resident group of the previous prompt makes room for the new pool
++    ggml_backend_sched_reset(sched.get());
++    gf_res_prev_active = nullptr;
++    tc_keep_weights.clear();
++    tc_keep_storage.reset();
++    tc_keep_meta.reset();
++    // the h_nextn rows are only needed by the regular decodes that follow: no graph output, no reallocation
++    struct restore {
++        llama_context & c;
++        const uint32_t n_batch;
++        const bool nextn, dev;
++        ~restore() {
++            c.cparams.n_batch = n_batch;
++            c.cparams.embeddings_nextn = nextn;
++            c.cparams.embeddings_nextn_dev = dev;
++            c.schicht_group = 0;
++        }
++    } guard{*this, cparams.n_batch, cparams.embeddings_nextn, cparams.embeddings_nextn_dev};
++    cparams.n_batch = std::max(cparams.n_batch, (uint32_t) n_tokens);
++    cparams.embeddings_nextn = false;
++    cparams.embeddings_nextn_dev = false;
++    schicht_group = group;
++    schicht_reserve = reserve_mib;
++    schicht_keep = keep;
++    // without output flags only the last token is an output
++    const int rc = llama_decode(this, llama_batch_get_one(const_cast<llama_token *>(tokens), n_tokens));
++    if (rc != 0) {
++        synchronize();
++        memory->clear(true);
++    }
++    return rc;
++}
++
+ void llama_context::set_embeddings_nextn(bool value, bool masked) {
+     LLAMA_LOG_DEBUG("%s: value = %d, masked = %d\n", __func__, value, masked);
+ 
+@@ -1834,7 +1873,8 @@
+ 
+     // the new graph parameters
+     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
+-    const auto gparams = graph_params(res, ubatch, mctx, gtype);
++    auto gparams = graph_params(res, ubatch, mctx, gtype);
++    gparams.tc_trace = tc_trace_layer;
+ 
+     if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams)) {
+         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
+@@ -1847,7 +1887,7 @@
+         ggml_backend_sched_reset(sched.get());
+         ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+ 
+-        //const auto t_start_us = ggml_time_us();
++        res->tc_weights = tc_keep_weights.empty() ? nullptr : &tc_keep_weights;
+ 
+         gf = model.build_graph(gparams);
+ 
+@@ -2379,8 +2419,394 @@
+         ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
+     }
+ 
++    // Internal experiment: a fresh, small logical batch only. Never persist activations.
++    const char * tc_mode = model.arch == LLM_ARCH_QWEN4EXP && n_tokens_all > cparams.n_ubatch
++            ? (schicht_group > 0 ? "fixed" : nullptr) : nullptr;
++    const bool tc_split = tc_mode && strcmp(tc_mode, "split") == 0;
++    const bool tc_trace = tc_mode && strcmp(tc_mode, "trace") == 0;
++    const bool tc_fixed = tc_mode && strcmp(tc_mode, "fixed") == 0;
++    const bool tc_on = tc_split || tc_trace || tc_fixed;
++    struct frozen_input {
++        ggml_tensor * tensor;
++        ggml_backend_buffer_ptr buf;
++    };
++    struct stage {
++        llama_ubatch batch;
++        int32_t outputs;
++        std::vector<frozen_input> inputs;
++        std::unique_ptr<llm_graph_result> result;
++    };
++    std::vector<stage> tc_plan;
++    size_t tc_index = 0;
++    uint64_t tc_bytes = 0, tc_frozen = 0, tc_full = 0;
++    const int tc_cut = 20;
++    int64_t tc_start = 0;
++    struct tc_group {
++        int begin = 0, end = 0;
++        size_t bytes = 0;
++        std::map<ggml_tensor *, ggml_tensor *> weights;
++        std::vector<std::pair<ggml_tensor *, size_t>> layout;
++    };
++    ggml_backend_buffer_ptr tc_storage;
++    ggml_context_ptr tc_meta;
++    std::vector<tc_group> tc_groups;
++    std::vector<ggml_backend_buffer_ptr> tc_host[2];
++    std::unique_ptr<llm_graph_result> tc_live;
++    size_t tc_group_id = 0, tc_row = 0;
++    uint64_t tc_staged = 0, tc_read = 0, tc_write = 0;
++    const size_t tc_reserve = size_t(schicht_reserve) << 20;
++    auto tc_prepare = [&]() -> bool {
++        auto dev = model.devices[0].dev;
++        if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) return false;
++        auto bt = ggml_backend_dev_buffer_type(dev);
++        auto host = ggml_backend_dev_host_buffer_type(dev);
++        if (!bt || !host) return false;
++        const int group_size = schicht_group;
++        if (group_size < 1 || group_size > 20) return false;
++        size_t free_b, total_b;
++        ggml_backend_dev_memory(dev, &free_b, &total_b);
++        if (free_b <= tc_reserve) return false;
++        const size_t budget = free_b - tc_reserve;
++        const size_t align = ggml_backend_buft_get_alignment(bt);
++        if (!align || align > budget) return false;
++        tc_meta.reset(ggml_init({256 * ggml_tensor_overhead(), nullptr, true}));
++        if (!tc_meta) return false;
++        size_t peak = 0;
++        int n_cpu = 0;
++        for (int i = 0; i < 40; ++i) {
++            const auto & layer = model.layers[i];
++            auto * down = layer.ffn_down_exps;
++            if (!down || !down->buffer || !ggml_backend_buffer_is_host(down->buffer)) continue;
++            // The test runner places a contiguous prefix on the host.
++            if (i != n_cpu) return false;
++            if (n_cpu % group_size == 0) {
++                if (!tc_groups.empty()) tc_groups.back().end = i;
++                tc_groups.emplace_back();
++                tc_groups.back().begin = i;
++            }
++            ++n_cpu;
++            auto & group = tc_groups.back();
++            std::vector<ggml_tensor *> all = {down};
++            if (layer.ffn_gate_up_exps) all.push_back(layer.ffn_gate_up_exps);
++            else {
++                all.push_back(layer.ffn_up_exps);
++                all.push_back(layer.ffn_gate_exps);
++            }
++            for (auto * src : all) {
++                if (!src || !src->buffer || !src->data || !ggml_is_contiguous(src) ||
++                    ggml_backend_buffer_get_type(src->buffer) != host || group.weights.count(src)) {
++                    LLAMA_LOG_ERROR("TC_POOL expected CUDA_Host for all expert tensors, layer=%d\n", i);
++                    return false;
++                }
++                const size_t off = ((group.bytes+align-1)/align)*align;
++                const size_t bytes = ggml_backend_buft_get_alloc_size(bt, src);
++                if (off > budget || !bytes || bytes > budget-off) return false;
++                auto * dst = ggml_dup_tensor(tc_meta.get(), src);
++                ggml_set_name(dst, src->name);
++                group.weights.emplace(src, dst);
++                group.layout.emplace_back(dst, off);
++                group.bytes = off + bytes;
++                peak = std::max(peak, group.bytes);
++            }
++        }
++        if (tc_groups.size() < 2) return false;
++        tc_groups.back().end = 40;
++        tc_storage.reset(ggml_backend_buft_alloc_buffer(bt, peak));
++        if (!tc_storage) return false;
++        ggml_backend_buffer_set_usage(tc_storage.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++        auto * base = static_cast<uint8_t *>(ggml_backend_buffer_get_base(tc_storage.get()));
++        for (const auto & g : tc_groups) {
++            for (const auto & slot : g.layout) {
++                if (ggml_backend_tensor_alloc(tc_storage.get(), slot.first, base + slot.second) != GGML_STATUS_SUCCESS) return false;
++            }
++        }
++        LLAMA_LOG_INFO("TC_POOL cpu_layers=%d group_size=%d pool_bytes=%llu\n", n_cpu, group_size, (unsigned long long) peak);
++        return true;
++    };
++    auto tc_activate = [&]() {
++        synchronize();
++        ggml_backend_sched_reset(sched.get());
++        gf_res_prev_active = nullptr;
++        tc_live.reset();
++        tc_row = 0;
++        tc_staged = tc_read = tc_write = 0;
++        tc_full = tc_partial = 0;
++        tc_start = ggml_time_us();
++        size_t free_b, total_b;
++        ggml_backend_dev_memory(model.devices[0].dev, &free_b, &total_b);
++        if (free_b < tc_reserve) return false;
++        ggml_backend_buffer_clear(tc_storage.get(), 0);
++        const auto & g = tc_groups[tc_group_id];
++        for (auto & pair : g.weights) {
++            ggml_backend_tensor_set(pair.second, pair.first->data, 0, ggml_nbytes(pair.first));
++            tc_staged += ggml_nbytes(pair.first);
++        }
++        return true;
++    };
++    auto tc_record = [&](const char * name) {
++        size_t free_b = 0, total_b = 0;
++        ggml_backend_dev_memory(model.devices[0].dev, &free_b, &total_b);
++        LLAMA_LOG_INFO("TC_LAYER %s us=%lld expert_upload_bytes=%llu hc_bytes=%llu frozen_bytes=%llu gpu_used_snapshot=%llu\n",
++            name, (long long) (ggml_time_us() - tc_start), (unsigned long long) (tc_full + tc_partial + tc_staged),
++            (unsigned long long) tc_bytes, (unsigned long long) tc_frozen, (unsigned long long) (total_b-free_b));
++    };
++    auto tc_fingerprint = [](const char * label, const ggml_tensor * t) {
++        if (!t || !t->data || !ggml_is_contiguous(t)) return false;
++        std::vector<uint8_t> v(ggml_nbytes(t));
++        ggml_backend_tensor_get(t, v.data(), 0, v.size());
++        uint64_t h = 14695981039346656037ULL;
++        for (auto b : v) h = (h ^ b) * 1099511628211ULL;
++        LLAMA_LOG_INFO("TC_LAYER %s bytes=%llu fnv64=%016llx\n", label,
++                (unsigned long long) v.size(), (unsigned long long) h);
++        return true;
++    };
++    int64_t tc_t[7] = {};
++    struct tc_profile { std::map<std::string, std::pair<int64_t, int>> sum; int64_t t = 0; } tc_prof;
++    const bool tc_profil = false;
++    auto tc_eval = [](ggml_tensor * t, bool ask, void * data) -> bool {
++        auto & q = *static_cast<tc_profile *>(data);
++        if (ask) return true;
++        std::string n = t->name;
++        const auto dash = n.rfind('-');
++        if (dash != std::string::npos) n.resize(dash);
++        if (n.rfind("node_", 0) == 0) n = "node";
++        const auto shape = std::to_string(t->ne[0]) + "x" + std::to_string(t->ne[1]) + "x" + std::to_string(t->ne[2]) + "x" + std::to_string(t->ne[3]);
++        const int64_t v = ggml_time_us();
++        auto & e = q.sum[std::string(ggml_op_desc(t)) + " " + n + " " + shape];
++        e.first += v - q.t; e.second++;
++        q.t = v;
++        return true;
++    };
++    uint64_t tc_unused = 0;
++    tc_input_reuse tc_again;
++    auto tc_run = [&](const llama_ubatch & ub) -> llm_graph_result * {
++        int64_t tc_u = ggml_time_us();
++        auto tc_lap = [&](int k) { const int64_t v = ggml_time_us(); tc_t[k] += v - tc_u; tc_u = v; };
++        if (ub.n_seqs != 1 || ub.n_seqs_unq != 1 || ub.seq_id_unq[0] != 0 ||
++            !ub.token || ub.is_mixed() || !ub.output || !mctx->apply()) return nullptr;
++        tc_lap(0);
++        const auto & group = tc_groups[tc_group_id];
++        const bool last = group.end == 40;
++        // The previous ubatch may still run: its user inputs were copied when it was submitted.
++        ggml_backend_sched_reset(sched.get());
++        ggml_backend_sched_set_eval_callback(sched.get(), tc_profil ? +tc_eval : nullptr, tc_profil ? &tc_prof : nullptr);
++        tc_live.reset(new llm_graph_result(graph_max_nodes()));
++        auto * r = tc_live.get();
++        r->tc_weights = &group.weights;
++        auto gp = graph_params(r, ub, mctx.get(), ctx_type_to_graph_type(cparams.ctx_type));
++        gp.tc_first = group.begin;
++        gp.tc_end = last ? 0 : group.end;
++        gp.tc_trace = n_tokens_all <= 8192 && group.begin < tc_cut && group.end >= tc_cut ? tc_cut : 0;
++        auto * graph = model.build_graph(gp);
++        if (!graph) return nullptr;
++        // Upload the group boundary straight into device memory.
++        if (group.begin && r->tc_in) ggml_backend_sched_set_tensor_backend(sched.get(), r->tc_in, ggml_backend_sched_get_backend(sched.get(), 0));
++        if (!ggml_backend_sched_alloc_graph(sched.get(), graph)) return nullptr;
++        tc_lap(1);
++        size_t free_b, total_b;
++        auto dev = model.devices[0].dev;
++        ggml_backend_dev_memory(dev, &free_b, &total_b);
++        if (free_b < tc_reserve) return nullptr;
++        // A group may lack an attention or recurrent layer. Give unused
++        // graph inputs temporary backing for the generic input setters.
++        std::vector<ggml_backend_buffer_ptr> unused;
++        for (auto * x = ggml_get_first_tensor(r->get_ctx()); x; x = ggml_get_next_tensor(r->get_ctx(), x)) {
++            if (!(x->flags & GGML_TENSOR_FLAG_INPUT) || x->view_src || x->data || x->buffer) continue;
++            // llm_graph_input_attn_kv skips an unallocated mask, the pooled selection replaces it.
++            if (strcmp(x->name, "attn_inp_kq_mask") == 0) continue;
++            auto bt = ggml_backend_cpu_buffer_type();
++            unused.emplace_back(ggml_backend_buft_alloc_buffer(bt, std::max<size_t>(64, ggml_backend_buft_get_alloc_size(bt, x))));
++            auto * buf = unused.back().get();
++            tc_unused += ggml_nbytes(x);
++            if (tc_row == 0) LLAMA_LOG_INFO("TC_UNUSED %s bytes=%llu\n", x->name, (unsigned long long) ggml_nbytes(x));
++            if (!buf || ggml_backend_tensor_alloc(buf, x, ggml_backend_buffer_get_base(buf)) != GGML_STATUS_SUCCESS) return nullptr;
++        }
++        tc_lap(2);
++        tc_again.row = tc_row;
++        tc_again.skip_kpool = true;
++        for (int i = group.begin; i < group.end; ++i) if (model.layers[i].index_k_proj) tc_again.skip_kpool = false;
++        {   // Restore the previous input view even if set_inputs throws.
++            struct guard { tc_input_reuse * old; ~guard() { tc_reuse = old; } } restore{tc_reuse};
++            tc_reuse = &tc_again; r->set_inputs(&ub); }
++        tc_lap(3);
++        // Each row is uploaded before the same row receives the next boundary.
++        auto & in = tc_host[0];
++        auto & out = tc_host[0];
++        // Everything below writes device memory or submits work that reuses it.
++        synchronize();
++        if (group.begin) {
++            auto * x = r->tc_in;
++            if (!x || tc_row >= in.size() || !x->data || !ggml_is_contiguous(x) ||
++                ggml_backend_buffer_get_size(in[tc_row].get()) < ggml_nbytes(x)) return nullptr;
++            ggml_backend_tensor_set(x, ggml_backend_buffer_get_base(in[tc_row].get()), 0, ggml_nbytes(x));
++            tc_read += ggml_nbytes(x);
++        }
++        tc_lap(4);
++        tc_prof.t = ggml_time_us();
++        if (graph_compute(graph, ub.n_tokens > 1) != GGML_STATUS_SUCCESS) return nullptr;
++        if (gp.tc_trace || tc_profil) synchronize();
++        tc_lap(5);
++        if (gp.tc_trace && !tc_fingerprint("boundary", r->tc_check)) return nullptr;
++        if (!last) {
++            auto * x = r->tc_boundary;
++            if (!x || x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x)) return nullptr;
++            const size_t bytes = ggml_nbytes(x);
++            const auto host = ggml_backend_dev_host_buffer_type(dev);
++            if (tc_row == out.size()) {
++                if (tc_frozen + bytes > (size_t(14) << 30)) return nullptr;
++                out.emplace_back(ggml_backend_buft_alloc_buffer(host, bytes));
++                if (!out.back() || ggml_backend_buffer_get_type(out.back().get()) != host) return nullptr;
++                tc_frozen += bytes;
++            }
++            if (tc_row >= out.size() || ggml_backend_buffer_get_size(out[tc_row].get()) < bytes) return nullptr;
++            ggml_backend_tensor_get_async(ggml_backend_sched_get_backend(sched.get(), 0), x, ggml_backend_buffer_get_base(out[tc_row].get()), 0, bytes);
++            tc_write += bytes;
++        }
++        tc_lap(6);
++        ++tc_row;
++        return r;
++    };
++    auto tc_group_log = [&]() {
++        auto & g = tc_groups[tc_group_id];
++        LLAMA_LOG_INFO("TC_POOL begin=%d end=%d staged=%llu hc_read=%llu hc_written=%llu\n",
++            g.begin, g.end, (unsigned long long) tc_staged, (unsigned long long) tc_read, (unsigned long long) tc_write);
++        LLAMA_LOG_INFO("TC_ZEIT ms apply=%lld graph=%lld leer=%lld eingaben=%lld hc_rein=%lld rechnen=%lld hc_raus=%lld unbenutzt=%llu splits=%d\n",
++            (long long) tc_t[0]/1000, (long long) tc_t[1]/1000, (long long) tc_t[2]/1000, (long long) tc_t[3]/1000, (long long) tc_t[4]/1000,
++            (long long) tc_t[5]/1000, (long long) tc_t[6]/1000, (unsigned long long) tc_unused, ggml_backend_sched_get_n_splits(sched.get()));
++        for (auto & v : tc_t) v = 0;
++        std::vector<std::pair<int64_t, std::string>> tc_top;
++        for (auto & e : tc_prof.sum) tc_top.emplace_back(e.second.first, e.first + " n=" + std::to_string(e.second.second));
++        std::sort(tc_top.rbegin(), tc_top.rend());
++        for (size_t i = 0; i < std::min<size_t>(45, tc_top.size()); ++i) LLAMA_LOG_INFO("TC_OP ms=%lld %s\n", (long long) tc_top[i].first/1000, tc_top[i].second.c_str());
++        tc_prof.sum.clear();
++        tc_unused = 0;
++        tc_bytes = tc_write;
++        tc_record("fixed");
++    };
++    bool tc_complete = false;
++    auto tc_close = [&](void *) {
++        synchronize();
++        ggml_backend_sched_tc_meter(sched.get(), nullptr);
++        tc_meter_active = false;
++        tc_trace_layer = 0;
++        ggml_backend_sched_reset(sched.get());
++        gf_res_prev_active = nullptr;
++        if (!tc_complete) {
++            memory->clear(true);
++            LLAMA_LOG_ERROR("TC_LAYER failed, discard this probe context\n");
++        }
++    };
++    std::unique_ptr<void, decltype(tc_close)> tc_guard(nullptr, tc_close);
++    if (tc_on) {
++        if (model.devices.size() != 1 || model.hparams.n_layer() != 40 || moe_cache ||
++            cparams.n_seq_max != 1 || cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT ||
++            cparams.embeddings || cparams.embeddings_nextn || write_h_nextn || has_state_row ||
++            has_embd_row || has_samplers || layer_inp_dev || embd_all || n_tokens_all > (tc_split ? 4096u : 393216u) ||
++            cparams.n_ubatch < 64 || n_outputs_all != 1 || memory->seq_pos_max(0) >= 0 ||
++            cparams.cb_eval || !cparams.causal_attn || ggml_backend_sched_get_n_copies(sched.get()) != 1) {
++            LLAMA_LOG_ERROR("TC_LAYER unsupported probe configuration\n");
++            return -1;
++        }
++        synchronize();
++        tc_guard.reset(this);
++        tc_meter_active = true;
++        tc_trace_layer = tc_trace ? tc_cut : 0;
++        tc_partial = 0;
++        ggml_backend_sched_tc_meter(sched.get(), &tc_full);
++        tc_start = ggml_time_us();
++        if (tc_fixed) {
++            if (!tc_prepare()) return -2;
++            for (; tc_group_id+1 < tc_groups.size(); ++tc_group_id) {
++                if (!tc_activate()) return -2;
++                uint32_t consumed = 0;
++                do {
++                    const auto & ub = mctx->get_ubatch();
++                    if (!ub.pos || ub.pos[0] != (llama_pos) consumed) return -3;
++                    n_outputs = 0;
++                    for (uint32_t j = 0; j < ub.n_tokens; ++j) n_outputs += ub.output[j] != 0;
++                    if (!tc_run(ub)) return -3;
++                    consumed += ub.n_tokens;
++                } while (mctx->next());
++                if (consumed != n_tokens_all) return -3;
++                tc_group_log();
++                synchronize();
++                ggml_backend_sched_reset(sched.get());
++                tc_live.reset();
++                mctx.reset();
++                // Recreate only slot metadata for a fresh single-sequence prefill.
++                // Keep physical K/V, recurrent and index tensors of completed layers.
++                memory->clear(false);
++                mctx = memory->init_batch(*balloc, cparams.n_ubatch, embd_all);
++                if (!mctx || mctx->get_status() != LLAMA_MEMORY_STATUS_SUCCESS) return -3;
++            }
++            if (!tc_activate()) return -2;
++        }
++        if (tc_split) do {
++            const auto & ub = mctx->get_ubatch();
++            if (ub.n_seqs != 1 || ub.n_seqs_unq != 1 || ub.seq_id_unq[0] != 0 ||
++                !ub.token || ub.is_mixed() || !ub.output || !mctx->apply()) return -3;
++            n_outputs = 0;
++            for (uint32_t j = 0; j < ub.n_tokens; ++j) n_outputs += ub.output[j] != 0;
++            tc_plan.push_back({ub, int32_t(n_outputs), {}, nullptr});
++            auto & s = tc_plan.back();
++            auto make = [&](int a, int b, int trace) {
++                std::unique_ptr<llm_graph_result> r(new llm_graph_result(graph_max_nodes()));
++                auto gp = graph_params(r.get(), ub, mctx.get(), ctx_type_to_graph_type(cparams.ctx_type));
++                gp.tc_first = a;
++                gp.tc_end = b;
++                gp.tc_trace = trace;
++                model.build_graph(gp);
++                return r;
++            };
++            gf_res_prev_active = nullptr;
++            ggml_backend_sched_reset(sched.get());
++            ggml_backend_sched_set_eval_callback(sched.get(), nullptr, nullptr);
++            if (tc_split) {
++                auto first = make(0, tc_cut, 0);
++                if (!ggml_backend_sched_alloc_graph(sched.get(), first->get_gf())) return -2;
++                first->set_inputs(&ub);
++                if (graph_compute(first->get_gf(), ub.n_tokens > 1) != GGML_STATUS_SUCCESS) return -3;
++                synchronize();
++                auto * hc = first->tc_boundary;
++                if (!hc || hc->type != GGML_TYPE_F32 || !tc_fingerprint("boundary", hc)) return -3;
++                tc_bytes += ggml_nbytes(hc);
++                std::vector<uint8_t> tmp(ggml_nbytes(hc));
++                ggml_backend_tensor_get(hc, tmp.data(), 0, tmp.size());
++                ggml_backend_sched_reset(sched.get());
++                s.result = make(tc_cut, 0, 0);
++                auto * inp = s.result->tc_boundary;
++                if (!inp || ggml_nbytes(inp) != tmp.size()) return -3;
++                // Materialize the exact mask, row maps, positions and pool inputs while
++                // the hybrid context still points to this ubatch. Never call apply twice.
++                auto * ctx = s.result->get_ctx();
++                for (auto * x = ggml_get_first_tensor(ctx); x; x = ggml_get_next_tensor(ctx, x)) {
++                    // Even the empty out_ids of a non-final ubatch requires a host buffer.
++                    if (!(x->flags & GGML_TENSOR_FLAG_INPUT) || x->view_src || x->data) continue;
++                    auto * bt = ggml_backend_cpu_buffer_type();
++                    const size_t size = std::max<size_t>(64, ggml_backend_buft_get_alloc_size(bt, x));
++                    if (size > (512ULL << 20) - tc_frozen) return -2;
++                    tc_frozen += size;
++                    ggml_backend_buffer_ptr buf(ggml_backend_buft_alloc_buffer(bt, size));
++                    if (!buf || ggml_backend_tensor_alloc(buf.get(), x, ggml_backend_buffer_get_base(buf.get())) != GGML_STATUS_SUCCESS) return -2;
++                    s.inputs.push_back({x, std::move(buf)});
++                }
++                if (!inp->data) return -3;
++                s.result->set_inputs(&ub);
++                memcpy(inp->data, tmp.data(), tmp.size());
++                for (const auto & f : s.inputs) {
++                    f.tensor->buffer = nullptr;
++                    f.tensor->data = nullptr;
++                }
++            }
++        } while (mctx->next());
++        if (tc_split) {
++            tc_record("prefix_and_plan");
++            tc_start = ggml_time_us();
++            tc_full = tc_partial = 0;
++        }
++    }
+     do {
+-        const auto & ubatch = mctx->get_ubatch();
++        const auto & ubatch = tc_split ? tc_plan[tc_index].batch : mctx->get_ubatch();
+ 
+         // count the outputs in this ubatch
+         {
+@@ -2400,7 +2826,32 @@
+ 
+         ggml_status status;
+ 
+-        const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
++        const llm_graph_result * res = nullptr;
++        if (tc_fixed) {
++            if (!ubatch.pos || ubatch.pos[0] != n_tokens_prev) return -3;
++            res = tc_run(ubatch);
++            if (!res) return -3;
++        } else if (tc_split) {
++            const auto & s = tc_plan[tc_index];
++            if (int32_t(n_outputs) != s.outputs) return -3;
++            synchronize();
++            ggml_backend_sched_reset(sched.get());
++            res = s.result.get();
++            if (!ggml_backend_sched_alloc_graph(sched.get(), res->get_gf())) return -2;
++            for (const auto & f : s.inputs) {
++                if (!f.tensor->data) continue; // unreachable input
++                ggml_backend_tensor_set(f.tensor, ggml_backend_buffer_get_base(f.buf.get()), 0, ggml_nbytes(f.tensor));
++            }
++            status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
++            if (status != GGML_STATUS_SUCCESS) return -3;
++        } else {
++            res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
++        }
++        if (tc_on && res) {
++            synchronize();
++            if (tc_trace && !tc_fingerprint("boundary", res->tc_boundary)) return -3;
++            if (n_outputs && !tc_fingerprint("logits", res->get_logits())) return -3;
++        }
+ 
+         if (!res) {
+             // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
+@@ -2568,7 +3019,22 @@
+ 
+         n_outputs_prev += n_outputs;
+         n_tokens_prev  += ubatch.n_tokens;
+-    } while (mctx->next());
++    } while (tc_split ? ++tc_index < tc_plan.size() : mctx->next());
++    if (tc_on) {
++        synchronize();
++        if (tc_fixed) tc_group_log();
++        else tc_record(tc_split ? "suffix" : "trace");
++        tc_complete = true;
++        if (tc_fixed && schicht_keep) {
++            const int64_t t0 = ggml_time_us();
++            auto & g = tc_groups.front();
++            for (auto & pair : g.weights) ggml_backend_tensor_set(pair.second, pair.first->data, 0, ggml_nbytes(pair.first));
++            tc_keep_weights = std::move(g.weights);
++            tc_keep_meta    = std::move(tc_meta);
++            tc_keep_storage = std::move(tc_storage);
++            LLAMA_LOG_INFO("TC_KEEP layers=%d us=%lld\n", g.end - g.begin, (long long) (ggml_time_us() - t0));
++        }
++    }
+ 
+     if (layer_inp_dev && ev_layer_inp_written) {
+         ggml_backend_event_record(ev_layer_inp_written.get(), layer_inp_backend);
+@@ -2607,6 +3073,7 @@
+ 
+         for (int64_t i = 0; i < n_outputs; ++i) {
+             int64_t out_id = out_ids[i];
++            GGML_ASSERT((size_t) out_id < output_ids.size());
+             output_ids[out_id] = i;
+             if (out_id != i) {
+                 sorted_output = false;
+@@ -2702,8 +3169,8 @@
+         backend_token_count = (1 + n_vocab) * n_outputs_max;    // sampled + candidates
+     }
+ 
+-    if (output_ids.empty()) {
+-        // init, never resized afterwards
++    if (output_ids.size() < n_batch) {
++        // Layer prefill temporarily raises n_batch.
+         output_ids.resize(n_batch);
+     }
+ 
+@@ -3272,6 +3739,9 @@
+         const size_t padding = last < n_expert - 1 ? std::min<size_t>(expert_size, 512) : 0;
+         const size_t size    = (last + 1 - next)*expert_size + padding;
+         if (size > 0 && !(lctx->moe_cache && lctx->moe_cache->upload_experts(src, dst, offset, size))) {
++            if (lctx->tc_meter_active && ggml_backend_dev_type(ggml_backend_get_device(backend)) == GGML_BACKEND_DEVICE_TYPE_GPU) {
++                lctx->tc_partial += size;
++            }
+             ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + offset, offset, size);
+         }
+ 
+@@ -4773,6 +5243,10 @@
+     return ctx->get_embeddings_span(span);
+ }
+ 
++int32_t llama_schicht_prefill(llama_context * ctx, const llama_token * tokens, int32_t n_tokens, int32_t group, int32_t reserve_mib, bool keep) {
++    return ctx->schicht_prefill(tokens, n_tokens, group, reserve_mib, keep);
++}
++
+ void llama_set_embeddings_nextn(llama_context * ctx, bool value, bool masked) {
+     ctx->set_embeddings_nextn(value, masked);
+ }
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -123,6 +123,10 @@
+ 
+     void set_embeddings (bool value);
+     void set_embeddings_nextn(bool value, bool masked);
++    int  schicht_prefill(const llama_token * tokens, int32_t n_tokens, int32_t group, int32_t reserve_mib, bool keep);
++    int32_t schicht_group = 0;      // > 0 only inside schicht_prefill()
++    int32_t schicht_reserve = 0;    // MiB
++    bool    schicht_keep = false;
+     void set_embeddings_layer_inp(uint32_t lid, bool enable);
+     void set_embeddings_layer_inp_dev(bool value);
+ 
+@@ -425,6 +429,9 @@
+     // true until then, because the first output_reserve() runs before any graph is reserved
+     bool graph_has_logits = true;
+ 
++    uint64_t tc_partial = 0;
++    int tc_trace_layer = 0;
++    bool tc_meter_active = false;
+     // state of sched_copy_experts, reset before each graph compute
+     struct copy_experts_info {
+         const ggml_tensor *  ids = nullptr;
+@@ -471,6 +478,11 @@
+     llm_graph_result * gf_res_prev_active = nullptr;
+ 
+     bool moe_bypass = false; // see llama_set_moe_bypass
++
++    // Experts of the first layer group stay in device memory after a group prefill.
++    ggml_context_ptr                       tc_keep_meta;
++    ggml_backend_buffer_ptr                tc_keep_storage;
++    std::map<ggml_tensor *, ggml_tensor *> tc_keep_weights;
+ 
+     // host buffer for the model output (logits and embeddings)
+     ggml_backend_buffer_ptr buf_output;
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -1,3 +1,4 @@
++#include <typeinfo>
+ #include "llama-graph.h"
+ 
+ #include "llama-impl.h"
+@@ -1619,6 +1620,7 @@
+ }
+ 
+ void llm_graph_result::reset() {
++    tc_boundary = nullptr;
+     t_inp_tokens  = nullptr;
+     t_inp_embd    = nullptr;
+     t_logits      = nullptr;
+@@ -1661,9 +1663,22 @@
+     gf = ggml_new_graph_custom(ctx_compute.get(), max_nodes, false);
+ }
+ 
++thread_local tc_input_reuse * tc_reuse = nullptr;
++
+ void llm_graph_result::set_inputs(const llama_ubatch * ubatch) {
+     for (auto & input : inputs) {
++        if (tc_reuse && tc_reuse->skip_kpool) {
++            const auto & r = *input;
++            if (strstr(typeid(r).name(), "llm_graph_input_kpool")) continue;
++        }
++        constexpr bool tc_prof = false;
++        const int64_t tc_t0 = tc_prof ? ggml_time_us() : 0;
+         input->set_input(ubatch);
++        if (tc_prof) {
++            const auto & tc_ref = *input;
++            const int64_t v = ggml_time_us() - tc_t0;
++            if (v > 1000) LLAMA_LOG_INFO("TC_INPUT us=%lld %s\n", (long long) v, typeid(tc_ref).name());
++        }
+     }
+ }
+ 
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -920,10 +920,14 @@
+     llm_graph_cb cb;
+ 
+     llm_graph_result * res;
++    int tc_first = 0;
++    int tc_end = 0;
++    int tc_trace = 0;
+ 
+     // return true if the "other" params would result in a graph with the same topology as with the current params
+     //   having the same topology allows us to reuse the graph in some cases
+     bool allow_reuse(const llm_graph_params & other) const {
++        if (tc_first || tc_end || tc_trace || other.tc_first || other.tc_end || other.tc_trace) return false;
+         // first check the ubatch
+         bool can_reuse_ubatch =
+             ubatch.equal_seqs() == other.ubatch.equal_seqs() &&
+@@ -1008,8 +1012,25 @@
+     int il;
+ };
+ 
++// Group prefill: inputs repeated for the same ubatch by every layer group.
++struct tc_input_reuse {
++    std::vector<std::vector<int32_t>> ple_rows;
++    size_t row = 0;
++    bool   skip_kpool = false;
++};
++extern thread_local tc_input_reuse * tc_reuse;
++
+ class llm_graph_result {
+ public:
++    const std::map<ggml_tensor *, ggml_tensor *> * tc_weights = nullptr;
++    ggml_tensor * tc_weight(ggml_tensor * src) const {
++        if (!tc_weights || !src) return src;
++        const auto it = tc_weights->find(src);
++        return it == tc_weights->end() ? src : it->second;
++    }
++    ggml_tensor * tc_boundary = nullptr;
++    ggml_tensor * tc_in = nullptr;
++    ggml_tensor * tc_check = nullptr;
+     llm_graph_result(int64_t max_nodes);
+ 
+     virtual ~llm_graph_result() = default;
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -3730,6 +3730,12 @@
+ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
+     std::unique_ptr<llm_graph_context> llm = build_arch_graph(params);
+ 
++    if (params.tc_end) {
++        GGML_ASSERT(llm->res->tc_boundary);
++        ggml_set_output(llm->res->tc_boundary);
++        return llm->res->get_gf();
++    }
++
+     // add on pooling layer
+     llm->build_pooling(cls, cls_b, cls_out, cls_out_b, cls_norm);
+ 
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -493,9 +493,12 @@
+         ggml_build_forward_expand(gf, ple_emb);
+     }
+ 
+-    ggml_tensor * inpL = build_inp_embd(model.tok_embd);
+-    cb(inpL, "model.input_embed", -1);
+-    ggml_build_forward_expand(gf, inpL);
++    ggml_tensor * inpL = nullptr;
++    if (!params.tc_first) {
++        inpL = build_inp_embd(model.tok_embd);
++        cb(inpL, "model.input_embed", -1);
++        ggml_build_forward_expand(gf, inpL);
++    }
+ 
+     // the QSA layers share one set of k-pool inputs
+     // the CUDA lightning indexer takes 32 or 64 heads, QSA has a few, so it scores with plain ops
+@@ -505,17 +508,22 @@
+     }
+ 
+     ggml_tensor * inp_pos     = build_inp_pos();
+-    ggml_tensor * inp_out_ids = build_inp_out_ids();
+-
+-    // the wide residual starts as hc identical copies of the embedding
+-    ggml_tensor * res_hc = ggml_repeat_4d(ctx0,
+-            ggml_reshape_3d(ctx0, inpL, n_embd, 1, n_tokens),
+-            n_embd, hc, n_tokens, 1);
+-    cb(res_hc, "hc_init", -1);
+-    // make sure hc_init is in the same graph split as the first layer (-sm tensor)
+-    ggml_build_forward_expand(gf, res_hc);
+-
+-    for (int il = 0; il < n_layer; ++il) {
++    ggml_tensor * inp_out_ids = params.tc_end ? nullptr : build_inp_out_ids();
++    ggml_tensor * res_hc;
++    if (params.tc_first) {
++        res_hc = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_embd, hc, n_tokens);
++        ggml_set_input(res_hc);
++        ggml_set_name(res_hc, "tc_hc_input");
++        res->tc_in = res->tc_boundary = res_hc;
++    } else {
++        res_hc = ggml_repeat_4d(ctx0,
++                ggml_reshape_3d(ctx0, inpL, n_embd, 1, n_tokens),
++                n_embd, hc, n_tokens, 1);
++        cb(res_hc, "hc_init", -1);
++        ggml_build_forward_expand(gf, res_hc);
++    }
++    const int tc_limit = params.tc_end ? params.tc_end : int(n_layer);
++    for (int il = params.tc_first; il < tc_limit; ++il) {
+         if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
+             res->t_layer_inp[il] = hc_stream_mean(ctx0, res_hc);
+             cb(res->t_layer_inp[il], "layer_inp", il);
+@@ -571,6 +579,17 @@
+ 
+         res_hc = build_cvec(res_hc, il);
+         cb(res_hc, "l_last", il);
++        if (params.tc_trace == il + 1) {
++            // Take a dedicated copy before later layers can reuse the storage.
++            res->tc_check = res->tc_boundary = ggml_dup(ctx0, res_hc);
++            ggml_set_output(res->tc_boundary);
++            ggml_build_forward_expand(gf, res->tc_boundary);
++        }
++    }
++    if (params.tc_end) {
++        res->tc_boundary = res_hc;
++        ggml_build_forward_expand(gf, res_hc);
++        return;
+     }
+ 
+     // the MTP head reads the hc-wide residual, before the final mixer
+@@ -1254,15 +1273,15 @@
+     ggml_tensor * moe_out =
+         build_moe_ffn(cur,
+             model.layers[il].ffn_gate_inp,
+-            model.layers[il].ffn_up_exps,
+-            model.layers[il].ffn_gate_exps,
+-            model.layers[il].ffn_down_exps,
++            res->tc_weight(model.layers[il].ffn_up_exps),
++            res->tc_weight(model.layers[il].ffn_gate_exps),
++            res->tc_weight(model.layers[il].ffn_down_exps),
+             nullptr,
+             n_expert, n_expert_used,
+             LLM_FFN_SILU, true,
+             hparams.expert_weights_scale,
+             LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
+-            nullptr, model.layers[il].ffn_gate_up_exps);
++            nullptr, res->tc_weight(model.layers[il].ffn_gate_up_exps));
+     cb(moe_out, "ffn_moe_out", il);
+ 
+     // shared experts, as in the Qwen3Next reference
+@@ -1324,6 +1343,12 @@
+ };
+ 
+ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
++    if (tc_reuse && tc_reuse->row < tc_reuse->ple_rows.size()) {
++        const auto & known = tc_reuse->ple_rows[tc_reuse->row];
++        GGML_ASSERT(known.size()*sizeof(int32_t) == ggml_nbytes(rows));
++        ggml_backend_tensor_set(rows, known.data(), 0, ggml_nbytes(rows));
++        return;
++    }
+     const auto & hparams = model.hparams;
+ 
+     // an image arrives as an embd batch, so ubatch->token is null, but every position still needs a row for ggml_get_rows
+@@ -1394,6 +1419,7 @@
+     }
+ 
+     ggml_backend_tensor_set(rows, idx.data(), 0, idx.size()*ggml_element_size(rows));
++    if (tc_reuse) tc_reuse->ple_rows.push_back(std::move(idx));
+ }
+ 
+ // Read a conv history out of its own recurrent row and write the new tail back.
+--- a/ggml/include/ggml-backend.h
++++ b/ggml/include/ggml-backend.h
+@@ -367,6 +367,7 @@
+     // Get the number of splits of the last graph
+     GGML_API int                  ggml_backend_sched_get_n_splits(ggml_backend_sched_t sched);
+     GGML_API int                  ggml_backend_sched_get_n_copies(ggml_backend_sched_t sched);
++    GGML_API void ggml_backend_sched_tc_meter(ggml_backend_sched_t sched, uint64_t * counter);
+ 
+     GGML_API ggml_backend_buffer_type_t ggml_backend_sched_get_buffer_type(ggml_backend_sched_t sched, ggml_backend_t backend);
+     GGML_API size_t                     ggml_backend_sched_get_buffer_size(ggml_backend_sched_t sched, ggml_backend_t backend);
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -1207,6 +1207,7 @@
+ };
+ 
+ struct ggml_backend_sched {
++    uint64_t * tc_meter;
+     bool is_reset; // true if the scheduler has been reset since the last graph split
+     bool is_alloc;
+ 
+@@ -2241,11 +2242,19 @@
+         }
+     }
+ 
++    auto tc_count = [&]() {
++        if (sched->tc_meter && strstr(input->name, "_exps") &&
++            ggml_backend_buffer_is_host(input->buffer) &&
++            ggml_backend_dev_type(ggml_backend_get_device(split_backend)) == GGML_BACKEND_DEVICE_TYPE_GPU) {
++            *sched->tc_meter += ggml_nbytes(input);
++        }
++    };
+     // without pipeline parallelism the input copy has a single slot, so it can be written in order on the split backend
+     ggml_backend_buffer_t input_buf = input->view_src ? input->view_src->buffer : input->buffer;
+     if (sched->fast_async_host_input[split_backend_id] && sched->events[split_backend_id][sched->cur_copy] == NULL &&
+             ggml_backend_dev_type(ggml_backend_get_device(input_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU &&
+             ggml_backend_buffer_is_host(input_buf) && !ggml_backend_sched_is_host_weight(input) && ggml_nbytes(input) > 0) {
++        tc_count();
+         ggml_backend_tensor_set_async(split_backend, input_cpy, input->data, 0, ggml_nbytes(input));
+         return true;
+     }
+@@ -2257,6 +2266,7 @@
+         } else {
+             ggml_backend_synchronize(split_backend);
+         }
++        tc_count();
+         ggml_backend_tensor_copy(input, input_cpy);
+         return false;
+     }
+@@ -2273,6 +2283,7 @@
+         return false;
+     }
+ 
++    tc_count();
+     // try async copy, but if not possible, we can still use a sync copy without synchronizing the dst backend, since we handle the synchronization here with multiple copies and events
+     // TODO: add public function to facilitate this, since applications do not have direct access to the backend interface
+     if (!split_backend->iface.cpy_tensor_async || !split_backend->iface.cpy_tensor_async(input_backend, split_backend, input, input_cpy)) {
+@@ -2673,6 +2684,10 @@
+ int ggml_backend_sched_get_n_splits(ggml_backend_sched_t sched) {
+     GGML_ASSERT(sched);
+     return sched->n_splits;
++}
++
++void ggml_backend_sched_tc_meter(ggml_backend_sched_t sched, uint64_t * counter) {
++    sched->tc_meter = counter;
+ }
+ 
+ int ggml_backend_sched_get_n_copies(ggml_backend_sched_t sched) {

@@ -73,6 +73,9 @@ TEMPO_VORGABE: dict[str, Any] = {"ram_anteil": 0.4, "ram_hoechstens_gb": 24.0, "
                                  "experten_tabelle": "aus", "fest_schichten": None, "graph": "aus", "einbettung": "karte",
                                  "rechenweg": None, "ggml_ordner": None, "ggml_host": None, "ggml_kopf": None, "ggml_cpu_moe": None,
                                  "ggml_reserve_gb": None, "ggml_ctx": None, "ggml_batch": None, "ggml_faeden": None, "ggml_flash": -1, "ggml_kv": None,
+                                 "ggml_schicht_ab": None, "ggml_schicht_gruppe": None,
+                                 "ggml_schicht_reserve": None, "ggml_schicht_behalten": None,
+                                 "ggml_mtp_fenster": None,
                                  "ggml_mtp": None, "ggml_mtp_n": None, "ggml_mtp_grund": None, "ggml_mtp_ram": None, "ggml_spec": None,
                                  "ggml_mtp_breite": None, "ggml_mtp_bezug": None,
                                  "ggml_spec_typen": None, "ggml_spur": None, "ggml_zeit": None, "ggml_zeit_grenzen": None,
@@ -81,6 +84,8 @@ TEMPO_VORGABE: dict[str, Any] = {"ram_anteil": 0.4, "ram_hoechstens_gb": 24.0, "
                                  "ggml_gpu_schichten": None, "ggml_op_offload": None,
                                  "ggml_vorlauf": None, "ggml_moe_vorwaermen": None, "ggml_moe_cpu_anteil": None, "ggml_ubatch": None,
                                  "ggml_promptweg": None, "ggml_prompt_wieder": None, "ggml_karten": None,
+                                 "ggml_profil": None, "ggml_min_tps": None, "ggml_freihalten": None,
+                                 "ggml_ctx_max": None,
                                  "drosselung": None}
 #: drosselung = Windows-Energiedrosselung des eigenen Prozesses (Modul `drossel`, Rechenweg ggml): None/"aus" = abschalten, "an" = Windows
 #:   überlassen (Akkubetrieb); auch Umgebungsvariable UDS7MODELL_DROSSELUNG; ein Fehlschlag hält das Laden nie an
@@ -1461,8 +1466,15 @@ def rechenweg_waehlen(ordner: Path | str, t: dict[str, Any], geraet: Any) -> tup
         namen = {p.name.lower() for p in Path(llama).iterdir()}
         gpu = [b for b in ("ggml-cuda", "ggml-vulkan") if {f"{b}.dll", f"lib{b}.so"} & namen]
         if gpu:
-            return "eigen", (f"Rückfall eigen: Gerät cpu, aber llama.cpp bringt {gpu[0]} mit (ggml rechnet auf der CPU nur ohne "
-                             "sichtbare Karte; Gerät cuda:N wählen)")
+            # Das CUDA-Plugin liegt auch CPU-Installationen bei. Erst der Host
+            # kennt die tatsächlich sichtbaren Geräte. Beim Laden prüft er erneut.
+            try:
+                sichtbar = ggml.karten(ggml.host(t.get("ggml_host"), llama))
+            except (OSError, Uds7ModellFehler) as exc:
+                return "eigen", f"Rückfall eigen: Geräteprüfung für {gpu[0]} fehlgeschlagen: {exc}"
+            if sichtbar:
+                return "eigen", (f"Rückfall eigen: {gpu[0]} meldet {len(sichtbar)} sichtbare Karte(n), "
+                                 "ggml benötigt für den CPU-Weg eine Umgebung ohne sichtbare Karte")
     m = A.Uds7Modell(ordner)
     try:
         kopf = bool((m.manifest.get("begleit") or {}).get(ggml.KOPF_BEGLEIT)) or (bool(t.get("ggml_kopf")) and Path(t["ggml_kopf"]).is_file()) or \
@@ -1518,6 +1530,8 @@ def laden(ordner: Path | str, *, geraet: Any = "cpu", tempo: dict[str, Any] | No
     weg, weg_grund = rechenweg_waehlen(ordner, t, geraet)
     t["rechenweg"] = weg
     wahl = {"vorgabe": vorgabe, "weg": weg, "grund": weg_grund}
+    if weg != "ggml" and any(t[key] is not None for key in ("ggml_profil", "ggml_min_tps", "ggml_freihalten", "ggml_ctx_max")):
+        raise Uds7ModellFehler("Kartenprofile benötigen den Rechenweg ggml")
     if t["rechenweg"] == "ggml":
         from uds7modell import ggml
 

@@ -43,7 +43,7 @@ export UDISCO_LIB=$HOME/udisco-uds7/libudisco_uds7.so
 CUDA_VISIBLE_DEVICES=-1 .venv/bin/python -m pytest tests -q
 ```
 
-`UDISCO_LIB` braucht es nur, wenn die Bibliothek nicht an einem der Orte des Werkzeug-Setups liegt (siehe [../README.md](../README.md)).
+`UDISCO_LIB` braucht es nur, wenn die Bibliothek nicht an einem der Orte des Werkzeug-Setups liegt (siehe [../README.md](../README.de.md)).
 Ohne Bibliothek werden die Tests, die sie brauchen, mit Grund übersprungen.
 
 ## Was die Tests prüfen

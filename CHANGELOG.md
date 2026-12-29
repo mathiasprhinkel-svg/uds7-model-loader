@@ -1,5 +1,30 @@
 # Änderungen
 
+## 0.6.0
+
+- **Lange Eingaben viel schneller (Qwen4-35B-A3B Q4_K_M, eine 16-GB-Karte):** Ab 32k Kontext rechnet der Lader lange Eingaben Schicht für Schicht auf
+  der Karte. Bei 128k Kontext und rund 130.900 Token Eingabe dauert das Einlesen 51,4 bis 52,3 s statt 1679 s mit 0.5.0. Der Lader wählt die
+  Einstellungen bis 128k selbst, `--tempo ggml_schicht_ab=0` schaltet den Weg ab.
+- **Preis dafür:** Bei 32k und 64k Kontext antwortet der Lader mit dem neuen Weg auf kurze Fragen langsamer (78,6 bis 80,7 statt 88,2 bis
+  93,5 Token/s bei 32k), weil mehr Experten im Arbeitsspeicher liegen.
+- **Sehr großer Kontext auf zwei Karten:** Über 128k bis 400.128 Token speichert der Lader K/V in q4_0 und rechnet ohne Vorausraten. Bei 384k
+  lag das Einlesen mit 135,3 / 137,4 s nur 0,3 bis 2 % vor von Hand eingestelltem llama.cpp, die Antwort rund 4 % vorn.
+- **Nativer Server `uds7ml-server`:** fertiges Programm für Windows und Linux ohne Python, OpenAI-artige Schnittstelle auf 127.0.0.1. Der
+  Quelltext gehört nicht zu diesem Repository.
+- **Gemeinsamer Kontextspeicher im Server:** Zwei Anfragen teilen sich einen Kontext und rechnen gemeinsam (`--slots 2 --kv-unified`). Zwei
+  gleichzeitige Anfragen mit je rund 28.640 Token: 20,3 bis 20,4 s, llama.cpp 20,8 bis 21,1 s. Ohne Streaming beginnt die erste Antwort erst,
+  wenn die schon wartenden Eingaben eingelesen sind.
+- **Kartenprofile:** `ggml_profil` mit `balanced`, `performance`, `capacity` und `efficient`, dazu `ggml_min_tps` und `ggml_freihalten`.
+- **Getrennter MTP-Zusatz für Qwen4:** `uds7modell konvertieren --mtp-basis` prüft den Zusatz gegen die Basis-GGUF.
+- **Zuverlässigere Kartenwahl:** Die kurze Tempoprobe bei mehreren Karten rechnet jetzt immer 96 Token je Durchgang. Bisher konnte ein frühes
+  Antwortende sie auf wenige Schritte verkürzen, bei Qwen3.6-35B-A3B BF16 fiel die Wahl dadurch auf den langsameren Weg. Der Lader misst
+  nach dem Update einmal neu.
+- **CPU-Wahl** nach sichtbaren Karten statt nach installierter CUDA-Datei.
+- Sechster Patch an llama.cpp (`llama-b13146-schicht.patch`); `nativ_ggml/bau.py` prüft und wendet den ganzen Patchsatz an.
+- **Kurze Fragen:** praktisch unverändert. Gegen den letzten Vorabstand lagen drei Modelle zwischen −1,1 und 0 %, alle Antworten wortgleich.
+- **UNVERIFIED:** Linux ohne WSL, drei oder ungleiche Karten, Streaming und mehr als zwei Anfragen im gemeinsamen Kontextspeicher, `--kv-prefix`.
+  Unter WSL war der Server beim Antworten auf lange Eingaben langsamer als unter Windows (rund 43 statt 67 Token/s).
+
 ## 0.5.0
 
 - **Mehrere Grafikkarten:** Mit `--geraet cuda` verteilt der Lader ein Modell auf alle sichtbaren Karten. Er rechnet mögliche Aufteilungen durch,

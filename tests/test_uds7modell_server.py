@@ -101,6 +101,24 @@ def test_chat_als_ndjson_strom_und_ohne_strom(lauf) -> None:
     assert probe.aufrufe[-1]["strom"] is False
 
 
+def test_prompt_wieder_beide_protokolle(lauf):
+    srv, probe = lauf
+    antwort = probe.antworten
+    probe.antworten = lambda *a, **k: dict(antwort(*a, **k), prompt_wieder={"uebernommen": 5, "neu_gerechnet": 2})
+    for strom in (False, True):
+        k = {"model": "probe:1b", "messages": [{"role": "user", "content": "Hi"}], "stream": strom}
+        status, _, roh = anfrage(srv, "POST", "/api/chat", k)
+        assert status == 200 and json.loads(roh.splitlines()[-1])["prompt_cached_count"] == 5
+        k["stream_options"] = {"include_usage": True}
+        status, _, roh = anfrage(srv, "POST", "/v1/chat/completions", k)
+        assert status == 200
+        obj = [json.loads(z[6:]) for z in roh.splitlines() if z.startswith(b"data: {")][-1] if strom else json.loads(roh)
+        assert obj["usage"]["prompt_tokens_details"] == {"cached_tokens": 5}
+        assert obj["usage"]["total_tokens"] == 10
+    for alt in (True, -1, 4, None):
+        assert S._uebernommen(dict(tokens_prompt=7, prompt_wieder=dict(uebernommen=alt, neu_gerechnet=2))) is None
+
+
 def test_openai_sse_und_ohne_strom(lauf) -> None:
     srv, probe = lauf
     k = {"model": "probe:1b", "messages": [{"role": "developer", "content": "kurz"}, {"role": "user", "content": "Hi"}],

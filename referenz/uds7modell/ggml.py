@@ -82,6 +82,7 @@ BATCH = 128
 #: Reserve auf der Karte neben den Tensoren: fest plus Rechenpuffer je Token der Teilung (gemessen: Rechenpuffer 505 MiB bei n_ubatch 512)
 RESERVE_FEST_GB = 0.25
 RESERVE_JE_UBATCH_GB = 0.001
+RESERVE_CTX_AB = 131072        # bis hier gilt die gemessene feste Reserve
 RESERVE_GB = RESERVE_FEST_GB + 512 * RESERVE_JE_UBATCH_GB
 
 
@@ -94,10 +95,16 @@ def kv_typ(name: str | None) -> int:
     return KV_TYPEN[str(name).lower()]
 
 
-def reserve_gb(batch: int, ubatch: int | None = None) -> float:
+def reserve_gb(batch: int, ubatch: int | None = None, n_ctx: int | None = None) -> float:
     """Reserve in GB für eine Teilung `batch` (KV-Cache, Zustände, Rechenpuffer), Grundlage der Auswahl `cpu_moe_waehlen`; der
     Rechenpuffer wächst mit dem Teilschritt `ubatch` (Vorgabe min(batch, 512), Tempo ggml_ubatch)."""
-    return RESERVE_FEST_GB + (min(int(batch), 512) if not ubatch else min(int(ubatch), int(batch))) * RESERVE_JE_UBATCH_GB
+    ub = min(int(batch), 512) if not ubatch else min(int(ubatch), int(batch))
+    reserve = RESERVE_FEST_GB + ub * RESERVE_JE_UBATCH_GB
+    if n_ctx and n_ctx > RESERVE_CTX_AB:
+        # Rechenpuffer je Karte, Qwen4-35B-A3B, 29.12.2026: 400128 Kontext 1613 MiB bei ubatch 512, 2387 MiB bei 1024 -- die Maske braucht
+        # 4 Byte je Kontextplatz und Teilschritt, der Rest wächst mit dem Kontext (bis 65536 rund 211 MiB, bei 400128 rund 831 MiB)
+        reserve = max(reserve, RESERVE_FEST_GB + (211 * 2**20 + n_ctx * (4 * ub + 1625)) / 1e9)
+    return reserve
 
 
 # --- GGUF-Kopf ----------------------------------------------------------------------------------------------------------------------
@@ -681,6 +688,12 @@ def spek_bibliothek(lib: Any, pfad: str | os.PathLike[str] | None = None) -> Any
             s.u7s_promptweg_setzen.restype, s.u7s_promptweg_setzen.argtypes = c.c_int, [I64, c.c_int]
         if hasattr(s, "u7s_laengen_setzen"):   # ohne neue Fassung: optional (zwei Entwurfslängen)
             s.u7s_laengen_setzen.restype, s.u7s_laengen_setzen.argtypes = c.c_int, [I64, c.c_int]
+        if hasattr(s, "u7s_schicht_status"):
+            s.u7s_schicht_status.argtypes = [I64]
+            s.u7s_schicht_status.restype = c.c_int
+        if hasattr(s, "u7s_neu_schicht"):
+            s.u7s_neu_schicht.restype = I64
+            s.u7s_neu_schicht.argtypes = [P, P] + [c.c_int] * 8
         if s.u7s_fassung() != SPEC_FASSUNG:
             raise Uds7ModellFehler(f"uds7_spec {k}: Fassung {s.u7s_fassung()} statt {SPEC_FASSUNG}")
         s._pfad, s._common = str(k), common
@@ -734,6 +747,52 @@ def cpu_pruefen(karten_liste: Sequence[tuple[int, int]]) -> None:
 #: Eingabe-Einbettungen (GET_ROWS): llama.cpp hält sie im RAM, sie zählen nicht zum Kartenbedarf. Gemessen am 11.12.2026 (qwen4 Q4_K_M,
 #: cpu_moe 13): CUDA0-Modellpuffer 14.086,24 MiB, nachgerechnet aus den Tensorgrößen ohne diese beiden und ohne nextn-Schicht 14.770.472.448 B
 HOST_EINGABE = ("token_embd.weight", "per_layer_token_embd.weight")
+
+
+# Schicht-Prefill, gemessen 29.12.2026 mit Qwen4-35B-A3B Q4_K_M auf 16 GB: (Kontext bis, cpu_moe, Gruppe, Kartenbedarf in MiB ohne Desktop)
+SCHICHT_STUFEN = ((32768, 22, 3, 14700), (65536, 24, 3, 14600), (131072, 30, 4, 14760))
+SCHICHT_HANDWERTE = ("ggml_cpu_moe", "ggml_moe_cache", "ggml_moe_quelle", "ggml_moe_cpu_anteil", "ggml_gpu_schichten", "ggml_batch",
+                     "ggml_ubatch", "ggml_op_offload", "ggml_kv", "ggml_mtp_n", "ggml_mtp_grund")
+
+
+def schicht_automatik(tempo: dict[str, Any], md: dict[str, Any], frei: int, n_ctx: int) -> bool:
+    """Schicht-Prefill ohne Vorgabe: nur im gemessenen Bereich (Qwen4 40+1 in Q4_K_M, Kontext 32768 bis 131072, Karte mit 16 GB) und nur,
+    wenn der Nutzer keinen der Handwerte setzt. ggml_schicht_ab=0 schaltet ab, jede andere Zahl verlangt den Weg."""
+    return (tempo.get("ggml_schicht_ab") is None and md.get("general.architecture") == "qwen4exp" and md.get("general.file_type") == 15
+            and 32768 <= n_ctx <= 131072 and frei >> 20 <= 16384 and all(tempo.get(k) is None for k in SCHICHT_HANDWERTE))
+
+
+def schichtprofil(tempo: dict[str, Any], md: dict[str, Any], frei: int, n_ctx: int = 131072):
+    """Qwen4 40+1 layout only. Caller supplies free bytes before loading and the context size."""
+    def value(key, default, lo, hi):
+        x = tempo.get(key)
+        x = default if x is None else x
+        if type(x) is not int or not lo <= x <= hi:
+            raise Uds7ModellFehler(f"{key}: {lo}..{hi}")
+        return x
+
+    start = 16384 if schicht_automatik(tempo, md, frei, n_ctx) else value("ggml_schicht_ab", 0, 0, 131072)
+    if not start or md.get("general.architecture") != "qwen4exp" or (md.get("qwen4exp.block_count"), md.get("qwen4exp.nextn_predict_layers")) != (41, 1):
+        return tempo, None
+    if tempo.get("ggml_moe_cache") not in (None, "aus", 0) or tempo.get("ggml_moe_quelle") not in (None, "gepinnt"):
+        raise Uds7ModellFehler("Schicht-Prefill braucht gepinnte Experten ohne Cache")
+    mib = frei >> 20
+    reserve = value("ggml_schicht_reserve", 256, 200, 65536)
+    cpu, group, bedarf = next((s[1:] for s in SCHICHT_STUFEN if n_ctx <= s[0]), SCHICHT_STUFEN[-1][1:])
+    if mib < bedarf + reserve:
+        return tempo, None
+    ub = 2048
+    cpu = value("ggml_cpu_moe", cpu, 2, 40)
+    group = value("ggml_schicht_gruppe", group, 1, min(20, cpu - 1))
+    batch = value("ggml_batch", 2048, 1, 8192)
+    ub = value("ggml_ubatch", min(ub, batch), 1, batch)
+    window = value("ggml_mtp_fenster", 2048, 512, 8192)
+    keep = tempo.get("ggml_schicht_behalten")
+    if keep is not None and type(keep) is not bool:
+        raise Uds7ModellFehler("ggml_schicht_behalten: bool")
+    return ({**tempo, "ggml_cpu_moe": cpu, "ggml_batch": batch, "ggml_ubatch": ub, "ggml_moe_cache": "aus",
+             "ggml_op_offload": 1 if tempo.get("ggml_op_offload") is None else tempo["ggml_op_offload"]},
+            (window, start, group, reserve, int(keep is not False)))
 
 
 def nextn_ab(md: dict[str, Any]) -> int | None:
@@ -1020,6 +1079,10 @@ class GgmlModell:
                                        aus.ctypes.data, len(aus), werte))
         if n < 0:
             raise Uds7ModellFehler(f"MTP-Spekulation: {self.spek.u7s_fehler().decode('utf-8', 'replace')} ({n})")
+        if hasattr(self.spek, "u7s_schicht_status"):
+            rc = int(self.spek.u7s_schicht_status(self.spek_handle))
+            self.tempo["schicht_status"] = {"rc": rc, "weg": "Schicht" if rc == 0 else
+                                            "Standard" if rc == 1 else "Rückfall auf Standard"}
         k = int(werte[4])
         annahme, entwurf = np.zeros(max(1, k), dtype=np.int32), np.zeros(max(1, k), dtype=np.int32)
         self.spek.u7s_schritte(self.spek_handle, annahme.ctypes.data, entwurf.ctypes.data, k)
@@ -1351,7 +1414,7 @@ MOE_VORWAERM_TEXT = (
     "17 * 23 = 391; 2^10 = 1024; sqrt(144) = 12; 3.14159 * 2 = 6.28318; 15 % 4 = 3.\n"
     "- Punkt eins: Daten laden\n- Punkt zwei: prüfen\n- Punkt drei: speichern\n"
     '{"name": "Probe", "werte": [1, 2, 3], "aktiv": true, "zeit": "2026-12-15T19:45:00+01:00"}\n'
-    "Bonjour, comment allez-vous ? Hola, ¿qué tal? Ciao, come stai?\n")
+    "Bonjour, comment allez-vous · Hola, ¿qué tal? Ciao, come stai?\n")
 
 
 def moe_vorwaermen_token(tempo: dict[str, Any]) -> int:
@@ -1967,7 +2030,7 @@ def _teilung(modell: A.Uds7Modell, mtp: A.Uds7Modell | None, mtp_info: dict[str,
     if mtp is not None:
         n_schichten = max(n_schichten, int(ab) + 1)
     reserve = int(float(tempo.get("ggml_reserve_gb") or reserve_gb(int(tempo.get("ggml_batch") or BATCH),
-                                                                   ubatch_vorgabe(tempo)[0])) * 1e9)
+                                                                   ubatch_vorgabe(tempo)[0], int(tempo.get("ggml_ctx") or 4096))) * 1e9)
     return gpu_schichten_waehlen(groessen, frei, reserve, n_schichten=n_schichten, mtp_ab=ab, mtp_geladen=mtp_info is not None,
                                  mtp_ram=bool(tempo.get("ggml_mtp_ram")), cpu_moe=cpu_moe, kontext=kontext), kontext
 
@@ -1985,6 +2048,8 @@ def dicht_ganz(modell: A.Uds7Modell, mtp: A.Uds7Modell | None, mtp_info: dict[st
 KARTEN_HANDWERTE = ("ggml_cpu_moe", "ggml_gpu_schichten", "ggml_moe_cache", "ggml_moe_quelle", "ggml_moe_cpu_anteil")
 KARTEN_PROBE_TOKEN = 96
 KARTEN_PROBEN = 3
+#: Teil des Schlüssels der gemerkten Kartenwahl; bei jeder Änderung an `_probe` erhöhen. 2 = Antwortende gilt nicht (29.12.2026)
+KARTEN_PROBE_FASSUNG = 2
 
 
 def karten_vorgabe(w: Any) -> str | list[int]:
@@ -2030,6 +2095,27 @@ def _treiber() -> str:
                               encoding="utf-8", errors="replace", timeout=20, check=False).stdout.split("\n")[0].strip()
     except (OSError, subprocess.SubprocessError):
         return ""
+
+
+#: Kontext über 131072 auf mehreren 16-GB-Karten, gemessen 29.12.2026 mit Qwen4-35B-A3B Q4_K_M: mit KV in F16 oder mit MTP passt es nicht
+GROSSKONTEXT_BIS = 400128
+GROSSKONTEXT_VORGABEN = tuple({"ggml_kv": "q4_0", "ggml_mtp": "aus", "ggml_batch": 2048, "ggml_ubatch": ub} for ub in (1024, 512))
+GROSSKONTEXT_HANDWERTE = ("ggml_kv", "ggml_mtp", "ggml_mtp_n", "ggml_batch", "ggml_ubatch", "ggml_reserve_gb", "ggml_cpu_moe", "ggml_moe_cache",
+                          "ggml_moe_quelle", "ggml_gpu_schichten", "ggml_ctx_max")
+
+
+def grosskontext_kandidat(rechne: Callable[[dict[str, Any]], list[dict[str, Any]]], tempo: dict[str, Any], md: dict[str, Any],
+                          ks: Sequence[dict[str, Any]]) -> dict[str, Any] | None:
+    """Der Kandidat für Kontexte über 131072, wenn das Modell damit ganz auf mehrere Karten passt und der Nutzer keinen Handwert setzt."""
+    if (md.get("general.architecture") != "qwen4exp" or md.get("general.file_type") != 15
+            or not RESERVE_CTX_AB < int(tempo.get("ggml_ctx") or 0) <= GROSSKONTEXT_BIS or any(tempo.get(k) is not None for k in GROSSKONTEXT_HANDWERTE)):
+        return None
+    gib = {k["nr"]: k["gesamt"] / 2**30 for k in ks}
+    for vorgabe in GROSSKONTEXT_VORGABEN:
+        k = next((k for k in rechne({**tempo, **vorgabe}) if k["art"] == "ganz"), None)
+        if k and all(CACHE_TEILSCHRITT_KARTE_GIB[0] <= gib[n] < CACHE_TEILSCHRITT_KARTE_GIB[1] for n in k["karten"]):
+            return {**k, "tempo": dict(vorgabe), "stufe": "Kontext über 131072: K/V in q4_0, ohne MTP"}
+    return None
 
 
 def verteilt_teilschritt(rechne: Callable[[dict[str, Any]], list[dict[str, Any]]], tempo: dict[str, Any],
@@ -2120,14 +2206,24 @@ def _karten_kandidaten(ordner: Path | str, lib: Any, tempo: dict[str, Any], nur:
             m.close()
 
         def rechne(t: dict[str, Any]) -> list[dict[str, Any]]:
-            kontext = kontext_bedarf(md, int(t.get("ggml_ctx") or 4096), t.get("ggml_kv"), n_rs, swa_ubatch(lib, t))
-            dicht, exps, ausgabe = kartenwahl.schichtlasten(groessen, n_schichten=n_schichten, kontext=kontext, mtp_ab=ab, mtp_geladen=bool(wahl),
+            mit = bool(wahl) and t.get("ggml_mtp") not in (False, "aus")
+            kontext = kontext_bedarf(md, int(t.get("ggml_ctx") or 4096), t.get("ggml_kv"), n_rs if mit else 0, swa_ubatch(lib, t))
+            if t.get("ggml_ctx_max") is not None and kontext <= 0:
+                raise Uds7ModellFehler("Capacity: Kontextbedarf aus GGUF-Metadaten nicht bestimmbar")
+            dicht, exps, ausgabe = kartenwahl.schichtlasten(groessen, n_schichten=n_schichten, kontext=kontext, mtp_ab=ab, mtp_geladen=mit,
                                                             host_eingabe=HOST_EINGABE)
-            reserve = int(float(t.get("ggml_reserve_gb") or reserve_gb(int(t.get("ggml_batch") or BATCH), ubatch_vorgabe(t)[0])) * 1e9)
+            reserve = int(float(t.get("ggml_reserve_gb") or reserve_gb(int(t.get("ggml_batch") or BATCH), ubatch_vorgabe(t)[0],
+                                                                             int(t.get("ggml_ctx") or 4096))) * 1e9)
             return kartenwahl.kandidaten(ks, dicht, exps, ausgabe, reserve=reserve,
                                          experten_anteil=benutzt / gesamt_e if gesamt_e and benutzt else 1.0,
-                                         cache_reserve=int(t.get("ggml_moe_cache_reserve_mib") or MOE_CACHE_RESERVE_MIB) << 20, alle=bool(nur))
+                                         cache_reserve=int(t.get("ggml_moe_cache_reserve_mib") or MOE_CACHE_RESERVE_MIB) << 20,
+                                         alle=bool(nur), profil=kartenwahl.profilwerte(t)[0],
+                                         freihalten=int(t["ggml_freihalten"]) if t.get("ggml_freihalten") is not None else None)
 
+        if tempo.get("ggml_ctx_max") is not None:
+            grenze = int(md.get(f"{arch}.context_length") or 0)
+            return lambda t: kartenwahl.kontextwege(t, grenze, rechne)
+        rechne.md = md
         return rechne
 
     rechner: list[Callable[[dict[str, Any]], list[dict[str, Any]]]] = []      # Kopf und Tensoren erst lesen, wenn gerechnet wird
@@ -2140,20 +2236,31 @@ def _karten_kandidaten(ordner: Path | str, lib: Any, tempo: dict[str, Any], nur:
                 if not k["belegt"]:
                     v = float(gestoppt("speichertempo_s", lib.u7g_karte_tempo, k["nr"]))
                     k["tempo"] = round(v, 1) if v > 0 else None
+        gross = grosskontext_kandidat(rechner[0], tempo, getattr(rechner[0], "md", {}), ks)
+        if gross:
+            return [gross]
+        if kartenwahl.profilwerte(tempo)[0] != "balanced":
+            return rechner[0](tempo)
         return verteilt_teilschritt(rechner[0], tempo, ks)
 
     return kandidaten, ks, gestoppt("modellkennung_s", _modell_kennung, ordner, tempo.get("ggml_kopf")), zeiten
 
 
 def _probe(gm: GgmlModell) -> tuple[list[float], list[int]]:
-    """Token/s aus KARTEN_PROBEN gierigen Antworten auf denselben Text (eine Aufwärmrunde davor) und die Token der letzten."""
+    """Token/s aus KARTEN_PROBEN gierigen Antworten auf denselben Text (eine Aufwärmrunde davor) und die Token der letzten. Das
+    Antwortende gilt hier nicht, wie im nativen Server: Qwen3.6-35B-A3B BF16 beendete den Text nach drei Rechenschritten, die
+    Probe maß dann 5,7 bis 25,2 Token/s und der Lader wählte den langsameren Weg (Messung 29.12.2026)."""
     ids = list(gm.tok.kodieren(MOE_VORWAERM_TEXT))[:max(2, int(gm.tempo["n_ctx"]) - KARTEN_PROBE_TOKEN - 1)]
     werte, aus = [], []
-    for i in range(KARTEN_PROBEN + 1):
-        r = gm.erzeugen(ids, optionen={"temperature": 0, "num_predict": KARTEN_PROBE_TOKEN, "num_ctx": int(gm.tempo["n_ctx"])})
-        aus = r["ids"]
-        if i:
-            werte.append(len(aus) / r["erzeugen_s"] if r["erzeugen_s"] > 0 else 0.0)
+    ende, gm.ende = gm.ende, set()
+    try:
+        for i in range(KARTEN_PROBEN + 1):
+            r = gm.erzeugen(ids, optionen={"temperature": 0, "num_predict": KARTEN_PROBE_TOKEN, "num_ctx": int(gm.tempo["n_ctx"])})
+            aus = r["ids"]
+            if i:
+                werte.append(len(aus) / r["erzeugen_s"] if r["erzeugen_s"] > 0 else 0.0)
+    finally:
+        gm.ende = ende
     return werte, aus
 
 
@@ -2169,6 +2276,14 @@ def laden(ordner: Path | str, *, geraet: Any = "cpu", tempo: dict[str, Any]) -> 
     if fest and (art == "cpu" or ":" in str(geraet)):
         raise Uds7ModellFehler(f"Tempo ggml_karten {fest} braucht das Gerät cuda oder vulkan ohne Nummer, nicht {geraet}")
     hand = [k for k in KARTEN_HANDWERTE if tempo.get(k) is not None]
+    profil, ziel = kartenwahl.profilwerte(tempo)
+    bevorzugt = tempo.get("ggml_freihalten")
+    if bevorzugt is not None:
+        if profil != "efficient" or not str(bevorzugt).isascii() or not str(bevorzugt).isdigit():
+            raise Uds7ModellFehler("ggml_freihalten benötigt Efficient und eine sichtbare Kartennummer")
+        bevorzugt = int(bevorzugt)
+    if profil != "balanced" and (fest or vorgabe == "eine" or hand or art == "cpu" or ":" in str(geraet)):
+        raise Uds7ModellFehler("ggml_profil benötigt automatische Kartenwahl mit cuda oder vulkan ohne Handvorgaben")
     if fest and hand:
         raise Uds7ModellFehler(f"Tempo ggml_karten {fest} geht nicht zusammen mit {', '.join(hand)}")
 
@@ -2184,13 +2299,19 @@ def laden(ordner: Path | str, *, geraet: Any = "cpu", tempo: dict[str, Any]) -> 
     lib = host(tempo.get("ggml_host"), tempo.get("ggml_ordner"))
     backend_pruefen(art, lib._llama)
     if len(karten(lib)) < 2:
+        if profil != "balanced":
+            raise Uds7ModellFehler("ggml_profil benötigt mindestens zwei sichtbare Karten")
         return eine("nur eine Karte sichtbar")
     if not all(hasattr(lib, s[0]) for s in KARTEN_SYMBOLE):
+        if profil != "balanced":
+            raise Uds7ModellFehler("ggml_profil benötigt einen Host mit Kartenverteilung")
         if fest:
             raise Uds7ModellFehler(f"Tempo ggml_karten {fest}: Host {lib._pfad} kann nicht verteilen")
         return eine("Host ohne Verteilung")
     t_wahl = time.perf_counter()
     kandidaten, ks, modell_id, zeiten = _karten_kandidaten(ordner, lib, tempo, fest)
+    if bevorzugt is not None and bevorzugt not in {k["nr"] for k in ks}:
+        raise Uds7ModellFehler("ggml_freihalten: Kartennummer nicht sichtbar")
     if fest:
         liste = kandidaten(True)
         k = next((k for k in liste if sorted(k["karten"]) == sorted(fest)), None)
@@ -2200,15 +2321,23 @@ def laden(ordner: Path | str, *, geraet: Any = "cpu", tempo: dict[str, Any]) -> 
         gm.tempo["kartenwahl"] = {**k, "grund": "vorgegeben", "karten_stand": ks}
         return gm
     if all(k["belegt"] for k in ks):
+        if profil != "balanced":
+            raise Uds7ModellFehler("Kartenwahl: keine freie Karte")
         return eine("jede Karte ist von anderen Programmen belegt: " + "; ".join(k["belegt"] for k in ks))
 
     def holen(k: dict[str, Any]) -> GgmlModell:
-        return _laden(ordner, geraet=f"{art}:{k['karten'][0]}", tempo=tempo, verteilung=None if k["art"] == "eine" else k)
+        einstellung = tempo
+        if tempo.get("ggml_ctx_max") is not None:
+            if not (int(tempo.get("ggml_ctx") or 4096) <= k.get("kontext", 0) <= tempo["ggml_ctx_max"]):
+                raise Uds7ModellFehler("Kartenwahl außerhalb der Kontextgrenzen")
+            einstellung = {**tempo, "ggml_ctx": k["kontext"]}
+        return _laden(ordner, geraet=f"{art}:{k['karten'][0]}", tempo=einstellung, verteilung=None if k["art"] == "eine" else k)
 
     kennung = kartenwahl.schluessel({
-        "modell": modell_id, "llama": str(lib._llama), "host": A.sha(Path(lib._pfad).read_bytes()), "treiber": _treiber(), "art": art,
+        "probe": KARTEN_PROBE_FASSUNG, "modell": modell_id, "llama": str(lib._llama), "host": A.sha(Path(lib._pfad).read_bytes()), "treiber": _treiber(), "art": art,
         "karten": [[k["nr"], k["link"].get("kennung"), k["gesamt"], k["link"].get("gbs"), bool(k["belegt"])] for k in ks],
-        "tempo": {k: v for k, v in tempo.items() if k != "ggml_karten"}})
+        "tempo": {k: v for k, v in tempo.items() if k != "ggml_karten"
+                  and not (k in ("ggml_profil", "ggml_min_tps", "ggml_freihalten", "ggml_ctx_max") and v is None)}})
     frei = {k["nr"]: k["frei"] for k in ks}
     if vorgabe == "neu":
         kartenwahl.vergessen(kennung)
@@ -2216,9 +2345,11 @@ def laden(ordner: Path | str, *, geraet: Any = "cpu", tempo: dict[str, Any]) -> 
     else:
         wahl, woher = kartenwahl.lesen(kennung, frei)
     liste = kandidaten(True) if wahl is None else []
-    if len(liste) == 1:
+    if bevorzugt is not None:
+        liste = [{**k, "wunsch_frei": bevorzugt not in k["karten"]} for k in liste]
+    if len(liste) == 1 and profil == "balanced":
         gm = holen(liste[0])
-        gm.tempo["kartenwahl"] = {**liste[0], "grund": "keine Verteilung möglich: " + liste[0]["grund"], "karten_stand": ks,
+        gm.tempo["kartenwahl"] = {**liste[0], "grund": liste[0].get("stufe") or "keine Verteilung möglich: " + liste[0]["grund"], "karten_stand": ks,
                                   "vorlauf_s": zeiten}
         return gm
     zeiten["gesamt_s"] = round(time.perf_counter() - t_wahl, 3)          # bis hier braucht jeder Start mit gemerkter Wahl
@@ -2228,23 +2359,53 @@ def laden(ordner: Path | str, *, geraet: Any = "cpu", tempo: dict[str, Any]) -> 
         def messen(k: dict[str, Any]) -> list[float]:
             gm = holen(k)
             try:
-                werte, token[str(k["karten"])] = _probe(gm)
+                werte, token[str((k["karten"], k.get("kontext")))] = _probe(gm)
             finally:
                 gm.close()
             return werte
 
-        wahl = kartenwahl.waehlen(liste, messen, melden=lambda t: print(t, file=sys.stderr, flush=True))
-        bezug = next((token.get(str(k["karten"])) for k in liste if k["art"] == "eine"), None)
+        wahl = kartenwahl.waehlen(liste, messen, profil=profil, min_tps=ziel, melden=lambda t: print(t, file=sys.stderr, flush=True))
+        bezug = {k.get("kontext"): token.get(str((k["karten"], k.get("kontext")))) for k in reversed(liste) if k["art"] == "eine"}
         for k in wahl["kandidaten"]:
-            ist = token.get(str(k["karten"]))
-            k["token_gleich_wie_eine_karte"] = None if ist is None or bezug is None else ist == bezug
-        if wahl["vollstaendig"]:
+            ist = token.get(str((k["karten"], k.get("kontext"))))
+            basis = bezug.get(k.get("kontext"))
+            k["token_gleich_wie_eine_karte"] = None if ist is None or basis is None else ist == basis
+        if wahl["vollstaendig"] and profil != "efficient":
             try:
                 kartenwahl.schreiben(kennung, wahl, frei)
             except OSError as f:
                 woher += f"; nicht gemerkt ({type(f).__name__})"
     # der gewählte Weg zuerst; scheitert er jetzt, die übrigen und zuletzt die eine Karte
     offen = [wahl["gewaehlt"]]
+    if profil == "efficient":
+        # Auch eine gemerkte Wahl muss das Ziel unter der heutigen Last erreichen.
+        import math
+        k = offen[0]
+        if (wahl.get("profil") != profil or wahl.get("min_tps") != ziel or not wahl.get("vollstaendig")
+                or not set(k["karten"]).issubset({x["nr"] for x in ks if not x["belegt"]})):
+            raise Uds7ModellFehler("Efficient: ungültige Kartenwahl, mit ggml_karten=neu erneut messen")
+        try:
+            gm = holen(k)
+            try:
+                proben, _ = _probe(gm)
+                if len(proben) < 3 or any(not math.isfinite(x) or x < ziel for x in proben):
+                    raise Uds7ModellFehler("Efficient: Mindesttempo beim Nachmessen verfehlt")
+                if liste:
+                    try:
+                        kartenwahl.schreiben(kennung, wahl, frei)
+                    except OSError as f:
+                        woher += f"; nicht gemerkt ({type(f).__name__})"
+                gm.tempo["kartenwahl"] = {**wahl, "kontrollproben": proben, "woher": woher, "karten_stand": ks, "vorlauf_s": zeiten}
+                return gm
+            except BaseException:
+                gm.close()
+                raise
+        except IntegrityError:
+            raise
+        except Uds7ModellFehler:
+            if liste:
+                raise
+            return laden(ordner, geraet=geraet, tempo={**tempo, "ggml_karten": "neu"})
     gescheitert: list[str] = []
     for i, k in enumerate(offen):
         try:
@@ -2252,6 +2413,8 @@ def laden(ordner: Path | str, *, geraet: Any = "cpu", tempo: dict[str, Any]) -> 
         except IntegrityError:
             raise                                        # beschädigtes Archiv: kein Kartenproblem
         except Uds7ModellFehler as f:
+            if profil != "balanced":
+                raise
             gescheitert.append(f"Karten {k['karten']}: {f}")
             if not i:
                 rest = [x for x in liste or kandidaten(False) if x["karten"] != k["karten"]]
@@ -2330,6 +2493,27 @@ def _laden(ordner: Path | str, *, geraet: Any = "cpu", tempo: dict[str, Any], ve
         elif karte >= len(k):
             grund = getattr(lib, "_cuda_grund", "") if art == "cuda" else ""
             raise Uds7ModellFehler(f"Rechenweg ggml: Karte {karte} nicht vorhanden (ggml sieht {len(k)} GPU)" + (f". {grund}" if grund else ""))
+        schicht = None
+        schicht_grund = "aus" if tempo.get("ggml_schicht_ab") == 0 else "braucht eine CUDA-Karte und MTP"
+        if tempo.get("ggml_schicht_ab") != 0 and (tempo.get("ggml_schicht_ab") or hasattr(spek, "u7s_neu_schicht")) and art == "cuda" and not verteilung and spek is not None:
+            if not hasattr(spek, "u7s_neu_schicht"):
+                raise Uds7ModellFehler("Schicht-Prefill braucht eine neuere uds7_spec")
+            # A separate MTP head changes the combined block count.
+            md_plan = gguf_metadaten(modell) if mtp is None else {
+                key: val for key, _, val in _kopf_teile(kopf)[1] if not key.startswith("tokenizer.")}
+            ctx_plan = int(tempo.get("ggml_ctx") or lader.NUM_CTX_VORGABE)
+            war_auto = schicht_automatik(tempo, md_plan, k[karte][0], ctx_plan)
+            tempo, schicht = schichtprofil(tempo, md_plan, k[karte][0], ctx_plan)
+            schicht_grund = ("Automatik nach Kontextgröße" if schicht and war_auto else "Profil gewählt" if schicht else "Automatik: nicht im gemessenen Bereich"
+                              if tempo.get("ggml_schicht_ab") is None and not war_auto else "Qwen4 40+1 erforderlich"
+                              if (md_plan.get("general.architecture"), md_plan.get("qwen4exp.block_count"),
+                                  md_plan.get("qwen4exp.nextn_predict_layers")) != ("qwen4exp", 41, 1)
+                              else "freier Kartenspeicher unter dem Bedarf plus Reserve")
+            if schicht:
+                schalter |= 16
+                if tempo_ein.get("ggml_mtp_n") is None and tempo_ein.get("ggml_mtp_grund") is None:
+                    n_mtp, n_mtp_grund, mtp_grundlaenge = 1, "Schicht-Prefill", 0
+                    mtp_info["n_max"] = n_mtp
         cpu_moe = tempo.get("ggml_cpu_moe")
         if art == "cpu" and cpu_moe is None:   # ohne Karte liegt ohnehin alles im RAM
             cpu_moe = 0
@@ -2348,7 +2532,7 @@ def _laden(ordner: Path | str, *, geraet: Any = "cpu", tempo: dict[str, Any], ve
                 swa_ubatch(lib, t)) / 1e9
             return cpu_moe_waehlen(groessen, k[karte][0],
                                    float(t.get("ggml_reserve_gb") or reserve_gb(int(t.get("ggml_batch") or BATCH),
-                                                                                ubatch_vorgabe(t)[0]) + kontext_gb),
+                                                                                ubatch_vorgabe(t)[0], int(t.get("ggml_ctx") or 4096)) + kontext_gb),
                                    mtp_ab=ab, mtp_geladen=mtp_info is not None, mtp_ram=bool(t.get("ggml_mtp_ram")))
 
         if spek is not None and mtp_grundlaenge and tempo.get("ggml_mtp_n") is None and tempo.get("ggml_mtp_grund") is None:
@@ -2493,8 +2677,9 @@ def _laden(ordner: Path | str, *, geraet: Any = "cpu", tempo: dict[str, Any], ve
         if kontext < 0:
             raise Uds7ModellFehler(f"ggml Kontext: {lib.u7g_fehler().decode('utf-8', 'replace')} ({kontext})")
         if spek is not None:
-            spek_handle = int(spek.u7s_neu_ex(lib.u7g_llama_modell(handle), lib.u7g_llama_kontext(kontext), n_mtp,
-                                              faeden, int(tempo.get("ggml_spec_typen") or 1)))
+            args = (lib.u7g_llama_modell(handle), lib.u7g_llama_kontext(kontext), n_mtp,
+                    faeden, int(tempo.get("ggml_spec_typen") or 1))
+            spek_handle = int(spek.u7s_neu_schicht(*args, *schicht) if schicht else spek.u7s_neu_ex(*args))
             if spek_handle <= 0:
                 raise Uds7ModellFehler(f"MTP-Spekulation: {spek.u7s_fehler().decode('utf-8', 'replace')} ({spek_handle})")
             mtp_laengen = mtp_laengen_setzen(spek, spek_handle, mtp_grundlaenge)
@@ -2543,6 +2728,7 @@ def _laden(ordner: Path | str, *, geraet: Any = "cpu", tempo: dict[str, Any], ve
                          "tensoren_teilansicht": int(lz[11]) if n_lz >= 12 else None, "s": round(lade_s, 3),
                          "gesetzt_namen": len(gesetzt), "nicht_gerechnet": sorted(soll - set(gesetzt))},
              "bibliothek": nativ.info()["bibliothek"], "mtp": mtp_info and {**mtp_info, "spec": spek._pfad},
+             "schichtprofil": schicht, "schicht_grund": schicht_grund,
              "moe_cache": {"vorgabe_mib": cache_mib, "reserve_mib": cache_reserve, "quelle": quelle,
                            "cpu_anteil": {"wert": cpu_anteil, "grund": cpu_anteil_grund},
                            "wahl": {"wert": cache_wert, "grund": cache_grund, "link": link},

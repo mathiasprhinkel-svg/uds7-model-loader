@@ -55,6 +55,79 @@ def welt(monkeypatch, tmp_path):
     return w
 
 
+def test_capacity_laesst_grenzen_und_setzt_kontext(welt, monkeypatch):
+    welt.liste = [{**ZWEI, "kontext": n, "reserve_bytes": 100} for n in (32768, 8192)]
+    laden = ggml._laden
+    kontexte = []
+
+    def kontrolle(*args, **kwargs):
+        kontexte.append(kwargs["tempo"]["ggml_ctx"])
+        return laden(*args, **kwargs)
+
+    monkeypatch.setattr(ggml, "_laden", kontrolle)
+    tempo = {"ggml_profil": "capacity", "ggml_ctx": 8192, "ggml_ctx_max": 65536}
+    for _ in range(2):
+        gm = ggml.laden("m", geraet="cuda", tempo=tempo)
+        assert gm.tempo["kartenwahl"]["gewaehlt"]["kontext"] == 32768
+        gm.close()
+    assert kontexte == [32768, 8192, 32768, 32768]
+    assert tempo["ggml_ctx"] == 8192
+
+
+def test_profil_cli_bis_ladeweg(welt):
+    from uds7modell import cli, lader
+
+    tempo = cli._tempo(["rechenweg=ggml", "ggml_profil=efficient", "ggml_min_tps=117.41", "ggml_freihalten=0"])
+    gm = lader.laden("m", geraet="cuda", tempo=tempo)
+    assert gm.tempo["kartenwahl"]["gewaehlt"]["karten"] == [0, 1]
+    assert gm.tempo["kartenwahl"]["min_tps"] == 117.41
+    gm.close()
+    with pytest.raises(Uds7ModellFehler, match="Kartenprofile"):
+        lader.laden("m", geraet="cuda", tempo={**tempo, "rechenweg": "eigen"})
+
+
+def test_effizient_prueft_merker_erneut_und_wechselt(welt):
+    tempo = {"ggml_profil": "efficient", "ggml_min_tps": "80"}
+    gm = ggml.laden("m", geraet="cuda", tempo=tempo)
+    assert gm.tempo["kartenwahl"]["gewaehlt"]["karten"] == [0]
+    gm.close()
+    welt.tempo["eine"] = 50
+    gm = ggml.laden("m", geraet="cuda", tempo=tempo)
+    assert gm.tempo["kartenwahl"]["kontrollproben"] == [150] * 3
+    assert gm.tempo["kartenwahl"]["gewaehlt"]["karten"] == [0, 1]
+    gm.close()
+    assert all(m.zu for m in welt.modelle)
+    assert welt.tempo_gemessen == 2
+
+
+def test_effizient_keine_speicherung_vor_nachmessung(welt, monkeypatch, tmp_path):
+    werte = iter([150, 90, 60])
+    monkeypatch.setattr(ggml, "_probe", lambda gm: ([next(werte)] * 3, [1, 2]))
+    with pytest.raises(Uds7ModellFehler, match="Nachmessen"):
+        ggml.laden("m", geraet="cuda", tempo={"ggml_profil": "efficient", "ggml_min_tps": 110})
+    assert not list((tmp_path / "cache").glob("kartenwahl-*"))
+    assert all(m.zu for m in welt.modelle)
+
+
+def test_effizient_wunsch_und_harte_grenze(welt):
+    welt.liste = [EINE, {**EINE, "karten": [1]}, ZWEI]
+    tempo = {"ggml_profil": "efficient", "ggml_min_tps": 80, "ggml_freihalten": 0}
+    gm = ggml.laden("m", geraet="cuda", tempo=tempo)
+    assert gm.tempo["kartenwahl"]["gewaehlt"]["karten"] == [1]
+    gm.close()
+    with pytest.raises(Uds7ModellFehler, match="Mindesttempo"):
+        ggml.laden("m", geraet="cuda", tempo={**tempo, "ggml_min_tps": 151})
+    assert all(m.zu for m in welt.modelle)
+
+
+@pytest.mark.parametrize("extra", [{"ggml_karten": "0,1"}, {"ggml_moe_quelle": "ring"}, {"ggml_freihalten": 2},
+                                  {"ggml_profil": "balanced"}, {"ggml_profil": "unbekannt"}])
+def test_profil_konflikt_vor_laden(welt, extra):
+    with pytest.raises(Uds7ModellFehler):
+        ggml.laden("m", geraet="cuda", tempo={"ggml_profil": "efficient", "ggml_min_tps": 80, **extra})
+    assert not welt.geladen
+
+
 def test_misst_waehlt_und_merkt(welt, capsys):
     gm = ggml.laden("m", geraet="cuda", tempo={})
     text = capsys.readouterr().err

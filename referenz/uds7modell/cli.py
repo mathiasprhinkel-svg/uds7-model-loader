@@ -106,6 +106,7 @@ def parser() -> argparse.ArgumentParser:
                    help="höchstens so viele Bytes je Datei (Vorgabe 2 GiB - 64 MiB = 2080374784, mindestens 1 MiB); "
                         "größere Tensoren werden in Teilarchive geteilt")
     k.add_argument("--begleit-aus", help="GGUF: Tokenizer und Vorlage aus diesem Herstellerordner (gegen die GGUF-Metadaten geprüft)")
+    k.add_argument("--mtp-basis", help="Qwen4exp: Zusatz gegen die ursprüngliche Basis-GGUF prüfen und separat konvertieren")
     i = u.add_parser("info", help="Manifest lesen")
     i.add_argument("ordner")
     r = u.add_parser("pruefen", help="Rundreise prüfen")
@@ -298,6 +299,7 @@ def main(argv: list[str] | None = None) -> int:
             beleg = konverter.konvertieren(a.quelle, a.ziel, name=a.name, lizenz=a.lizenz, repo=a.repo, revision=a.revision,
                                            pruefsummen=a.pruefsummen, schichten=schichten, pruefakte=not a.ohne_pruefakte,
                                            merker=a.merker, faeden=a.faeden, fortschritt=melden, quantisiert=a.quantisiert,
+                                           mtp_basis=a.mtp_basis,
                                            begleit_aus=a.begleit_aus, max_datei=a.max_datei)
             _drucken(beleg if a.json else {k: beleg[k] for k in ("name", "urteil", "bytes", "roh_bytes", "quote", "rundreise",
                                                                   "pruefakten", "zaehlung", "max_datei", "dauer_s", "beleg")}, a.json)

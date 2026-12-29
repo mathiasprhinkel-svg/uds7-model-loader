@@ -10,44 +10,44 @@
 > Gastbeitrag auf BuildForPeople (englisch, 24.12.2026) von Mathias P.R. Hinkel, Entwickler von UDiSCo: was verlustfreie Kompression von
 > Modellgewichten wirklich spart und wie man eine Kopie Byte für Byte prüft. Die Messwerte sind eigene Messungen von ThreadCore.
 
-![UDS7 Model Loader 0.5.0: Qwen4-35B-A3B Q4_K_M mit Ringpuffer 83,28 Token/s (Median aus 12 Läufen, RTX 5060 Ti), bis zu +78,1 % gegen Ollama (Qwen3.8-27B), rund 2.427 MiB RAM und 15.629 MiB VRAM](docs/titelbild.jpg)
+![UDS7 Model Loader 0.6.0: Qwen4-35B-A3B Q4_K_M mit Ringpuffer 82,72 Token/s (Median aus 2 Läufen, RTX 5060 Ti), bis zu +79,6 % gegen Ollama (Qwen3.8-27B), rund 2.462 MiB RAM und 15.464 MiB VRAM](docs/titelbild.jpg)
 
 # uds7-model-loader
 
-**Release 0.5.0** · [Vorherige Fassung 0.4.0](https://github.com/mathiasprhinkel-svg/uds7-model-loader/releases/tag/v0.4.0). Schnittstellen, Ablageformat und Befehle können sich bis 1.0 noch ändern.
+**Release 0.6.0** · [Vorherige Fassung 0.5.0](https://github.com/mathiasprhinkel-svg/uds7-model-loader/releases/tag/v0.5.0). Schnittstellen, Ablageformat und Befehle können sich bis 1.0 noch ändern.
 
 ## Geschwindigkeit
-Messkennung `797a3b03a5f38c03` · UDiSCo 1.46.6
+Messkennung `728eb2a5cde0e0d8` · UDiSCo 1.47.2
 
-### UDS7 und Ollama 0.40.25 · 26.12.2026 · eine Karte
+### UDS7 und Ollama 0.40.25 · 29.12.2026 · eine Karte
 
 | Modell | Weg | Token/s | RAM MiB | VRAM MiB |
 |---|---|---:|---:|---:|
-| **Qwen4-35B-A3B** | UDS7 | 98,42 / 99,89 | 23110 / 23110 | 15899 / 15899 |
-| Q4_K_M² | Ollama | 58,09 / 58,31 | 9877 / 9878 | 15454 / 15058 |
-| **Qwen4-35B-A3B** | UDS7 | 84,28 / 90,33 | 2426 / 2427 | 15629 / 15629 |
-| Q4_K_M² · Ring | Ollama | 58,40 / 58,81 | 9878 / 9878 | 15466 / 15058 |
-| **Qwen3.6-35B-A3B** | UDS7 | 107,01 / 106,98 | 2960 / 2962 | 15609 / 15609 |
-| UD-Q3_K_S³ | Ollama | 90,83 / 91,17 | 3089 / 3089 | 15402 / 15012 |
-| **Qwen3.8-27B** | UDS7 | 40,25 / 40,67 | 3973 / 3972 | 15875 / 15875 |
-| Q4_K_M¹ | Ollama | 22,75 / 22,83 | 5406 / 5405 | 15348 / 14950 |
-| **Qwen3.6-35B-A3B** | UDS7 | 28,90 / 29,37 | 56796 / 56784 | 15798 / 15805 |
-| BF16⁴ | Ollama | 23,40 / 23,27 | 54529 / 54529 | 14769 / 14382 |
+| **Qwen4-35B-A3B** | UDS7 | 95,28 / 98,86 | 23143 / 23144 | 15734 / 15732 |
+| Q4_K_M² | Ollama | 55,93 / 57,77 | 9878 / 9877 | 15289 / 14892 |
+| **Qwen4-35B-A3B** | UDS7 | 82,47 / 82,98 | 2459 / 2462 | 15464 / 15464 |
+| Q4_K_M² · Ring | Ollama | 57,68 / 57,52 | 9878 / 9878 | 15301 / 14894 |
+| **Qwen3.6-35B-A3B** | UDS7 | 105,76 / 105,81 | 2963 / 2962 | 15444 / 15442 |
+| UD-Q3_K_S³ | Ollama | 89,58 / 90,68 | 3089 / 3088 | 15237 / 14846 |
+| **Qwen3.8-27B** | UDS7 | 40,18 / 40,25 | 4009 / 4010 | 15708 / 15710 |
+| Q4_K_M¹ | Ollama | 22,37 / 22,64 | 5427 / 5406 | 15183 / 14786 |
+| **Qwen3.6-35B-A3B** | UDS7 | 29,13 / 29,15 | 56797 / 56808 | 15641 / 15641 |
+| BF16⁴ | Ollama | 23,25 / 23,06 | 54541 / 54530 | 14613 / 14219 |
 
 **Vorsprung je Reihenfolge** auf der RTX 5060 Ti 16 GB
 
-- Qwen4 Q4_K_M **+69,4 % / +71,3 %**
-- Qwen4 Q4_K_M mit Ringpuffer **+44,3 % / +53,6 %**
-- Qwen3.6 UD-Q3_K_S **+17,8 % / +17,3 %**
-- Qwen3.8 Q4_K_M **+77,0 % / +78,1 %**
-- Qwen3.6 BF16 **+23,5 % / +26,2 %**
+- Qwen4 Q4_K_M **+70,4 % / +71,1 %**
+- Qwen4 Q4_K_M mit Ringpuffer **+43,0 % / +44,3 %**
+- Qwen3.6 UD-Q3_K_S **+18,1 % / +16,7 %**
+- Qwen3.8 Q4_K_M **+79,6 % / +77,8 %**
+- Qwen3.6 BF16 **+25,3 % / +26,4 %**
 
-Die direkten Vergleiche auf Karte 0 (PCIe 5.0 ×8) liefen am 26.12.2026 mit dem Sprachpfad von 0.5.0.
+Die direkten Vergleiche auf Karte 0 (PCIe 5.0 ×8) liefen am 29.12.2026 mit dem Sprachpfad von 0.6.0.
 RAM und VRAM sind Spitzenwerte in MiB. Werte für zwei Karten stehen unter [Zwei Grafikkarten](#zwei-grafikkarten).
 
 **BF16 ohne MTP-Spekulation.** Nicht die Vorgabe, aber zum Vergleich gemessen: Qwen3.6-35B-A3B BF16 mit
-`--tempo ggml_mtp=aus` (beide ohne Spekulation) erreicht auf Karte 0 am 26.12.2026 in derselben Reihe
-24,59 / 24,46 Token/s gegen Ollama 23,19 / 23,26 Token/s, also 106,0 % / 105,2 % von Ollama. Der Vorsprung ohne Spekulation ist klein und hängt von der Messung ab: Mit 0.2.4
+`--tempo ggml_mtp=aus` (beide ohne Spekulation) erreicht auf Karte 0 am 29.12.2026 in derselben Reihe
+24,28 / 24,31 Token/s gegen Ollama 23,39 / 23,17 Token/s, also 103,8 % / 104,9 % von Ollama. Der Vorsprung ohne Spekulation ist klein und hängt von der Messung ab: Mit 0.2.4
 lag diese Variante am 14.12.2026 neben anderer Last hinten (98,0 % / 96,6 %). Am 12.12.2026 ohne Fremdlast lag sie mit 0.2.3 knapp
 vorn: Karte 0 22,74 / 22,07 gegen 22,50 / 21,88 Token/s.
 
@@ -63,10 +63,10 @@ Die Erzeugungszeit des Laders enthält den Rechenschritt für das erste Token de
 fallen beim Lader dadurch schlechter aus; die Tabelle [Mit Einlesen der Frage](#mit-einlesen-der-frage) grenzt beide Seiten gleich ab.
 Speicher je Weg und Reihenfolge: VRAM-Spitze = belegter Kartenspeicher insgesamt (mit dem, was vor dem Lauf schon belegt war), beim Lader über Laden und Antworten, bei Ollama während der Antworten; RAM-Spitze = höchster Arbeitssatz des
 Lader-Prozesses bzw. des `llama-server` von Ollama (Windows `peak_wset`).
-Lader 0.5.0 mit UDiSCo 1.46.6: Host `uds7_ggml` Fassung 19, Bibliothek `uds7_spec` (MTP-Spekulation) und llama.cpp b13146 mit dem
-Patchsatz dieses Repositorys. `uds7_spec` und `llama-common` wurden nach dieser Reihe wegen der zwei Entwurfslängen neu gebaut; Kontrollläufe
-mit dem endgültigen Bau lagen auf einer Karte in der Streuung (Qwen4 99,00 / 99,53, Qwen3.6 UD-Q3_K_S 105,56 / 106,26, Qwen3.8 40,58, BF16 29,24 Token/s).
-Alle 72 Antworten des Laders in dieser Reihe (12 Läufe zu je 6 Antworten) sind wortgleich mit denen von 0.4.0.
+Lader 0.6.0 mit UDiSCo 1.47.2: Host `uds7_ggml` Fassung 19, Bibliothek `uds7_spec` (MTP-Spekulation) und llama.cpp b13146 mit dem
+Patchsatz dieses Repositorys. Gemessen wurden genau die Bibliotheken, die dem Release beiliegen. 72 von 72 Antworten des Laders in dieser Reihe
+(12 Läufe zu je 6 Antworten) sind wortgleich mit denen von 0.5.0. Musste Ollama ein Modell erst kalt von der Platte lesen, wurde der Lauf mit
+vorgelesener Datei wiederholt; gezählt ist nur die Wiederholung.
 Einzelmessungen, keine Zusagen für andere Systeme; weitere Werte unter [Belegte Messwerte](#belegte-messwerte).
 
 ¹ Vorgabe gegen Vorgabe: UDS7 und Ollama rechnen beide mit MTP-Spekulation. Weg gegen Weg (beide ohne Spekulation, 63
@@ -76,9 +76,9 @@ Lauf ohne Spekulation; `--tempo ggml_mtp=aus` schaltet sie für bitgenaue Läufe
 
 ² Ollama `qwen4:35b-a3b` lief mit MTP, der Lader ebenso. Erstes Paar: Vorgaben des Laders. Zweites Paar (· Ring): mit
 `--tempo ggml_moe_cache=frei ggml_moe_quelle=ring` (siehe [Weniger Arbeitsspeicher für Qwen4](#weniger-arbeitsspeicher-für-qwen4));
-der Arbeitssatz sinkt von 23110 / 23110 auf 2426 / 2427 MiB, die Geschwindigkeit von 98,42 / 99,89 auf 84,28 / 90,33 Token/s.
-Beide Paare stammen aus derselben Reihe am 26.12.2026. Der Ringpuffer streut stärker als die Vorgabe, deshalb nennt das Titelbild alle Läufe
-dieses Tages mit 0.5.0 ohne Energiedrosselung: Ringpuffer über 12 Läufe Median 83,28 Token/s (81,82 bis 91,06), überall gleiche Antworten.
+der Arbeitssatz sinkt von 23143 / 23144 auf 2459 / 2462 MiB, die Geschwindigkeit von 95,28 / 98,86 auf 82,47 / 82,98 Token/s.
+Beide Paare stammen aus derselben Reihe am 29.12.2026. Das Titelbild nennt den Mittelwert
+beider Reihenfolgen: 82,72 Token/s.
 
 ³ Das Modell liegt ganz auf der Karte (nichts im Arbeitsspeicher); es trägt keine MTP-Schicht, beide rechnen ohne Spekulation.
 Gemessen mit dem GGUF-Kopf `ggml-kopf.uds7`, der seit 12.12.2026 im Release-Anhang liegt (SHA-256 `032726b8…0891d7`, bytegleich);
@@ -122,22 +122,22 @@ Modelle im UDS7-Format tragen den Zusatz `uds7` im Namen, etwa `qwen3.6-35b-a3b-
 
 Token/s auf der RTX 5060 Ti 16 GB, je Zelle zwei Läufe in beiden Reihenfolgen, Mittel aller 6 Antworten. Mehr ist besser.
 
-| Modell | Karten | UDS7 0.5.0 | Ollama 0.40.25 | llama.cpp, Automatik | llama.cpp, von Hand | ninfer |
+| Modell | Karten | UDS7 0.6.0 | Ollama 0.40.25 | llama.cpp, Automatik | llama.cpp, von Hand | ninfer |
 |---|---|---:|---:|---:|---:|---:|
-| Qwen4-35B-A3B Q4_K_M | eine | 98,42 / 99,89 | 58,09 / 58,31 | 70,05 / 70,01 | 78,71 / 78,38 | noch nicht gemessen |
-| Qwen3.6-35B-A3B UD-Q3_K_S | eine | 107,01 / 106,98 | 90,83 / 91,17 | 98,00 / 99,42 | 104,00 / 103,92 | noch nicht gemessen |
-| Qwen3.8-27B Q4_K_M | eine | 40,25 / 40,67 | 22,75 / 22,83 | 33,48 / 33,34 | 37,65 / 37,48 | noch nicht gemessen |
-| Qwen3.6-35B-A3B BF16 | eine | 28,90 / 29,37 | 23,40 / 23,27 | 23,85 / 24,03 | 25,05 / 25,03 | noch nicht gemessen |
-| Qwen4-35B-A3B Q4_K_M | zwei | 115,74 / 116,70 | 73,45 / 73,29 | 98,17 / 98,57 | nicht gemessen | noch nicht gemessen |
-| Qwen3.6-35B-A3B UD-Q3_K_S | zwei | 106,32 / 107,00 | 98,89 / 99,71 | 98,33 / 99,65 | nicht gemessen | noch nicht gemessen |
-| Qwen3.8-27B Q4_K_M | zwei | 51,11 / 52,23 | 50,56 / 51,48 | 51,35 / 51,32 | nicht gemessen | noch nicht gemessen |
-| Qwen3.6-35B-A3B BF16 | zwei | 29,26 / 29,49 | 24,95 / 24,94 | 25,18 / 25,42 | nicht gemessen | noch nicht gemessen |
+| Qwen4-35B-A3B Q4_K_M | eine | 95,28 / 98,86 | 55,93 / 57,77 | 70,05 / 70,01 | 78,71 / 78,38 | nicht messbar |
+| Qwen3.6-35B-A3B UD-Q3_K_S | eine | 105,76 / 105,81 | 89,58 / 90,68 | 98,00 / 99,42 | 104,00 / 103,92 | noch nicht gemessen |
+| Qwen3.8-27B Q4_K_M | eine | 40,18 / 40,25 | 22,37 / 22,64 | 33,48 / 33,34 | 37,65 / 37,48 | nicht messbar |
+| Qwen3.6-35B-A3B BF16 | eine | 29,13 / 29,15 | 23,25 / 23,06 | 23,85 / 24,03 | 25,05 / 25,03 | noch nicht gemessen |
+| Qwen4-35B-A3B Q4_K_M | zwei | 115,68 / 113,03 | 73,45 / 72,43 | 98,17 / 98,57 | nicht gemessen | nicht messbar |
+| Qwen3.6-35B-A3B UD-Q3_K_S | zwei | 105,74 / 105,88 | 98,83 / 99,02 | 98,33 / 99,65 | nicht gemessen | noch nicht gemessen |
+| Qwen3.8-27B Q4_K_M | zwei | 52,44 / 51,49 | 50,37 / 51,27 | 51,35 / 51,32 | nicht gemessen | nicht messbar |
+| Qwen3.6-35B-A3B BF16 | zwei | 28,94 / 29,04 | 24,77 / 24,81 | 25,18 / 25,42 | nicht gemessen | noch nicht gemessen |
 
 **Auf einer Karte war UDS7 bei allen vier Modellen am schnellsten**, auch gegen von Hand eingestelltes llama.cpp. Am kleinsten ist der Abstand
-bei UD-Q3_K_S mit rund 3 %. **Auf zwei Karten** lag UDS7 bei drei Modellen vorn, Qwen3.8 ist gegen llama.cpp ein Gleichstand.
+bei UD-Q3_K_S mit rund 2 %. **Auf zwei Karten** lag UDS7 bei drei Modellen vorn, Qwen3.8 ist gegen llama.cpp ein Gleichstand.
 
-- **UDiSCo-Fassung:** UDS7-Werte gemessen mit UDiSCo 1.46.6 am 26.12.2026; Neumessung mit der aktuellen Fassung folgt.
-- **Nicht dieselbe Sitzung:** UDS7 und Ollama wurden am 26.12.2026 gemessen (Werte wie oben), llama.cpp am 28.12.2026 auf demselben Rechner.
+- **UDiSCo-Fassung:** UDS7-Werte gemessen mit UDiSCo 1.47.2 am 29.12.2026.
+- **Nicht dieselbe Sitzung:** UDS7 und Ollama wurden am 29.12.2026 gemessen (Werte wie oben), llama.cpp am 28.12.2026 auf demselben Rechner.
 - **llama.cpp:** unveränderter `llama-server` b13146 mit derselben GGUF-Datei, denselben Fragen und Einstellungen (Temperatur 0, höchstens
   128 Token, Kontext 4096).
 - **Automatik:** llama.cpp verteilt das Modell selbst. Angegeben ist je Modell der schnellere Weg. Qwen4 war ohne MTP schneller (mit MTP
@@ -145,8 +145,10 @@ bei UD-Q3_K_S mit rund 3 %. **Auf zwei Karten** lag UDS7 bei drei Modellen vorn,
 - **Von Hand:** bei allen `--fit-target 256`, dazu Qwen4 mit MTP, 1 Token und `-t 14`, UD-Q3_K_S und BF16 mit `-t 14`, Qwen3.8 mit MTP und
   3 Token. Probiert wurden nur wenige Einstellungen; andere können schneller sein. Auf zwei Karten lief nur die Automatik.
 - **BF16:** Die GGUF-Datei enthält keinen MTP-Teil, llama.cpp und Ollama rechnen deshalb ohne Spekulation, UDS7 mit. Ohne MTP erreicht UDS7
-  24,59 / 24,46 Token/s: etwas mehr als llama.cpp mit Automatik, etwas weniger als von Hand eingestellt.
-- **ninfer:** noch nicht gemessen; es läuft nur unter Linux.
+  24,28 / 24,31 Token/s: etwas mehr als llama.cpp mit Automatik, etwas weniger als von Hand eingestellt.
+- **ninfer:** läuft nur unter Linux. Qwen4-35B-A3B und Qwen3.8-27B sind nicht messbar: ninfer verlangt das ganze Modell auf einer Karte
+  mit mehr als 16 GB. Laut seinem README laufen beide auf der RTX 5090, nur für Qwen3.6-35B-A3B und Qwen3.8-Flash-Next ist dort eine
+  Auslagerung der Experten auf die CPU genannt. Mehrere Rechenwerke beschreibt ninfer nur für zwei DGX Spark.
 - **Qualität:** Die drei Antworten je Modell waren bei UDS7, Ollama und llama.cpp gleichwertig, die Rechenaufgabe überall richtig. Das ist nur
   eine Stichprobe.
 
@@ -164,10 +166,11 @@ Werte aus den beiden Reihenfolgen gegen Ollama, Mittel aller 6 Antworten. Mehr i
 | 0.4.0 | 24.12.2026 | 95,27 / 93,29 | 105,93 / 105,13 | 40,55 / 40,61 | 27,90 / 28,36 |
 | 0.4.0 | 26.12.2026 | 100,41 / 99,66 | 106,95 / 107,12 | 40,61 / 40,63 | 29,54 / 29,25 |
 | 0.5.0 | 26.12.2026 | 98,42 / 99,89 | 107,01 / 106,98 | 40,25 / 40,67 | 28,90 / 29,37 |
-| **0.5.0 gegen 0.4.0** | 26.12.2026 | **−0,9 %** | **±0,0 %** | **−0,4 %** | **−0,9 %** |
+| 0.5.0 gegen 0.4.0 | 26.12.2026 | **−0,9 %** | **±0,0 %** | **−0,4 %** | **−0,9 %** |
+| 0.6.0 | 29.12.2026 | 95,28 / 98,86 | 105,76 / 105,81 | 40,18 / 40,25 | 29,13 / 29,15 |
+| **0.6.0 gegen 0.5.0** | 29.12.2026 | **−2,1 %** | **−1,1 %** | **−0,6 %** | **+0,0 %** |
 
-**Auf einer Karte ist 0.5.0 nicht schneller als 0.4.0.** Beide liefen am 26.12.2026 im Wechsel, die Unterschiede liegen in der Streuung.
-Neu schnell ist 0.5.0 mit zwei Karten, siehe [Zwei Grafikkarten](#zwei-grafikkarten).
+**Bei kurzen Fragen ist 0.6.0 nicht schneller als 0.5.0**, je nach Modell gleich schnell bis rund 2 % langsamer. Neu schnell sind lange Eingaben, siehe [Lange Eingaben](#lange-eingaben).
 
 Die Reihen entstanden an verschiedenen Tagen: 0.2.4 und 0.3.0 liefen neben anderer Last, 0.2.2 zählt das Ende-Token nicht mit.
 Kleine Unterschiede sagen deshalb wenig aus. Die Vergleiche gegen Ollama stehen unter [Geschwindigkeit](#geschwindigkeit) und
@@ -176,42 +179,40 @@ Kleine Unterschiede sagen deshalb wenig aus. Die Vergleiche gegen Ollama stehen 
 ## Mit Einlesen der Frage
 
 Token/s über die ganze Wartezeit, also erzeugte Token durch die Zeit für Einlesen und Schreiben. Gleiche Läufe wie in den übrigen Tabellen vom
-26.12.2026, kurze Fragen. Diese Abgrenzung ist auf beiden Seiten gleich.
+29.12.2026, kurze Fragen. Diese Abgrenzung ist auf beiden Seiten gleich.
 
 | Modell | Karten | UDS7 Token/s | Ollama Token/s | Vorsprung |
 |---|---|---:|---:|---:|
-| Qwen4-35B-A3B Q4_K_M | eine | 88,44 / 89,78 | 49,55 / 49,71 | +78,5 % / +80,6 % |
-| Qwen4-35B-A3B Q4_K_M mit Ringpuffer | eine | 65,72 / 69,72 | 49,66 / 49,89 | +32,3 % / +39,7 % |
-| Qwen3.6-35B-A3B UD-Q3_K_S | eine | 101,44 / 101,42 | 79,31 / 80,92 | +27,9 % / +25,3 % |
-| Qwen3.8-27B Q4_K_M | eine | 38,15 / 38,53 | 20,51 / 20,71 | +86,1 % / +86,0 % |
-| Qwen3.6-35B-A3B BF16 | eine | 25,52 / 25,80 | 20,60 / 20,61 | +23,8 % / +25,2 % |
-| Qwen3.6-35B-A3B BF16 ohne MTP | eine | 22,11 / 22,00 | 20,38 / 20,65 | +8,5 % / +6,6 % |
-| Qwen4-35B-A3B Q4_K_M | zwei | 106,42 / 107,37 | 62,60 / 63,73 | +70,0 % / +68,5 % |
-| Qwen3.6-35B-A3B UD-Q3_K_S | zwei | 100,00 / 101,26 | 85,48 / 88,19 | +17,0 % / +14,8 % |
-| Qwen3.8-27B Q4_K_M | zwei | 48,62 / 49,91 | 44,62 / 46,24 | +9,0 % / +7,9 % |
-| Qwen3.6-35B-A3B BF16 | zwei | 25,82 / 25,88 | 22,07 / 22,25 | +17,0 % / +16,3 % |
+| Qwen4-35B-A3B Q4_K_M | eine | 85,49 / 88,67 | 47,57 / 49,32 | +79,7 % / +79,8 % |
+| Qwen4-35B-A3B Q4_K_M mit Ringpuffer | eine | 63,72 / 64,46 | 48,73 / 49,19 | +30,8 % / +31,0 % |
+| Qwen3.6-35B-A3B UD-Q3_K_S | eine | 100,30 / 100,13 | 78,97 / 80,51 | +27,0 % / +24,4 % |
+| Qwen3.8-27B Q4_K_M | eine | 38,04 / 38,14 | 20,09 / 20,40 | +89,4 % / +86,9 % |
+| Qwen3.6-35B-A3B BF16 | eine | 25,68 / 25,61 | 20,38 / 20,32 | +26,0 % / +26,1 % |
+| Qwen3.6-35B-A3B BF16 ohne MTP | eine | 21,84 / 21,86 | 20,52 / 20,38 | +6,4 % / +7,3 % |
+| Qwen4-35B-A3B Q4_K_M | zwei | 106,46 / 103,95 | 63,44 / 63,75 | +67,8 % / +63,1 % |
+| Qwen3.6-35B-A3B UD-Q3_K_S | zwei | 99,88 / 100,16 | 85,68 / 88,25 | +16,6 % / +13,5 % |
+| Qwen3.8-27B Q4_K_M | zwei | 50,15 / 49,02 | 44,38 / 45,85 | +13,0 % / +6,9 % |
+| Qwen3.6-35B-A3B BF16 | zwei | 25,54 / 25,62 | 21,82 / 21,92 | +17,0 % / +16,8 % |
 
 Gemessen wurde Ollama hier jeweils direkt nach dem Lader.
 
 ## Zwei Grafikkarten
 
 Mit `--geraet cuda` verteilt der Lader ein Modell auf alle sichtbaren Karten. Beim ersten Start misst er kurz die besten Aufteilungen und merkt
-sich die Wahl. Gemessen am 26.12.2026 auf zwei RTX 5060 Ti 16 GB (PCIe 5.0 ×8 und PCIe 4.0 ×4), beide Reihenfolgen, Mittel aller 6 Antworten:
+sich die Wahl. Gemessen am 29.12.2026 auf zwei RTX 5060 Ti 16 GB (PCIe 5.0 ×8 und PCIe 4.0 ×4), beide Reihenfolgen, Mittel aller 6 Antworten:
 
 | Modell, zwei Karten | UDS7 Token/s | Ollama Token/s | Vorsprung | eine Karte, UDS7 |
 |---|---:|---:|---:|---:|
-| Qwen4-35B-A3B Q4_K_M | 115,74 / 116,70 | 73,45 / 73,29 | +57,6 % / +59,2 % | 98,42 / 99,89 |
-| Qwen3.6-35B-A3B UD-Q3_K_S | 106,32 / 107,00 | 98,89 / 99,71 | +7,5 % / +7,3 % | 107,01 / 106,98 |
-| Qwen3.8-27B Q4_K_M | 51,11 / 52,23 | 50,56 / 51,48 | +1,1 % / +1,5 % | 40,25 / 40,67 |
-| Qwen3.6-35B-A3B BF16 | 29,26 / 29,49 | 24,95 / 24,94 | +17,3 % / +18,3 % | 28,90 / 29,37 |
-
-Qwen3.8 lief mit dem endgültigen Bau dieser Fassung, die übrigen mit dem Bau vor den zwei Entwurfslängen, die sie nicht nutzen.
+| Qwen4-35B-A3B Q4_K_M | 115,68 / 113,03 | 73,45 / 72,43 | +57,5 % / +56,1 % | 95,28 / 98,86 |
+| Qwen3.6-35B-A3B UD-Q3_K_S | 105,74 / 105,88 | 98,83 / 99,02 | +7,0 % / +6,9 % | 105,76 / 105,81 |
+| Qwen3.8-27B Q4_K_M | 52,44 / 51,49 | 50,37 / 51,27 | +4,1 % / +0,4 % | 40,18 / 40,25 |
+| Qwen3.6-35B-A3B BF16 | 28,94 / 29,04 | 24,77 / 24,81 | +16,8 % / +17,1 % | 29,13 / 29,15 |
 
 Eine zweite Karte lohnt sich, wenn das Modell nicht ganz auf eine passt und kein Teil mehr auf der CPU bleibt: Qwen4 und Qwen3.8.
 Qwen3.6 UD-Q3_K_S passt schon auf eine Karte, BF16 passt auch auf zwei nicht. Beide gewinnen fast nichts.
 
 **Qwen3.8 auf zwei Karten liegt nur knapp vor Ollama, und nicht bei jeder Frage.** In der Tabelle oben stehen zwei Schreibfragen und eine
-Rechenaufgabe: Beim Code war der Lader gut 22 % schneller, bei der Erklärfrage 5 bis 6 % langsamer. Ein größerer Satz mit 40 Fragen, je zweimal, ergibt:
+Rechenaufgabe: In der Reihe vom 26.12.2026 (0.5.0) war der Lader beim Code gut 22 % schneller, bei der Erklärfrage 5 bis 6 % langsamer. Ein größerer Satz mit 40 Fragen, je zweimal, ergibt:
 
 | Qwen3.8-27B, zwei Karten, Token/s | UDS7 0.5.0 | UDS7 mit festen 3 Token | Ollama 0.40.25 |
 |---|---:|---:|---:|
@@ -229,8 +230,42 @@ Weitere Messung mit Qwen4-35B-A3B Q4_K_M, je drei Läufe im Wechsel:
 | Prompt mit 3.429 Token, s | 4,84 / 4,46 / 4,47 | 1,03 / 1,03 / 1,03 | **4,3× schneller** |
 | Laden, s | 13,6 / 13,2 / 13,1 | 14,7 / 14,4 / 14,4 | **9,3 % länger** |
 
-Der allererste Start mit zwei Karten brauchte wegen der Probemessungen einmalig 73,6 s. Drei oder ungleiche Karten und Linux mit mehreren Karten
+Der allererste Start mit zwei Karten dauert wegen der Probemessungen einmalig länger: 67 s mit Qwen4-35B-A3B, 179 s mit BF16 (29.12.2026). Drei oder ungleiche Karten
 sind **UNVERIFIED**.
+
+## Lange Eingaben
+
+Ab 32k Kontext rechnet der Lader lange Eingaben für Qwen4-35B-A3B Q4_K_M Schicht für Schicht auf der Karte. Bis 128k stellt er das selbst ein.
+Gemessen am 29.12.2026 auf der RTX 5060 Ti 16 GB unter Windows. In allen Läufen fand das Modell alle drei versteckten Angaben im Text.
+
+| Kontext | Karten | Einlesen UDS7 | Antwort UDS7, Token/s | Einlesen llama.cpp | Antwort llama.cpp, Token/s |
+|---|---|---:|---:|---:|---:|
+| 32k | eine | 6,96 s | 77 bis 81 | – | – |
+| 64k | eine | 14,22 s | 75 bis 79 | – | – |
+| 128k | eine | 51,4 bis 52,3 s | 65,4 bis 68,5 | 54,8 s | 61,8 |
+| 384k | zwei | 135,3 / 137,4 s | 20,87 / 20,86 | 137,9 / 138,0 s | 19,98 / 19,98 |
+
+- **llama.cpp** b13146 war von Hand eingestellt. Bei 128k stehen die jeweils besten Werte aus allen probierten Einstellungen.
+- **Bei 384k ist der Vorsprung klein:** 0,3 bis 2 % beim Einlesen, rund 4 % bei der Antwort. In einem anderen Rechnerzustand brauchte UDS7 am selben
+  Tag 147,7 s; die Ursache ist offen.
+- **Gegen 0.5.0:** Bei 128k auf einer Karte dauerte das Einlesen dort 1679 s.
+- **Preis:** Bei 32k und 64k Kontext beantwortet der Lader kurze Fragen langsamer als ohne diesen Weg (bei 32k 78,6 bis 80,7 statt 88,2 bis
+  93,5 Token/s). `--tempo ggml_schicht_ab=0` schaltet ihn ab.
+- **Über 128k** bis 400.128 Token speichert der Lader den Kontext in q4_0 und rechnet ohne Vorausraten.
+
+## Nativer Server
+
+`uds7ml-server` ist ein fertiges Programm für Windows und Linux ohne Python. Es lädt ein UDS7-Modell und beantwortet Anfragen über eine
+OpenAI-artige Schnittstelle, nur auf dem eigenen Rechner (`127.0.0.1`, ohne Anmeldung). Zwei Anfragen können sich einen Kontextspeicher teilen:
+
+| Zwei Anfragen zugleich, je rund 28.640 Token, zwei Karten | Dauer |
+|---|---:|
+| UDS7 ML Server 0.6.0, Windows | 20,43 / 20,43 s |
+| UDS7 ML Server 0.6.0, Linux in WSL | 20,46 / 20,52 s |
+| llama.cpp b13146, Windows | 20,76 / 21,10 s |
+
+Alle Antworten enthielten die gesuchten Angaben. Start, Schalter und Grenzen stehen in [docs/SERVER.md](docs/SERVER.md). Die Archive
+`uds7ml-server-0.6.0-…` hängen am Release, der Quelltext des Servers gehört nicht zu diesem Repository.
 
 ## Weniger Arbeitsspeicher für Qwen4
 
@@ -252,7 +287,7 @@ jeweils in drei Läufen: automatisch 76,73–82,88 Token/s, explizit 78,61–82,
 Release-Kandidat 0.2.5rc1 77,99–81,26 Token/s, Arbeitssatz jeweils 2413–2414 MiB. Am 24.12.2026
 lief der Ringpuffer direkt gegen Ollama (siehe [Tabelle](#geschwindigkeit)): 88,25 / 87,26 gegen
 56,66 / 55,65 Token/s bei einem Arbeitssatz von 2425 / 2425 MiB gegen 9877 / 9878 MiB,
-am 26.12.2026 mit 0.5.0 84,28 / 90,33 gegen 58,40 / 58,81 Token/s.
+am 26.12.2026 mit 0.5.0 84,28 / 90,33 gegen 58,40 / 58,81 Token/s, am 29.12.2026 mit 0.6.0 82,47 / 82,98 gegen 57,68 / 57,52 Token/s.
 Ohne Ringpuffer ist der Lader schneller (95,27 / 93,29 Token/s), braucht aber 23107 / 23107 MiB.
 Beim Vergleich der Reihe vom 15.12.2026 mit der Vorversion stimmten vier von sechs Texten überein.
 
@@ -341,7 +376,7 @@ Zählung; `uds7modell medien-info --bauarten` listet die Familien.
   `udisco_uds7.dll` (Windows) bzw. `libudisco_uds7.so` (Linux). UDS7 wird ausschließlich über diese Bibliothek gelesen und
   geschrieben; dieses Repository enthält keine UDiSCo-Quellen und keinen eigenen UDS7-Leser.
   **Mindestfassung: UDiSCo-Werkzeug 1.29.0** (UDS7 mit dem Profil Lesezeit und Exponentenfenster). Geprüft mit der
-  Fassung **1.46.6** (siehe [docs/STATUS-UND-RELEASES.md](docs/STATUS-UND-RELEASES.md)).
+  Fassung **1.47.2** (siehe [docs/STATUS-UND-RELEASES.md](docs/STATUS-UND-RELEASES.md)).
   Gesucht wird die Bibliothek in dieser Reihenfolge: `--bibliothek PFAD` bzw. Umgebung `UDISCO_LIB`, dann die Orte des
   Werkzeug-Setups (Windows `%LOCALAPPDATA%\udisco\uds7`, `%ProgramFiles%\UDiSCo\uds7`; Linux `~/udisco-uds7`,
   `~/.local/share/udisco/uds7`, `/opt/udisco/uds7`) und jeder Ordner im `PATH` mit `udisco-uds7`.
@@ -354,17 +389,18 @@ Zählung; `uds7modell medien-info --bauarten` listet die Familien.
     für NVIDIA-Karten außerdem die CUDA-Laufzeit. Sie liegt nicht bei: `cudart-llama-bin-win-cuda-13.5-x64.zip` aus dem
     [llama.cpp-Release b13146](https://github.com/ggml-org/llama.cpp/releases/tag/b13146) in denselben Ordner entpacken.
   - **Linux:** das Systempaket `libgomp1` und **glibc ab 2.38** (Ausgabe von `ldd --version`) mit libstdc++ ab GCC 13.2; auf älteren Systemen selbst bauen.
-    Das Archiv heißt `…-linux-x86_64-cpu` und rechnet **nur auf der CPU**, ein Kartenweg ist nicht enthalten.
+    Seit 0.6.0 enthält das Archiv `…-linux-x86_64` auch den Weg für NVIDIA-Karten. Er braucht die CUDA-13-Laufzeit (`libcudart.so.13`,
+    `libcublas.so.13`, `libcublasLt.so.13`) im Suchpfad; sie liegt nicht bei. Ohne sie rechnet die CPU.
 
   Die CUDA-Bibliothek enthält Code für GeForce RTX 20, 30, 40 und 50. **Gemessen ist nur RTX 50**, die übrigen Reihen sind ungetestet.
   Ohne `uds7_spec` warnt der Lader und erreicht die Tempowerte von Qwen4, Qwen3.8 und
   Qwen3.6 BF16 (mit MTP) nicht. Bau in
   [nativ_ggml/README.md](nativ_ggml/README.md) für alle, die selbst bauen. Gemessen unter Windows mit einer NVIDIA-Karte und CUDA; die CPU ist mit einem
-  kleinen Modell geprüft (Ordner von llama.cpp ohne Karten-Backend); Vulkan auf einer Karte und Linux sind nicht ausgeführt
-  (UNVERIFIED).
+  kleinen Modell geprüft (Ordner von llama.cpp ohne Karten-Backend); Vulkan ist nicht ausgeführt (UNVERIFIED).
+  Linux lief nur in WSL, siehe [Grenzen](#grenzen-dieser-fassung).
 
 Die Kartenwege des eigenen Python-Rechenwegs (`--tempo kartenweg=cuda`, `experten_rechnen`, `dicht_rechnen`, `dicht_als`,
-`experten_tabelle`) brauchen zusätzlich die Kartenbibliothek `udisco_karte`. Sie ist im veröffentlichten Werkzeug 1.46.6 **nicht**
+`experten_tabelle`) brauchen zusätzlich die Kartenbibliothek `udisco_karte`. Sie ist im veröffentlichten Werkzeug 1.47.2 **nicht**
 enthalten; ohne sie melden diese Wege den Grund und der Rest arbeitet auf der CPU bzw. über den Rechenweg ggml.
 
 ## Installation
@@ -421,6 +457,8 @@ Seiten.
 
 | Messung | Ergebnis |
 |---|---|
+| 0.6.0: Rechenweg ggml mit den Vorgaben, A/B gegen Ollama 0.40.25 in beiden Reihenfolgen auf Karte 0 am 29.12.2026, Energiedrosselung auf beiden Seiten aus | Qwen4-35B-A3B Q4_K_M 95,28 / 98,86 gegen 55,93 / 57,77 Token/s; Qwen4-35B-A3B Q4_K_M mit Ringpuffer 82,47 / 82,98 gegen 57,68 / 57,52 Token/s; Qwen3.6-35B-A3B UD-Q3_K_S 105,76 / 105,81 gegen 89,58 / 90,68 Token/s; Qwen3.8-27B Q4_K_M 40,18 / 40,25 gegen 22,37 / 22,64 Token/s; Qwen3.6-35B-A3B BF16 29,13 / 29,15 gegen 23,25 / 23,06 Token/s |
+| 0.6.0: dasselbe auf zwei Karten (`--geraet cuda`) | Qwen4-35B-A3B Q4_K_M 115,68 / 113,03 gegen 73,45 / 72,43 Token/s; Qwen3.6-35B-A3B UD-Q3_K_S 105,74 / 105,88 gegen 98,83 / 99,02 Token/s; Qwen3.8-27B Q4_K_M 52,44 / 51,49 gegen 50,37 / 51,27 Token/s; Qwen3.6-35B-A3B BF16 28,94 / 29,04 gegen 24,77 / 24,81 Token/s |
 | 0.5.0: Rechenweg ggml mit den Vorgaben, A/B gegen Ollama 0.40.25 in beiden Reihenfolgen auf Karte 0 am 26.12.2026, Energiedrosselung auf beiden Seiten aus | Qwen4-35B-A3B Q4_K_M 98,42 / 99,89 gegen 58,09 / 58,31 Token/s; Qwen4-35B-A3B Q4_K_M mit Ringpuffer 84,28 / 90,33 gegen 58,40 / 58,81 Token/s; Qwen3.6-35B-A3B UD-Q3_K_S 107,01 / 106,98 gegen 90,83 / 91,17 Token/s; Qwen3.8-27B Q4_K_M 40,25 / 40,67 gegen 22,75 / 22,83 Token/s; Qwen3.6-35B-A3B BF16 28,90 / 29,37 gegen 23,40 / 23,27 Token/s; Qwen3.6-35B-A3B BF16 ohne MTP 24,59 / 24,46 gegen 23,19 / 23,26 Token/s |
 | 0.5.0: dasselbe auf zwei Karten (`--geraet cuda`) | Qwen4-35B-A3B Q4_K_M 115,74 / 116,70 gegen 73,45 / 73,29 Token/s; Qwen3.6-35B-A3B UD-Q3_K_S 106,32 / 107,00 gegen 98,89 / 99,71 Token/s; Qwen3.8-27B Q4_K_M 51,11 / 52,23 gegen 50,56 / 51,48 Token/s; Qwen3.6-35B-A3B BF16 29,26 / 29,49 gegen 24,95 / 24,94 Token/s |
 | 0.4.0: Rechenweg ggml mit den Vorgaben (Host Fassung 19 mit `uds7_spec`), A/B gegen Ollama 0.40.25 in beiden Reihenfolgen auf Karte 0 am 24.12.2026, die andere Karte war frei, Ende-Token beidseitig gezählt | Qwen4-35B-A3B Q4_K_M 95,27 gegen 46,47 und 93,29 gegen 56,49 Token/s, mit Ringpuffer 88,25 gegen 56,66 und 87,26 gegen 55,65; Qwen3.6-35B-A3B UD-Q3_K_S 105,93 gegen 88,99 und 105,13 gegen 89,50; Qwen3.8-27B Q4_K_M 40,55 gegen 22,39 und 40,61 gegen 22,49; Qwen3.6-35B-A3B BF16 27,90 gegen 22,74 und 28,36 gegen 22,54 |
@@ -454,9 +492,10 @@ Seiten.
   nativ über den Rechenweg ggml; ihre Experten liegen auf 16 GB großteils im Arbeitsspeicher, der Vorsprung vor Ollama kommt dort
   aus der MTP-Spekulation (ohne Spekulation nur knapp vorn, siehe oben).
 - **Linux:** Host aus dem Quellpaket unter Ubuntu in WSL gebaut. Die Tests ohne PyTorch
-  ergaben 167 bestandene und 8 übersprungene Fälle. Modellbetrieb mit llama.cpp unter Linux bleibt **UNVERIFIED**.
-  Das fertige Linux-Archiv von 0.5.0 rechnet nur auf der CPU: alle Bibliotheken laden, gerechnet wurde mit 3 der 14 CPU-Varianten.
-  Das Vorausraten (`uds7_spec`, `llama-common`) und mehrere Karten sind unter Linux nicht gelaufen.
+  ergaben 167 bestandene und 8 übersprungene Fälle (frühere Fassung).
+  Die Linux-Bibliotheken von 0.6.0 liefen in WSL mit dem nativen Server auf einer und zwei Karten, auch mit Vorausraten: alle Angaben
+  im Text gefunden, zwei gleichzeitige Anfragen so schnell wie unter Windows. Nach langen Eingaben antwortete er langsamer (rund 43 statt
+  67 Token/s). Ein eigenes Linux-System und der Python-Lader mit Karte unter Linux sind **UNVERIFIED**.
 - Der Rechenweg ggml ist mit **CUDA** unter Windows gemessen; die CPU nur mit einem kleinen Modell geprüft; **Vulkan** auf einer Karte
   ist nicht ausgeführt.
 - Bauarten des eigenen Python-Rechenwegs nur **Qwen3.5/3.6-MoE** und **dichtes Qwen3.5/3.8**; **Qwen4** (`qwen4exp`) rechnet nur
@@ -468,7 +507,7 @@ Seiten.
   aus der Datei die Q4_K-Gewichte für die CPU umpackt, beim Laden aus UDS7 nicht.
 - Die Expertenablage einer Schicht wird nicht auf mehrere Dateien geteilt; ist sie größer als `--max-datei`, lehnt der Konverter
   vor dem Schreiben ab.
-- Die Kartenbibliothek `udisco_karte` fehlt im veröffentlichten UDiSCo-Werkzeug 1.46.6 (siehe oben).
+- Die Kartenbibliothek `udisco_karte` fehlt im veröffentlichten UDiSCo-Werkzeug 1.47.2 (siehe oben).
 - Seit 0.2.2 ist der Rechenweg ggml die Vorgabe, wenn Host, llama.cpp und der GGUF-Kopf gefunden werden (sonst der eigene Python-Rechenweg mit Grund); dichte Modelle teilen ihre Schichten auf Karte und Arbeitsspeicher, wenn die Karte nicht reicht. Modelle mit MTP- bzw. nextn-Schicht rechnen auf einer Karte mit Spekulation, dichte seit 0.2.2, MoE seit 0.2.3 (Entwurfslänge 3, Qwen4 1).
 - Tensoren im Arbeitsspeicher (Experten, `per_layer_token_embd`) kopiert der Rechenweg ggml beim Laden, wenn danach 16 GB frei
   bleiben (`--tempo ggml_abbild_reserve_gb`); sonst bildet er sie aus der Datei ab und liest sie vorher einmal (`ggml_abbild`:
@@ -482,6 +521,9 @@ Seiten.
 - **Energiedrosselung unter Windows 11:** Der Lader schaltet sie für den eigenen Prozess ab. Mit `--tempo drosselung=an` oder
   `UDS7MODELL_DROSSELUNG=an` bleibt sie erhalten, etwa im Akkubetrieb; ein verborgen gestarteter Lader kann dann langsamer sein.
 - **Wechselnder Wortlaut:** Bei langen Prompts kann derselbe Aufruf unterschiedlich antworten, auch mit 0.4.0 auf einer Karte; die Ursache ist offen.
+- **Wiederholte Kartenwahl im selben Prozess:** Wer Qwen3.6-35B-A3B BF16 in einem laufenden Python-Prozess ein zweites Mal mit `ggml_karten=neu`
+  wählen lässt, kann einen Abbruch mit `out of memory` bekommen (in zwei von zwei Versuchen, 29.12.2026). In einem frischen Prozess trat
+  das nicht auf. Die Ursache ist offen.
 - **Qwen3.8-27B auf zwei Karten antwortet zum Teil anders als mit festen 3 Token:** 15 von 40 Antworten hatten einen anderen Wortlaut, bei
   Wiederholung aber immer denselben. Sprachfehler fanden sich darin keine.
 - Die MTP-Spekulation im Rechenweg ggml (`uds7_spec`, Vorgabe für Modelle mit MTP- bzw. nextn-Schicht auf einer Karte) ist schneller,
@@ -497,6 +539,7 @@ Stand, offene Punkte und Testergebnisse: [docs/STATUS-UND-RELEASES.md](docs/STAT
 | Aufbau: Konverter, Format, Lader, Pager, Rechenweg ggml | [docs/ARCHITEKTUR.md](docs/ARCHITEKTUR.md) |
 | Ablageformat `uds7modell/2` (liest `/1`) | [docs/FORMAT.md](docs/FORMAT.md) |
 | Befehle, Python-API, Optionen, Zähler | [docs/FUNKTIONEN.md](docs/FUNKTIONEN.md) |
+| Nativer Server: Start, Schalter, Grenzen | [docs/SERVER.md](docs/SERVER.md) |
 | Installation und Tests unter Windows und Linux | [docs/BAU-UND-PRUEFUNG.md](docs/BAU-UND-PRUEFUNG.md) |
 | llama.cpp-Patches, Bau von llama.cpp und Host | [nativ_ggml/README.md](nativ_ggml/README.md) |
 | Stand und Fassungen | [docs/STATUS-UND-RELEASES.md](docs/STATUS-UND-RELEASES.md) |

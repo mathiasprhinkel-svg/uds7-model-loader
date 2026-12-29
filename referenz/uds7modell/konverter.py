@@ -553,7 +553,8 @@ def konvertieren(quelle_pfad: Path | str, ziel: Path | str, *, name: str | None 
                  repo: str | None = None, revision: str | None = None, pruefsummen: Path | str | None = None,
                  schichten: Sequence[int] | None = None, pruefakte: bool = True, merker: Path | str | None = None,
                  faeden: int | None = None, fortschritt: Callable[[dict[str, Any]], None] | None = None, quantisiert: bool = False,
-                 begleit_aus: Path | str | None = None, max_datei: int | None = None) -> dict[str, Any]:
+                 begleit_aus: Path | str | None = None, max_datei: int | None = None,
+                 mtp_basis: Path | str | None = None) -> dict[str, Any]:
     """BF16-Quelle -> UDS7-Modell in `ziel` (Ordner; vorhandene Archive: Fehler). `schichten`: nur diese Schichten (Ausschnitt zur
     Probe ohne Einbettung und Kopf; das Manifest trägt `teil`, der Lader lehnt ab). `faeden`: Fäden der nativen Packer
     (Umgebung UDISCO_UDS7_FAEDEN für die Dauer des Aufrufs; None = Vorgabe der Bibliothek). Rückgabe: der Beleg (auch in
@@ -567,7 +568,7 @@ def konvertieren(quelle_pfad: Path | str, ziel: Path | str, *, name: str | None 
     try:
         return _konvertieren(quelle_pfad, ziel, name=name, lizenz=lizenz, repo=repo, revision=revision, pruefsummen=pruefsummen,
                              schichten=schichten, pruefakte=pruefakte, merker=merker, fortschritt=fortschritt, quantisiert=quantisiert,
-                             begleit_aus=begleit_aus, max_datei=max_datei)
+                             begleit_aus=begleit_aus, max_datei=max_datei, mtp_basis=mtp_basis)
     finally:
         if faeden:
             if vorher is None:
@@ -579,10 +580,17 @@ def konvertieren(quelle_pfad: Path | str, ziel: Path | str, *, name: str | None 
 def _konvertieren(quelle_pfad: Path | str, ziel: Path | str, *, name: str | None, lizenz: str | None, repo: str | None,
                   revision: str | None, pruefsummen: Path | str | None, schichten: Sequence[int] | None, pruefakte: bool,
                   merker: Path | str | None, fortschritt: Callable[[dict[str, Any]], None] | None, quantisiert: bool = False,
-                  begleit_aus: Path | str | None = None, max_datei: int = A.MAX_DATEI_VORGABE) -> dict[str, Any]:
+                  begleit_aus: Path | str | None = None, max_datei: int = A.MAX_DATEI_VORGABE,
+                  mtp_basis: Path | str | None = None) -> dict[str, Any]:
     t0 = time.perf_counter()
     nativ.bibliothek()
-    quelle = oeffnen(quelle_pfad, quantisiert=quantisiert)
+    if mtp_basis is not None:
+        from uds7modell.quellen import GgufQuelle
+        if schichten is not None or begleit_aus is not None:
+            raise Uds7ModellFehler("MTP: nur vollständiger Zusatz ohne Begleitersatz")
+        quelle = GgufQuelle(quelle_pfad, quantisiert=quantisiert, mtp_basis=mtp_basis)
+    else:
+        quelle = oeffnen(quelle_pfad, quantisiert=quantisiert)
     try:
         return _aus_quelle(quelle, Path(ziel), t0=t0, name=name, lizenz=lizenz, repo=repo, revision=revision, pruefsummen=pruefsummen,
                            schichten=schichten, pruefakte=pruefakte, merker=merker, fortschritt=fortschritt, begleit_aus=begleit_aus,

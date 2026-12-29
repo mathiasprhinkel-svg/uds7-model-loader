@@ -24,6 +24,83 @@ def moe(gb, n=40):
 MICRO05 = [karte(0, 15.5, 896), karte(1, 11.5, 912), karte(2, 7.5, 448)]
 
 
+@pytest.mark.parametrize("paar, frei, erwartet", [(125, 0, {1, 2}), (117, 0, {0}), (125, None, {0})])
+def test_freihalten_vor_kartenzahl(paar, frei, erwartet):
+    wege = K.kandidaten(MICRO05, *moe(22), reserve=G, profil="efficient", freihalten=frei)
+
+    def messen(k):
+        return [{frozenset({0}): 120, frozenset({1, 2}): paar}.get(frozenset(k["karten"]), 70)] * 3
+
+    assert set(K.waehlen(wege, messen, profil="efficient", min_tps=117.41)["gewaehlt"]["karten"]) == erwartet
+
+
+def test_vier_karten_behalten_paare_ohne_wunschkarte():
+    wege = K.kandidaten([*MICRO05, karte(3, 10, 300)], *moe(22), reserve=G, profil="efficient", freihalten=0)
+    assert len(wege) <= 7
+    assert all(any(set(k["karten"]) == paar for k in wege) for paar in ({1, 2}, {1, 3}, {2, 3}))
+
+
+def test_kontextstufen_respektieren_grenzen():
+    tempo = {"ggml_ctx": 8192, "ggml_ctx_max": 400128}
+    assert K.kontextstufen(tempo, 50000) == [50000, 32768, 16384, 8192]
+    with pytest.raises(Uds7ModellFehler):
+        K.kontextstufen(tempo, 4096)
+    with pytest.raises(Uds7ModellFehler):
+        K.profilwerte(tempo)
+    for wert in (True, 1, 20000.5, 2**31):
+        with pytest.raises(Uds7ModellFehler):
+            K.kontextstufen({**tempo, "ggml_ctx_max": wert})
+
+
+def test_kontextwege_kurzprobe_und_rueckfall():
+    def rechnen(t):
+        return K.kandidaten(MICRO05, *moe(22), reserve=G, profil="capacity")
+
+    wege = K.kontextwege({"ggml_ctx": 4096, "ggml_ctx_max": 500000}, 400128, rechnen)
+    assert 1 < len(wege) <= 7
+    assert wege[0]["kontext"] == 400128 and wege[-1]["kontext"] == 4096
+
+    def probe(k):
+        if k["kontext"] > 131072:
+            raise Uds7ModellFehler("Kontext passt nicht")
+        return [100] * 3
+
+    assert K.waehlen(wege, probe, profil="capacity")["gewaehlt"]["kontext"] == 131072
+
+
+def test_profile_auf_drei_karten():
+    wege = K.kandidaten(MICRO05, *moe(22), reserve=G, profil="efficient")
+    assert len({tuple(sorted(k["karten"])) for k in wege}) == len(wege) == 7
+    for k in wege:
+        k["wunsch_frei"] = 0 not in k["karten"]
+
+    def messen(k):
+        return [{1: 90, 2: 118 if k["wunsch_frei"] else 130, 3: 132}[len(k["karten"])]] * 3
+
+    def wahl(profil, ziel=None):
+        return K.waehlen(wege, messen, profil=profil, min_tps=ziel)["gewaehlt"]
+
+    assert set(wahl("efficient", 117.41)["karten"]) == {1, 2}
+    assert 0 in wahl("efficient", 119)["karten"]
+    assert len(wahl("performance")["karten"]) == 3
+    assert len(wahl("balanced")["karten"]) == 2
+    assert len(K.waehlen(wege, lambda k: [200 - len(k["karten"])] * 3, profil="capacity")["gewaehlt"]["karten"]) == 3
+    with pytest.raises(Uds7ModellFehler, match="Mindesttempo"):
+        wahl("efficient", 133)
+
+
+@pytest.mark.parametrize("ziel", [None, -1, 0, True, "nan", "inf", "abc"])
+def test_efficient_ziel_fehler(ziel):
+    with pytest.raises(Uds7ModellFehler, match="ggml_min_tps"):
+        K.profilwerte({"ggml_profil": "efficient", "ggml_min_tps": ziel})
+
+
+@pytest.mark.parametrize("werte", [[130, 130], [130, 100, 130], [130, float("nan"), 130], [130, 130, float("inf")]])
+def test_efficient_verwirft_schwache_oder_unvollstaendige_proben(werte):
+    with pytest.raises(Uds7ModellFehler):
+        K.waehlen([{"karten": [0], "grund": "Probe"}], lambda _: werte, profil="efficient", min_tps=117.41)
+
+
 def pruefe_passt(k, karten, dicht, exps, aus, reserve):
     lasten = [d + e for d, e in zip(dicht, exps, strict=True)] + [aus]
     frei = {x["nr"]: x["frei"] for x in karten}
@@ -156,3 +233,34 @@ def test_andere_reihenfolge_wenn_die_schnellste_zuerst_nicht_passt():
     assert ganz["karten"] == [1, 0] and ganz["schichten"] == [2, 1] and "Reihenfolge" in ganz["grund"]
     gleich = K.kandidaten(karten, [30, 30], [0, 0], 50, reserve=0)          # passt mit der schnellsten vorn: bleibt so
     assert next(k for k in gleich if k["art"] == "ganz")["karten"] == [0, 1]
+
+
+@pytest.mark.parametrize("scheitert", [False, True])
+def test_probe_misst_volle_laenge_trotz_antwortende(scheitert):
+    """Befund 29.12.2026: ein Antwortende nach drei Schritten ließ die Probe schwanken und den langsameren Weg gewinnen."""
+    from types import SimpleNamespace
+
+    from uds7modell import ggml
+
+    class Modell:
+        tempo = {"n_ctx": 4096}
+        tok = SimpleNamespace(kodieren=lambda _: list(range(50)))
+        ende = {7}
+        laengen: list[int] = []
+
+        def erzeugen(self, ids, *, optionen):
+            if scheitert:
+                raise Uds7ModellFehler("Karte weg")
+            n = 3 if self.ende else optionen["num_predict"]
+            self.laengen.append(n)
+            return {"ids": [1] * n, "erzeugen_s": n / 50}
+
+    gm = Modell()
+    if scheitert:
+        with pytest.raises(Uds7ModellFehler):
+            ggml._probe(gm)
+    else:
+        werte, token = ggml._probe(gm)
+        assert len(werte) == ggml.KARTEN_PROBEN and len(token) == ggml.KARTEN_PROBE_TOKEN
+        assert set(gm.laengen) == {ggml.KARTEN_PROBE_TOKEN}
+    assert gm.ende == {7}                                     # danach gilt das Antwortende wieder

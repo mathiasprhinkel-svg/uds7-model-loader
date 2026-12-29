@@ -17,6 +17,8 @@
 #include <cstring>
 #include <exception>
 #include <mutex>
+#include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <vector>
 #ifdef _WIN32
@@ -81,6 +83,10 @@ struct Spek {
     std::vector<int32_t> entwurf;   // Entwurfslänge je Prüfschritt des letzten Laufs
     int breite = 0;                 // > 0: jeder Prüfstapel hat genau so viele Zeilen (fehlende Entwürfe als Füllzeilen)
     bool bezug = false;             // true: Bezugslauf R_W -- keine Entwürfe, nur Zeile 0 zählt (Füllzeilen wie verworfen)
+    int schicht_ab = 0, gruppe = 0, reserve = 0;
+    bool behalten = false;
+    int schicht_rc = 1;   // 1 regular, 0 layered, negative fallback
+    int fenster = 0;                // > 0: MTP sieht nur die letzten fenster Token des Prompts
     int promptweg = 0;              // > 0: Prompts mit 2 bis promptweg-1 Token ohne Expertencache (u7s_promptweg_setzen)
 };
 
@@ -95,6 +101,18 @@ static moe_bypass_fn moe_bypass_suchen() {
 #endif
 }
 
+// llama_schicht_prefill (Patch llama-b13146-schicht) ebenso zur Laufzeit suchen: ohne Patch gewohnter Weg
+using schicht_fn = int32_t (*)(llama_context *, const llama_token *, int32_t, int32_t, int32_t, bool);
+static schicht_fn schicht_suchen() {
+#ifdef _WIN32
+    HMODULE m = GetModuleHandleA("llama.dll");
+    return m ? reinterpret_cast<schicht_fn>(reinterpret_cast<void *>(GetProcAddress(m, "llama_schicht_prefill"))) : nullptr;
+#else
+    return reinterpret_cast<schicht_fn>(dlsym(RTLD_DEFAULT, "llama_schicht_prefill"));
+#endif
+}
+
+// PROBE: Werte aus der Umgebung, bis sie als Tempo-Schlüssel kommen
 static int argmax(const float * z, int n) {
     int best = 0;
     float bw = z[0];
@@ -133,7 +151,14 @@ U7S_EXPORT const char * u7s_fehler() {
 // typen (u7s_neu_ex, Fassung 2): Bitmaske der Entwerfer -- 1 MTP, 2 ngram-simple, 4 ngram-map-k, 8 ngram-map-k4v, 16 ngram-mod,
 // 32 ngram-cache. Mehrere: common_speculative fragt in fester Rangfolge (n-gram vor MTP, speculative.cpp ~3373) und nimmt den
 // ersten nicht leeren Entwurf; MTP springt also ein, wo der Kontext keinen n-gram-Treffer liefert. MTP muss immer dabei sein.
-U7S_EXPORT int64_t u7s_neu_ex(void * modell, void * ctx_tgt, int n_max, int faeden, int typen) {
+U7S_EXPORT int64_t u7s_neu_schicht(void * modell, void * ctx_tgt, int n_max, int faeden, int typen,
+        int fenster, int ab, int gruppe, int reserve, int behalten) {
+    if ((fenster && (fenster < 512 || fenster > 8192)) || ab < 0 ||
+        (ab && (!fenster || gruppe < 1 || gruppe > 20 || reserve < 200 || reserve > 65536)) ||
+        (behalten != 0 && behalten != 1)) {
+        fehler_setzen("Invalid per-context prefill configuration");
+        return -1;
+    }
     try {
         auto * s = new Spek();
         s->modell = static_cast<llama_model *>(modell);
@@ -149,7 +174,13 @@ U7S_EXPORT int64_t u7s_neu_ex(void * modell, void * ctx_tgt, int n_max, int faed
             return -2;
         }
         llama_context_params cp = llama_context_default_params();
+        s->fenster = fenster;
+        s->schicht_ab = ab;
+        s->gruppe = gruppe;
+        s->reserve = reserve;
+        s->behalten = behalten != 0;
         cp.n_ctx = llama_n_ctx(s->ctx_tgt);
+        if (s->fenster > 0) cp.n_ctx = std::min<uint32_t>(cp.n_ctx, uint32_t(2 * s->fenster + 4096));
         cp.n_batch = llama_n_batch(s->ctx_tgt);
         cp.n_ubatch = llama_n_ubatch(s->ctx_tgt);
         cp.n_seq_max = 1;
@@ -219,6 +250,10 @@ U7S_EXPORT int u7s_modus(int64_t h, int breite, int bezug) {
     return 0;
 }
 
+U7S_EXPORT int64_t u7s_neu_ex(void * modell, void * ctx_tgt, int n_max, int faeden, int typen) {
+    return u7s_neu_schicht(modell, ctx_tgt, n_max, faeden, typen, 0, 0, 0, 0, 0);
+}
+
 U7S_EXPORT int64_t u7s_neu(void * modell, void * ctx_tgt, int n_max, int faeden) {
     return u7s_neu_ex(modell, ctx_tgt, n_max, faeden, 1);
 }
@@ -245,6 +280,10 @@ U7S_EXPORT int u7s_laengen_setzen(int64_t h, int grund) {
 // Ein gieriger Lauf: prompt (n Token), höchstens grenze Ausgabetoken, Halt vor einem Token aus ende. Ausgabe in aus (aus_max).
 // werte: [0] prompt_s (Prompt ohne letztes Token), [1] erzeugen_s, [2] entworfen, [3] angenommen, [4] Prüfschritte, [5] Token
 // Rückgabe: Zahl der Ausgabetoken oder < 0 (u7s_fehler)
+U7S_EXPORT int u7s_schicht_status(int64_t h) {
+    return h ? reinterpret_cast<Spek *>(h)->schicht_rc : -100;
+}
+
 U7S_EXPORT int u7s_erzeugen(int64_t h, const int32_t * prompt, int n, int grenze, const int32_t * ende, int n_ende, int32_t * aus,
                             int aus_max, double * werte) {
     auto * s = reinterpret_cast<Spek *>(h);
@@ -265,15 +304,30 @@ U7S_EXPORT int u7s_erzeugen(int64_t h, const int32_t * prompt, int n, int grenze
         struct Zurueck { moe_bypass_fn f; llama_context * c; ~Zurueck() { if (f) f(c, false); } } zurueck{umgehen, s->ctx_tgt};
         if (umgehen) umgehen(s->ctx_tgt, true);
         // Prompt ohne letztes Token, stückweise je n_batch, jedes Stück auch an den Entwerfer
-        for (int ab = 0; ab < n - 1; ab += n_batch) {
-            const int bis = std::min(n - 1, ab + n_batch);
+        s->schicht_rc = 1;
+        int beginn = 0, dft_von = -1;
+        const int schicht_ab = s->schicht_ab;
+        const int mtp_ab = s->fenster > 0 ? std::max(0, n - 1 - s->fenster) : 0;
+        if (schicht_ab > 0 && n - 1 >= schicht_ab && mtp_ab > 0) {
+            const schicht_fn schicht = schicht_suchen();
+            const int rc = schicht ? schicht(s->ctx_tgt, prompt, mtp_ab, s->gruppe,
+                                             s->reserve, s->behalten) : -99;
+            s->schicht_rc = rc;
+            if (rc == 0) beginn = mtp_ab;
+            else llama_memory_clear(llama_get_memory(s->ctx_tgt), true);
+            std::fprintf(stderr, "U7S_SCHICHT rc=%d token=%d s=%.3f\n", rc, mtp_ab, jetzt() - t0);
+        }
+        for (int ab = beginn, bis; ab < n - 1; ab = bis) {
+            bis = std::min(ab < mtp_ab ? mtp_ab : n - 1, ab + n_batch);
             common_batch bp(s->ctx_tgt);
             for (int i = ab; i < bis; ++i) bp.add(prompt[i], i, seq, false);
+            const bool an_mtp = bis > mtp_ab;   // ganze Stücke vor dem Fenster braucht der Entwerfer nicht
             if (llama_process(s->ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, bp.get()) != 0) {
                 fehler_setzen("Prompt: llama_process");
                 return -2;
             }
-            if (!common_speculative_process(s->spec, bp)) {
+            if (an_mtp && dft_von < 0) dft_von = ab;
+            if (an_mtp && !common_speculative_process(s->spec, bp)) {
                 fehler_setzen("Prompt: common_speculative_process");
                 return -3;
             }
@@ -287,6 +341,7 @@ U7S_EXPORT int u7s_erzeugen(int64_t h, const int32_t * prompt, int n, int grenze
         llama_tokens prompt_tgt(prompt, prompt + n - 1);
         prompt_tgt.reserve(llama_n_ctx(s->ctx_tgt));
         int n_past = n - 1;
+        if (dft_von < 0) dft_von = n_past;
         common_speculative_begin(s->spec, seq, prompt_tgt);
         common_batch bt(s->ctx_tgt);
         llama_tokens draft;
@@ -296,6 +351,11 @@ U7S_EXPORT int u7s_erzeugen(int64_t h, const int32_t * prompt, int n, int grenze
         const int n_ctx = int(llama_n_ctx(s->ctx_tgt));
         ZweiLaengen laengen(std::max(1, s->grund), int(s->params.draft.n_max));   // je Antwort neu
         while (!fertig) {
+            // Hybrid draft memory cannot evict a prefix. Keep target memory intact.
+            if (s->fenster > 0 && n_past - dft_von + int(s->params.draft.n_max) + 8 > int(llama_n_ctx(s->ctx_dft))) {
+                llama_memory_clear(llama_get_memory(s->ctx_dft), true);
+                dft_von = n_past;
+            }
             const llama_pos pos_max = llama_memory_seq_pos_max(llama_get_memory(s->ctx_tgt), seq);
             ckpt.update_pos(prompt_tgt.size(), llama_memory_seq_pos_min(llama_get_memory(s->ctx_tgt), seq), pos_max);
             if (s->ckpt_dft) ckpt.update_dft(s->ctx_dft, seq, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
